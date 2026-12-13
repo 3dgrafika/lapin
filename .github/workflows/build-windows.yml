@@ -51,6 +51,13 @@ jobs:
         with:
           arch: x64
 
+      # MSVC's x64 developer environment can export Platform=x64.
+      # The .NET solution uses the default "Any CPU" platform instead.
+      - name: Keep the .NET solution on Any CPU
+        shell: pwsh
+        run: |
+          "Platform=Any CPU" >> $env:GITHUB_ENV
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
