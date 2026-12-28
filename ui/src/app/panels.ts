@@ -275,9 +275,10 @@ function sideCols(s: PanelsState, side: Side, scale = 1): { width: string; sep: 
 }
 
 /** The grid's columns: each side's width (or its rail), a separator beside each open side, the views between. `scale`: the interface text size (1.3 at 130 %), the panels' widths follow it. */
-export function columns(s: PanelsState, scale = 1): string {
+export function columns(s: PanelsState, scale = 1, quickRail = 0, generalLeft = 0, generalRight = 0): string {
   const l = sideCols(s, 'left', scale), r = sideCols(s, 'right', scale);
-  return `${l.width} ${l.sep} minmax(0, 1fr) ${r.sep} ${r.width}`;
+  // The tool rails are dedicated grid tracks between each side panel and the viewport.
+  return `${l.width} ${l.sep} ${quickRail}px ${generalLeft}px minmax(0, 1fr) ${generalRight}px ${r.sep} ${r.width}`;
 }
 
 /**
