@@ -10,7 +10,7 @@ import { create } from 'zustand';
 import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { AppWindow, Bot, Pencil, Box, Columns2, Footprints, Ruler, FolderTree, Layers, ListTree, PanelLeftOpen, PanelRightOpen, Rows2, SlidersHorizontal, Volume2, X } from 'lucide-react';
 import { RibbonRail, FloatingToolbar, SuggestNearCursor } from './shell/RibbonRail';
-import { placeOf, useRibbonDock } from './app/ribbonDock';
+import { placeOf, railPlaceOf, useRibbonDock } from './app/ribbonDock';
 import { beginPanelDrag, DockOverlay, FloatingPanel, useKeepFloatsInWindow } from './shell/PanelDock';
 import { closeOverlay, columns, panelsOn, setPanelWidth, setStackRatio, type PanelId, type Side, showOverlay, showPropsTab, syncToolPropsTab, togglePanel, unfoldPropsIfWanted, usePanels, type PanelTab } from './app/panels';
 import { assistantAvailable } from './assistant/available';
@@ -686,6 +686,10 @@ function Workspace() {
   const panels = usePanels();
   const ui = useInterface();
   const uiScale = usePrefs((p) => p.uiTextSize) / 100;
+  const generalRailAt = useRibbonDock((d) => railPlaceOf(d, ui.workspace));
+  const quickRailWidth = ui.parts.quickTools === 'docked' ? 36 : 0;
+  const generalLeftWidth = ui.parts.rightRail === 'shown' && generalRailAt === 'left' ? 36 : 0;
+  const generalRightWidth = ui.parts.rightRail === 'shown' && generalRailAt === 'right' ? 36 : 0;
   useKeepFloatsInWindow();
   return (
     <div className={`workspace ui-${ui.preset} rows-${ui.parts.rows}`}>
@@ -694,23 +698,23 @@ function Workspace() {
       <Ribbon />
       <ToolTipHost />
       <LayoutSlot at="underRibbon" />
-      {/* The tool rails at the window's edges (decision 2430): the quick tools at the far left, the general tools at the far right. */}
+      {/* Tool rails sit directly beside the drawing area, inside the side panels' boundaries. */}
       <div className="side-rails">
-      <PartBoundary part="Quick tools rail" overlay><LeftRail /></PartBoundary>
-      <PartBoundary part="General tools rail (left)" overlay><RightRail at="left" /></PartBoundary>
       <LayoutSlot at="leftEdge" />
       <PartBoundary part="Tool column" overlay><ToolColumn /></PartBoundary>
       <RibbonSide>
-      <div className="body" style={{ gridTemplateColumns: columns(panels, uiScale) }}>
+      <div className="body" style={{ gridTemplateColumns: columns(panels, uiScale, quickRailWidth, generalLeftWidth, generalRightWidth) }}>
         <SideColumn side="left" />
         {panelsOn(panels, 'left').some((p) => (p === 'browser' ? panels.browserOpen : panels.propsOpen)) ? <SideSep side="left" /> : <span />}
+        <PartBoundary part="Quick tools rail" overlay><LeftRail /></PartBoundary>
+        <PartBoundary part="General tools rail (left)" overlay><RightRail at="left" /></PartBoundary>
         <main className="views"><Panes /></main>
+        <PartBoundary part="General tools rail" overlay><RightRail at="right" /></PartBoundary>
         {panelsOn(panels, 'right').some((p) => (p === 'browser' ? panels.browserOpen : panels.propsOpen)) ? <SideSep side="right" /> : <span />}
         <SideColumn side="right" />
         <PanelOverlay />
       </div>
       </RibbonSide>
-      <PartBoundary part="General tools rail" overlay><RightRail at="right" /></PartBoundary>
       </div>
       <PartBoundary part="Floating toolbar" overlay><FloatingToolbar /></PartBoundary>
       <PartBoundary part="Suggested tools" overlay><SuggestNearCursor /></PartBoundary>
