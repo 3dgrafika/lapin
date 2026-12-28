@@ -22,16 +22,25 @@ public static class PdfWriter
 
     /// <summary>
     /// The pages; <paramref name="image"/> gives a picture's file (PNG or JPEG) by its id, and a picture without one is left out;
-    /// <paramref name="info"/>, the document's title and author in its Info and its bookmarks (a document's headings), none when null.
+    /// <paramref name="info"/>, the document's title and author in its Info and its bookmarks (a document's headings), none when null;
+    /// <paramref name="svg"/> gives a picture's SVG by its id (decision 3875): one it can draw is printed as vectors
+    /// instead of its raster (<see cref="Svg.SvgPens"/>).
     /// </summary>
-    public static byte[] Write(IReadOnlyList<PaperPage> pages, Func<string, byte[]?>? image = null, PdfInfo? info = null)
+    public static byte[] Write(IReadOnlyList<PaperPage> pages, Func<string, byte[]?>? image = null, PdfInfo? info = null, Func<string, string?>? svg = null)
     {
+        var drawn = new HashSet<string>();
+        if (svg != null)
+        {
+            pages = [.. pages.Select(p => { var (e, d) = Svg.SvgPens.Expand(p, svg); drawn.UnionWith(d); return e; })];
+            if (drawn.Count > 0 && image != null) { var raster = image; image = id => drawn.Contains(id) ? null : raster(id); }
+        }
         var pictures = new List<Raster>();
         var index = new Dictionary<string, int>();
         var alphas = new List<double>();
         // Pictures that carry their own bytes (a point cloud's slice) are read from them.
         var inline = new Dictionary<string, byte[]>();
-        foreach (var img in pages.SelectMany(p => p.Pens).SelectMany(pen => pen.Images)) if (img.Data != null) inline.TryAdd(img.ImageId, img.Data);
+        // A greyed SVG picture (forum topic 611) drawn as vectors carries its grey raster too: left out, as any SVG drawn so.
+        foreach (var img in pages.SelectMany(p => p.Pens).SelectMany(pen => pen.Images)) if (img.Data != null && !drawn.Contains(img.ImageId)) inline.TryAdd(img.ImageId, img.Data);
         int? Picture(string id)
         {
             if (!index.TryGetValue(id, out var k))
@@ -84,7 +93,11 @@ public static class PdfWriter
                     c.Append("q ");
                     if (img.Opacity < 0.999) c.Append("/GS").Append(alpha(img.Opacity)).Append(" gs ");
                     c.Append(F((br.X - bl.X) * Pt)).Append(' ').Append(F(-(br.Y - bl.Y) * Pt)).Append(' ').Append(F((tl.X - bl.X) * Pt)).Append(' ').Append(F(-(tl.Y - bl.Y) * Pt)).Append(' ')
-                     .Append(X(bl.X)).Append(' ').Append(Y(bl.Y)).Append(" cm /Im").Append(k).Append(" Do Q\n");
+                     .Append(X(bl.X)).Append(' ').Append(Y(bl.Y)).Append(" cm /Im").Append(k).Append(" Do");
+                    // A JPEG on a sheet printing grey (forum topic 611), which the engine does not decode: a grey square over it in
+                    // the Saturation blend mode keeps each pixel's luminosity and takes the square's saturation, none.
+                    if (PrintColours.GreyAsDrawn(img)) c.Append(" /GSgrey gs 0.5 g 0 0 1 1 re f");
+                    c.Append(" Q\n");
                 }
                 c.Append("Q\n");
             }
@@ -300,7 +313,8 @@ public static class PdfWriter
         var pictureIds = new List<int>();
         for (int k = 0, next = first; k < pictures.Count; k++) { pictureIds.Add(next); next += pictures[k].Alpha != null ? 2 : 1; }
         var xobjects = pictures.Count == 0 ? "" : $" /XObject << {string.Join(' ', pictureIds.Select((id, k) => $"/Im{k} {id} 0 R"))} >>";
-        var states = alphas.Count == 0 ? "" : $" /ExtGState << {string.Join(' ', alphas.Select((a, k) => $"/GS{k} << /ca {F(a)} /CA {F(a)} >>"))} >>";
+        var greyed = pages.SelectMany(p => p.Pens).SelectMany(pen => pen.Images).Any(PrintColours.GreyAsDrawn);
+        var states = alphas.Count == 0 && !greyed ? "" : $" /ExtGState << {string.Join(' ', alphas.Select((a, k) => $"/GS{k} << /ca {F(a)} /CA {F(a)} >>"))}{(greyed ? " /GSgrey << /BM /Saturation >>" : "")} >>";
         // The fonts last, after the Info and the bookmarks: each face the texts use, its WinAnsi font /F1-/F4 and its
         // Type0 font for the Romanian and Greek letters /F6-/F9 (/F5 was the standard Symbol's).
         var fontsFirst = afterPictures + (info != null ? 1 + (outline.Count > 0 ? 1 + outline.Count : 0) : 0);

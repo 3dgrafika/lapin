@@ -7,8 +7,12 @@ using Lapin.Geometry;
 
 namespace Lapin.Drawing;
 
-/// <summary>A text style: paper height (mm), font, bold, italic, a colour (none: the layer's).</summary>
-public sealed record TextStyle(string Id, string Name, double Height, string Font, bool Bold, bool Italic, string? Color = null);
+/// <summary>
+/// A text style: paper height (mm), font, bold, italic, a colour (none: the layer's), and how its leader notes' leaders end
+/// (<see cref="LeaderEnd"/>, forum topic 560, decision 3870): one of <see cref="Standards.LeaderEnds"/>, a
+/// filled arrow ("arrow", as every note was drawn before; also when none is said), an open arrow, a dot, a tick or nothing.
+/// </summary>
+public sealed record TextStyle(string Id, string Name, double Height, string Font, bool Bold, bool Italic, string? Color = null, string? LeaderEnd = null);
 
 /// <summary>A dimension style: its text style, arrow and size, extension-line gap and overshoot, where the value sits and its gap, precision and unit (paper mm).
 /// <para>
@@ -49,8 +53,13 @@ public sealed record DimStyle(string Id, string Name, string TextStyle, string A
     string AutoText = "project", double? TextLeader = null,
     string? ExtSuppress = null, double? ExtFixed = null, double? ExtWeight = null, string? ExtColor = null, string? ExtLineType = null,
     double? DimLineWeight = null, string? DimLineColor = null, string? DimLineType = null, string? TextColor = null, double? TickWeight = null, string? OpeningText = null,
-    string ArrowFit = "inside")
+    string ArrowFit = "inside", string? Millimetres = null, bool? CmBelowOne = null, string? DecimalSeparator = null, double? Rounding = null)
 {
+    /// <summary>Whether this (resolved) style writes metres with the millimetre raised (forum topic 625): asked for, and in metres.</summary>
+    [JsonIgnore] public bool RaisesMillimetres => Millimetres == "superscript" && Unit == "m";
+    /// <summary>The decimal mark its values are written with: a comma when asked (forum topic 625), else the point.</summary>
+    [JsonIgnore] public string DecimalMark => DecimalSeparator == "comma" ? "," : ".";
+
     /// <summary>The pen a tick or a dot is drawn with (paper mm, audit 22.11.2026 §5.3): the style's own, else 0.25 mm as always.</summary>
     public const double DefaultTickWeight = 0.25;
     public double TickWeightOr() => TickWeight is > 0 and var w ? w : DefaultTickWeight;
@@ -301,6 +310,16 @@ public sealed record StyleBook(
     /// </summary>
     public int? FloorSlopeMarks { get; init; }
     /// <summary>
+    /// How roofs' pitches are written on drawings and in their tags (decision 3867): one of <see cref="Lapin.Drawing.SlopeNotation.Choices"/>
+    /// (percent, ratio 1:n, in12 n:12, deg-percent); null: degrees, as roof plans always wrote them.
+    /// </summary>
+    public string? SlopeNotation { get; init; }
+    /// <summary>
+    /// The unit roofs' pitches are typed in (forum topic 646): <c>percent</c>, else null (degrees, as before). The model keeps
+    /// degrees; the interface converts what is typed (<see cref="Lapin.Drawing.SlopeNotation.PercentToDegrees"/>).
+    /// </summary>
+    public string? SlopeInput { get; init; }
+    /// <summary>
     /// The language the words the engine writes on drawings by itself are in (a channel's IL, a low point; <see cref="Lapin.Drawing.DrawingLanguage"/>);
     /// null: English, as drawings were written before.
     /// </summary>
@@ -332,6 +351,17 @@ public sealed record StyleBook(
     public string? AreaUnit { get; init; }
     /// <summary>The unit volumes are shown in: <c>m3</c>, <c>ft3</c> or <c>yd3</c>; null: from <see cref="Units"/> (ft³ or m³).</summary>
     public string? VolumeUnit { get; init; }
+    /// <summary>
+    /// How a section is marked in plans by default (forum topic 565): its heads at <c>both</c> ends, the <c>start</c>, the <c>end</c>
+    /// or <c>none</c> (<see cref="SectionHeads"/>), its cut line drawn <c>whole</c>, as short <c>ends</c> only or <c>none</c>
+    /// (<see cref="SectionLine"/>), and how long those ends are on paper (<see cref="SectionLineEnds"/>, mm). A section's own
+    /// setting goes before, and a view's over both. Null: both heads, the whole line and 10 mm, as Lapin always drew them.
+    /// </summary>
+    public string? SectionHeads { get; init; }
+    /// <inheritdoc cref="SectionHeads"/>
+    public string? SectionLine { get; init; }
+    /// <inheritdoc cref="SectionHeads"/>
+    public double? SectionLineEnds { get; init; }
 
     /// <summary>Whether floors' slope marks are drawn at a view's scale (its denominator).</summary>
     public bool ShowsFloorSlopeMarks(double scale) => scale <= (FloorSlopeMarks ?? Standards.DefaultFloorSlopeMarks) + 1e-9;
@@ -350,6 +380,12 @@ public static class Standards
     public const double DefaultMarkSize = 10;
     /// <summary>What a marker's symbol size and text height may be (paper mm).</summary>
     public const double MinMarkSize = 1, MaxMarkSize = 50, MinMarkText = 0.5, MaxMarkText = 20;
+    /// <summary>A section's heads (forum topic 565): at both ends, the start, the end or none.</summary>
+    public static readonly string[] SectionHeadChoices = ["both", "start", "end", "none"];
+    /// <summary>A section's cut line (forum topic 565): drawn whole, as short segments at its ends only, or not at all.</summary>
+    public static readonly string[] SectionLineChoices = ["whole", "ends", "none"];
+    /// <summary>The short segments of a section's cut line drawn at its ends only (paper mm): GB/T 50001's 6–10 mm.</summary>
+    public const double DefaultSectionLineEnds = 10, MinSectionLineEnds = 1, MaxSectionLineEnds = 50;
 
     /// <summary>The scales a view's picker offers when the project names none of its own (decision 492).</summary>
     public static readonly double[] DefaultViewScales = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000];
@@ -387,6 +423,13 @@ public static class Standards
     public static string FontOf(JsonNode? v, string fallback) =>
         v is JsonValue j && j.TryGetValue<string>(out var s) && s.Trim() is { Length: > 0 and <= MaxFontName } t && !t.Any(char.IsControl) ? t : fallback;
     public static readonly string[] Arrows = ["tick", "arrow", "dot", "none"];
+    /// <summary>
+    /// How a leader note's leader ends (forum topic 560, decision 3870): a filled arrow (the default, as before),
+    /// an open arrow, a dot, a tick, or nothing; drawn as a dimension draws its terminators (<c>DimArrow</c>).
+    /// </summary>
+    public static readonly string[] LeaderEnds = ["arrow", "open", "dot", "tick", "none"];
+    /// <summary>A leader end as kept: one of <see cref="LeaderEnds"/>, else none (the filled arrow).</summary>
+    public static string? LeaderEndOf(JsonNode? v) => v is JsonValue j && j.TryGetValue<string>(out var s) && LeaderEnds.Contains(s) ? s : null;
     public static readonly string[] Placements = ["above", "centered", "below"];
     /// <summary>How a dimension writes an opening's height under its line (decision 338): not at all, 150, h=150, h=150 with p=90 under it, 150/90.</summary>
     public static readonly string[] OpeningHeights = ["off", "number", "h", "hp", "slash", "line", "custom"];
@@ -446,10 +489,11 @@ public static class Standards
     public static readonly string[] LineTypes = ["continuous", "dashed", "dotted", "dashdot", "dashdotdot"];
 
     /// <summary>The fields an annotation may override, by kind (an axis overrides its line colour as lineColor).</summary>
-    public static readonly string[] TextOverrides = ["height", "font", "bold", "italic", "color"];
+    public static readonly string[] TextOverrides = ["height", "font", "bold", "italic", "color", "leaderEnd"];
     // The extension lines' and the dimension line's pens of issue #66, and the ticks' (audit 22.11.2026), may be overridden too.
     public static readonly string[] DimOverrides = ["arrow", "arrowSize", "placement", "textGap", "precision", "unit", "color", "openingHeight", "zeros", "autoText", "textLeader", "extSuppress", "extFixed",
-        "extWeight", "extColor", "extLineType", "dimLineWeight", "dimLineColor", "dimLineType", "tickWeight", "openingText", "arrowFit"];
+        "extWeight", "extColor", "extLineType", "dimLineWeight", "dimLineColor", "dimLineType", "tickWeight", "openingText", "arrowFit",
+        "millimetres", "cmBelowOne", "decimalSeparator", "rounding"];
     public static readonly string[] AxisOverrides = ["bubble", "ends", "size", "lineType"];
 
     static string Str(JsonNode? v, string fallback) => v is JsonValue j && j.TryGetValue<string>(out var s) && s.Length > 0 ? s : fallback;
@@ -462,7 +506,7 @@ public static class Standards
     static TextStyle ReadText(JsonObject v)
     {
         var d = DefaultText;
-        return new(Str(v["id"], d.Id), Str(v["name"], d.Name), Positive(v["height"], d.Height), FontOf(v["font"], d.Font), True(v["bold"]), True(v["italic"]), Color(v["color"]));
+        return new(Str(v["id"], d.Id), Str(v["name"], d.Name), Positive(v["height"], d.Height), FontOf(v["font"], d.Font), True(v["bold"]), True(v["italic"]), Color(v["color"]), LeaderEndOf(v["leaderEnd"]));
     }
 
     static DimStyle ReadDim(JsonObject v) => ReadDim(v, LineTypes);
@@ -477,8 +521,20 @@ public static class Standards
             OneOf(v["zeros"], ZeroChoices, d.Zeros), OneOf(v["autoText"], AutoTextChoices, d.AutoText), TextLeaderOf(v["textLeader"]),
             ExtSuppressOf(v["extSuppress"]), Within(v["extFixed"], MaxExtFixed), Within(v["extWeight"], MaxDimPen), Color(v["extColor"]), LineType(v["extLineType"]),
             Within(v["dimLineWeight"], MaxDimPen), Color(v["dimLineColor"]), LineType(v["dimLineType"]), Color(v["textColor"]), Within(v["tickWeight"], MaxDimPen), OpeningTextOf(v["openingText"]),
-            OneOf(v["arrowFit"], ArrowFits, d.ArrowFit));
+            OneOf(v["arrowFit"], ArrowFits, d.ArrowFit),
+            OneOf(v["millimetres"], MillimetreChoices, "") is "superscript" ? "superscript" : null, True(v["cmBelowOne"]) ? true : null,
+            OneOf(v["decimalSeparator"], DecimalSeparators, "") is "comma" ? "comma" : null, RoundingOf(v["rounding"]));
     }
+
+    /// <summary>The most a dimension style's rounding step may be, in its unit (forum topic 633).</summary>
+    public const double MaxRounding = 1000;
+
+    /// <summary>A dimension style's rounding step (its unit; inches in feet and inches), or null (none: as measured).</summary>
+    public static double? RoundingOf(JsonNode? v) =>
+        Lapin.Model.Json.Number(v) is { } d && double.IsFinite(d) && d > 1e-9 && d <= MaxRounding ? Math.Round(d, 6) : null;
+
+    /// <summary>How a dimension style writes the millimetres of a length in metres (forum topic 625): as the other digits, or raised.</summary>
+    public static readonly string[] MillimetreChoices = ["normal", "superscript"];
 
     static AxisStyle ReadAxis(JsonObject v) => ReadAxis(v, LineTypes);
 
@@ -598,6 +654,12 @@ public static class Standards
         ["IfcWall", "IfcSlab", "IfcRoof", "IfcCovering", "LapinRoomFinish"], "buildup", Unit: "mm", Header: "EXTERIOR", Footer: "INTERIOR",
         Order: "out-in", ZeroLayers: true, Leaders: "one", Bullet: "bullet", Width: BuildupWidth);
     /// <summary>
+    /// A roof's tag (decision 3867): its pitch in the project's slope notation, its area on the slope and its type or
+    /// build-up, a line each; its fields the architecture module's (RoofFields), the template the user's to edit. Declared before
+    /// the presets and the defaults that list it.
+    /// </summary>
+    public static readonly TagType DefaultRoofTag = new("roof", "Roof (pitch, area, build-up)", "{roofPitch}|A = {roofArea}|{roofBuildup}", ["IfcRoof"]);
+    /// <summary>
     /// How a door's or window's marker is laid (forum topic 205): "line", across the wall past both faces with its texts at the
     /// ends (as every marker was), or "bubble", a line out of the opening's middle to a bubble holding the mark, texts over and
     /// under the line, at its origin and at its interior end.
@@ -610,7 +672,8 @@ public static class Standards
 
     /// <summary>
     /// Ready-made door and window markers after national conventions (forum topic 205), a project adds from Drafting standards →
-    /// Tags (standards.addTagPreset) and changes as its own; never in a new project's list, so a project starts as before.
+    /// Tags (standards.addTagPreset) and changes as its own; never in a new project's list, so a project starts as before (the roof tag
+    /// alone is in both: a project that saved its tag types before it existed adds it here).
     /// <list type="bullet">
     /// <item>Polish door: a line from the frame's middle 60 cm out to a 30 cm bubble with the mark, the clear width over the line
     /// and the clear height under it, the fire rating (when the door has one) at the frame's middle;</item>
@@ -626,6 +689,8 @@ public static class Standards
         new("window-pl", "Window marker (Polish: bubble, wall opening, sill)", "{mark}", ["IfcWindow"], "opening", "{sillFinished}", "cm", TextOrientation: "across",
             Layout: "bubble", Above: "{openingWidth}", Below: "{openingHeight}", LineLength: BubbleLine, LineOffset: 0, LineInside: 0.1, BubbleSize: BubbleSize, InnerOffset: 0),
         new("door-cz", "Door marker (Czech: clear opening 800/1970)", "{mark}", ["IfcDoor"], "opening", "{clearWidth}/{clearHeight}", "mm"),
+        // A project whose tag types were saved before the roof tag existed adds it from here (decision 3867).
+        DefaultRoofTag,
     ];
 
     /// <summary>How a marker's texts lie to its line: across it (along the wall), or along it.</summary>
@@ -658,6 +723,8 @@ public static class Standards
         // A stair's tag (in-app report #218): by default what the plan's stair label always wrote, its fields the stair's own numbers
         // (the architecture module's StairFields); edited, the plan's label follows it.
         DefaultStairTag,
+        // A roof's tag (decision 3867): new roof tags take it; tags placed before keep what they wrote (their type is stored).
+        DefaultRoofTag,
     ];
 
     /// <summary>
@@ -728,6 +795,8 @@ public static class Standards
     {
         DateFormat = DrawingDates.Of(raw?["dateFormat"]),
         FloorSlopeMarks = FloorSlopeMarksOf(raw?["floorSlopeMarks"]),
+        SlopeNotation = Lapin.Drawing.SlopeNotation.Of((string?)(raw?["slopeNotation"] as JsonValue)),
+        SlopeInput = Lapin.Drawing.SlopeNotation.InputOf((string?)(raw?["slopeInput"] as JsonValue)),
         DrawingLang = DrawingLanguage.Known((string?)(raw?["drawingLang"] as JsonValue)),
         ClearHeightLessThreshold = ClearHeightLessThresholdOf(raw?["clearHeightLessThreshold"]),
         MaterialKeyFormat = raw?["materialKeyFormat"] is JsonValue kf && kf.TryGetValue<string>(out var kfs) && kfs.Trim() is { Length: > 0 and <= 24 } kft && kft.Contains("{n", StringComparison.Ordinal) ? kft : null,
@@ -735,6 +804,9 @@ public static class Standards
         SpotMarkStructure = SpotMarkOf(raw?["spotMarkStructure"]),
         AreaUnit = OneOfOrNull(raw?["areaUnit"], ProjectQuantities.AreaUnits),
         VolumeUnit = OneOfOrNull(raw?["volumeUnit"], ProjectQuantities.VolumeUnits),
+        SectionHeads = OneOfOrNull(raw?["sectionHeads"], SectionHeadChoices),
+        SectionLine = OneOfOrNull(raw?["sectionLine"], SectionLineChoices),
+        SectionLineEnds = MarkValue(raw?["sectionLineEnds"], MinSectionLineEnds, MaxSectionLineEnds),
     };
 
     /// <summary>A string that is one of <paramref name="choices"/>, else null.</summary>
@@ -850,6 +922,12 @@ public static class Standards
         if (s.ExtSuppress is not ("first" or "second" or "both")) s = s with { ExtSuppress = null };
         if (s.ExtFixed is not > 0) s = s with { ExtFixed = null };
         if (s.ArrowFit is not "auto") s = s with { ArrowFit = "inside" };
+        // German-style values (forum topic 625): a dimension's own "normal", "point" or false clears its style's choice.
+        if (s.Millimetres is not "superscript") s = s with { Millimetres = null };
+        if (s.CmBelowOne is not true) s = s with { CmBelowOne = null };
+        if (s.DecimalSeparator is not "comma") s = s with { DecimalSeparator = null };
+        // A dimension's own 0 clears its style's rounding (forum topic 633).
+        if (s.Rounding is not > 0) s = s with { Rounding = null };
         return s;
     }
 
@@ -882,6 +960,51 @@ public static class Standards
         var factor = unit switch { "mm" => 1000, "cm" => 100, "dm" => 10, _ => 1 };
         var text = FormatFixed(metres * factor, precision);
         return suppressZeros ? TrimZeros(text) : text;
+    }
+
+    /// <summary>
+    /// A length (metres) as a resolved dimension style writes it: with its millimetre raised when it asks (forum topic 625,
+    /// <see cref="FormatRaised"/>), else in its unit, decimals and trailing zeros (<see cref="FormatDimension(double, string, int, bool)"/>),
+    /// its decimal point a comma when it asks (metric units only: feet and inches have none).
+    /// </summary>
+    public static string FormatDimension(double metres, DimStyle style)
+    {
+        metres = Rounded(metres, style);
+        if (style.RaisesMillimetres) return FormatRaised(metres, style.CmBelowOne == true, style.DecimalMark);
+        var text = FormatDimension(metres, style.Unit, style.Precision, style.SuppressesZeros);
+        return style.DecimalSeparator == "comma" && !IsImperial(style.Unit) ? text.Replace('.', ',') : text;
+    }
+
+    /// <summary>
+    /// A length (metres) rounded to its style's step (forum topic 633, as Revit's rounding increment): to the nearest
+    /// <see cref="DimStyle.Rounding"/> of the style's unit (inches in feet and inches; 5 in millimetres: 1234 → 1235, 1232 → 1230),
+    /// a half up; what is written only, the measure itself untouched. No step: as measured.
+    /// </summary>
+    public static double Rounded(double metres, DimStyle style)
+    {
+        if (style.Rounding is not > 0 || style.Unit == "project") return metres;
+        var unit = style.Unit switch { "mm" => 0.001, "cm" => 0.01, "dm" => 0.1, "ft-in" or "in" => 0.0254, _ => 1 };
+        var step = style.Rounding.Value * unit;
+        var n = RoundHalfUp(Math.Abs(metres) / step);
+        return Math.Sign(metres) * n * step;
+    }
+
+    /// <summary>
+    /// A length (metres) in metres with two decimals and its millimetre raised, as German drawings write it (forum topic 625):
+    /// rounded once to whole millimetres (a half up), then split, so the digits before the raised one are never rounded on their
+    /// own (2.135 → 2,13⁵, 2.1357 → 2,13⁶, 2.1996 → 2,20); no raised digit when the millimetre is 0 (2.250 → 2,25, 1.000 → 1,00).
+    /// With <paramref name="cmBelowOne"/> a length under a metre (once rounded) in whole centimetres with its raised millimetre
+    /// (0.885 → 88⁵, 0.250 → 25, 0.005 → 0⁵). Negative values keep their minus (−2.135 → -2,13⁵). The raised digit is a Unicode
+    /// superscript (⁵), which drawings write as a raised digit (<see cref="RaisedDigits"/>).
+    /// </summary>
+    public static string FormatRaised(double metres, bool cmBelowOne, string mark = ".")
+    {
+        var mm = (long)RoundHalfUp(Math.Abs(metres) * 1000);
+        var sign = metres < 0 && mm > 0 ? "-" : "";
+        var head = cmBelowOne && mm < 1000
+            ? (mm / 10).ToString(CultureInfo.InvariantCulture)
+            : (mm / 1000).ToString(CultureInfo.InvariantCulture) + mark + (mm % 1000 / 10).ToString("00", CultureInfo.InvariantCulture);
+        return sign + head + (mm % 10 is var d and > 0 ? RaisedDigits.Of((int)d) : "");
     }
 
     /// <summary>

@@ -32,8 +32,14 @@ import { isDesktop } from '../../engine/files';
 import { useSession } from '../../engine/session';
 import { useUi } from '../../app/store';
 import { type Catalogue } from './logic';
+import { contextBudgetFor, promptContext, type NotebookCell } from './notebook';
 import { buildContextPack, matchCatalogue, type KernelVar } from './contextPack';
 import { formatRepairPrompt, validateLapinCode, type ValidationIssue } from './validate';
+import {
+  BRIEF_SYSTEM, briefFailures, briefHints, fixAnswerCuts, briefSummaryPrompt, briefTaskLines, checkLayoutParts, formatBriefRepairPrompt, formatLayoutRepairPrompt, injectBrief,
+  isFixPrompt, isLayoutPrompt, LAYOUT_SYSTEM_RULES, layoutParts, layoutTaskHint, parseBriefLines, reconcileBrief, type LayoutVerdict,
+} from './layoutPrompt';
+import type { LayoutReadChecked } from '../architecture/spaceLayout/checks';
 
 const MAX_TOOL_ROUNDS = 2;
 
@@ -43,10 +49,13 @@ Rules:
 - Output ONLY valid Python code (no prose outside comments).
 - \`lapin\` is already imported and bound in the notebook namespace.
 - Units are metres and degrees.
-- Always pass \`storey_id\` explicitly when creating elements (pick the storey with \`elevation == 0\` for Ground floor; \`storeys[0]\` may be Foundations at -1.5m).
+- The short API of \`lapinbim.easy\` is already imported: write \`wall((0, 0), (5, 0), h=3)\`, \`slab(points, t=20*cm)\`, \`column((x, y), h=2.8)\`, \`beam(a, b)\`, \`door(w, at=1.2)\`, \`window(w, at=3, sill=0.9)\`, \`room(points, name="Kitchen")\`, \`walls(storey="Ground floor")\`, \`selected(walls)\`, \`storey("Ground floor")\` and units as numbers (\`30*cm\`, \`12*kN/m\`) in preference to the long calls. They build on the current storey (the window's, else the Ground floor) unless \`storey=\` is given; never look a storey up just to pass it. Use the full \`lapin.<module>.<command>(...)\` only for what has no short form; there always pass \`storey_id\` explicitly (pick the storey with \`elevation == 0\` for Ground floor; \`storeys[0]\` may be Foundations at -1.5m).
 - Use ONLY the exact \`lapin.<module>.<command>(...)\` signatures provided in the context (or found via \`search_catalogue\`). Never invent command or keyword argument names.
 - Prefer variables already defined in the live Python kernel when relevant.
-- Keep key dimensions as clean variables at the top of the cell so the cell is easy to tweak or convert to a Visual Graph.`;
+- Keep key dimensions as clean variables at the top of the cell so the cell is easy to tweak or convert to a Visual Graph.
+- Normally answer with one code cell. Only when the task clearly has separate steps, separate cells with a line \`# %%\`; a text cell starts with \`# %% [markdown]\` and its lines start with \`# \`.
+- The notebook above the prompt is given in order: earlier requests with the code that answered them, notes and code. Follow their style and reuse their variables.
+- References picked in the model (\`name = lapin.ref.elements(...)\`, \`.edge\`, \`.face\`, \`.point\`) are variables already defined: use them by their names, never repeat their GlobalIds.`;
 
 const CODE_TOOLS = [
   {
@@ -104,6 +113,10 @@ export function modelOverview(): string {
 /** Strip markdown code fences from an LLM response to extract clean Python code. */
 export function extractPythonCode(raw: string): string {
   const cleaned = cleanText(raw).trim();
+  // An answer of several cells (`# %%` markers): keep the markers, drop the fences around the parts.
+  if (/^#\s*%%/m.test(cleaned)) {
+    return cleaned.split('\n').filter((l) => !/^\s*```/.test(l)).join('\n').replace(/\n+$/, '');
+  }
   const fenced = /```(?:python|py)?\s*\n([\s\S]*?)(?:\n```|$)/i.exec(cleaned);
   if (fenced) return fenced[1].replace(/\n+$/, '');
   return cleaned.replace(/^```(?:python|py)?\s*/i, '').replace(/\s*```$/, '');
@@ -126,6 +139,9 @@ export interface GenerateCodeOptions {
   prompt: string;
   catalogue: Catalogue | null;
   contextAbove?: string;
+  /** The notebook and the cell the context is taken above; turned into the transcript within the model's budget (decision 3501). */
+  contextCells?: readonly NotebookCell[];
+  contextCellId?: string;
   kernelVars?: readonly KernelVar[];
   currentCode?: string;
   errorText?: string;
@@ -137,6 +153,11 @@ export interface GenerateCodeOptions {
   signal?: AbortSignal;
   onCode: (code: string) => void;
   onStatus?: (status: string) => void;
+  /**
+   * The engine's reading of a layout's text (`architecture.readLayout`, docs/plan-space-layout.md stage 4): an answer's
+   * layout cells are read with it before they stay, and repaired once when they do not read.
+   */
+  checkLayout?: (text: string) => Promise<LayoutReadChecked | null>;
 }
 
 export interface GenerateCodeResult {
@@ -146,6 +167,17 @@ export interface GenerateCodeResult {
   seconds?: number;
   repaired?: number;
   remainingIssues?: ValidationIssue[];
+  /** The answer's layout cells as the engine read them (after the repair round, when there was one). */
+  layouts?: LayoutVerdict[];
+  /** Whether the layout cells were repaired once. */
+  layoutRepaired?: boolean;
+  /** The brief, summarised (`brief …` lines put at the top of the layout cells), and what was corrected in it from the text. */
+  brief?: string[];
+  briefNotes?: string[];
+  /** Whether the layout was repaired once against its brief (and the repair kept: fewer brief checks failing). */
+  briefRepaired?: boolean;
+  /** How many cuts had their positions counted again without a model (`fixCutCounts`). */
+  cutsFixed?: number;
 }
 
 /**
@@ -172,15 +204,46 @@ export async function generateCellCode(opts: GenerateCodeOptions): Promise<Gener
     ? `${opts.prompt} ${opts.currentCode ?? ''} ${opts.errorText}`
     : opts.prompt;
 
+  const contextAbove = opts.contextCells && opts.contextCellId
+    ? promptContext(opts.contextCells, opts.contextCellId, contextBudgetFor(model), (id) => useSession.getState().nodes.get(id))
+    : opts.contextAbove;
+  // A layout's prompt (a brief, a plan, the checks of a layout above): the grammar, an example, and the rules for its cell.
+  const layoutMode = !opts.errorText?.trim() && isLayoutPrompt(opts.prompt, contextAbove ?? '');
+  const system = layoutMode ? `${NOTEBOOK_SYSTEM_PROMPT}\n${LAYOUT_SYSTEM_RULES}` : NOTEBOOK_SYSTEM_PROMPT;
+
   const pack = buildContextPack({
     prompt: effectivePrompt,
     catalogue: opts.catalogue,
-    contextAbove: opts.contextAbove,
+    contextAbove,
     kernelVars: opts.kernelVars,
+    layout: layoutMode,
   });
 
   const userParts: string[] = [];
   if (pack) userParts.push(pack);
+
+  // A brief (not "fix the checks above"): the model summarises it as brief lines first (a short call), corrected by the counts
+  // the text states; the layout must hold them, and the engine checks it does (docs/plan-space-layout.md, stage 6 follow-up).
+  let brief: string[] = [];
+  let briefNotes: string[] = [];
+  if (layoutMode && opts.checkLayout && !isFixPrompt(opts.prompt, contextAbove ?? '') && !opts.signal?.aborted) {
+    opts.onStatus?.('Summarising the brief…');
+    let content = '';
+    try {
+      await transport.stream(
+        url,
+        '/api/chat',
+        { model, messages: [{ role: 'system', content: BRIEF_SYSTEM }, { role: 'user', content: briefSummaryPrompt(opts.prompt) }], stream: true, think: false, options: { temperature: 0.1, num_ctx: 4096 } },
+        (c: OllamaChunk) => { if (c.message?.content) content += c.message.content; },
+        opts.signal,
+      );
+    } catch (e) {
+      if (opts.signal?.aborted) throw e;
+    }
+    const r = reconcileBrief(parseBriefLines(content), briefHints(opts.prompt));
+    brief = r.lines;
+    briefNotes = r.notes;
+  }
 
   if (opts.errorText?.trim()) {
     userParts.push(`Current cell code:\n\`\`\`python\n${opts.currentCode ?? ''}\n\`\`\`\n\nError to fix:\n\`\`\`\n${opts.errorText.trim()}\n\`\`\``);
@@ -189,11 +252,11 @@ export async function generateCellCode(opts: GenerateCodeOptions): Promise<Gener
     if (opts.currentCode?.trim()) {
       userParts.push(`Existing code in target cell (update or replace as needed):\n\`\`\`python\n${opts.currentCode.trim()}\n\`\`\``);
     }
-    userParts.push(`Task: ${opts.prompt.trim()}`);
+    userParts.push(`Task: ${opts.prompt.trim()}${layoutMode ? `\n${layoutTaskHint(opts.prompt, contextAbove ?? '')}` : ''}${brief.length ? `\n${briefTaskLines(brief)}` : ''}`);
   }
 
   const messages: OllamaMessage[] = [
-    { role: 'system', content: NOTEBOOK_SYSTEM_PROMPT },
+    { role: 'system', content: system },
     { role: 'user', content: userParts.join('\n\n') },
   ];
 
@@ -291,7 +354,7 @@ export async function generateCellCode(opts: GenerateCodeOptions): Promise<Gener
       opts.onStatus?.(`Repairing ${issues.length} call(s) to Lapin…`);
       let repairedContent = '';
       const repairMessages: OllamaMessage[] = [
-        { role: 'system', content: NOTEBOOK_SYSTEM_PROMPT },
+        { role: 'system', content: system },
         { role: 'user', content: formatRepairPrompt(finalCode, issues) },
       ];
       await transport.stream(
@@ -316,5 +379,85 @@ export async function generateCellCode(opts: GenerateCodeOptions): Promise<Gener
     }
   }
 
-  return { code: finalCode, model, tokens, seconds, repaired, remainingIssues };
+  // The brief's lines at the top of every layout cell of the answer: the code's, whatever the model copied of them.
+  const withBriefLines = (code: string) => (brief.length ? injectBrief(code, brief) : code);
+  if (brief.length && finalCode && layoutParts(finalCode).length) {
+    finalCode = withBriefLines(finalCode);
+    opts.onCode(finalCode);
+  }
+
+  // Layer 5: the answer's layout cells read by the engine's parser; one repair round when they do not read.
+  let layouts: LayoutVerdict[] | undefined;
+  let layoutRepaired = false;
+  let briefRepaired = false;
+  let cutsFixed = 0;
+  const check = opts.checkLayout;
+  if (!opts.signal?.aborted && finalCode && check && layoutParts(finalCode).length) {
+    const errors = (v: LayoutVerdict[]) => v.reduce((n, x) => n + x.errors.length, 0);
+    const miscounted = (v: LayoutVerdict[]) => v.some((x) => x.errors.some((e) => /cuts in \d+ parts?, but \d+ (are|is) given/.test(e.message)));
+    // An answer read; a cut whose positions do not match its parts (the commonest error of a small model, which its repair
+    // round rarely fixes) counted again without a model, kept when it reads better.
+    const read = async (code: string): Promise<{ code: string; v: LayoutVerdict[]; fixed: number }> => {
+      const v = await checkLayoutParts(code, check);
+      if (!miscounted(v)) return { code, v, fixed: 0 };
+      const fix = fixAnswerCuts(code);
+      if (!fix.fixed) return { code, v, fixed: 0 };
+      const w = await checkLayoutParts(fix.answer, check);
+      return errors(w) < errors(v) ? { code: fix.answer, v: w, fixed: fix.fixed } : { code, v, fixed: 0 };
+    };
+    const repairRound = async (prompt: string): Promise<string> => {
+      let content = '';
+      await transport.stream(
+        url,
+        '/api/chat',
+        { model, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }], stream: true, think: false, options: { temperature: 0.1, num_ctx: 16384 } },
+        (c: OllamaChunk) => { if (c.message?.content) content += c.message.content; },
+        opts.signal,
+      );
+      return withBriefLines(extractPythonCode(content));
+    };
+
+    opts.onStatus?.('Reading the layout…');
+    const first = await read(finalCode);
+    layouts = first.v;
+    cutsFixed = first.fixed;
+    if (first.code !== finalCode) { finalCode = first.code; opts.onCode(finalCode); }
+    if (errors(layouts) && !opts.signal?.aborted) {
+      opts.onStatus?.('Repairing the layout…');
+      const candidate = await repairRound(formatLayoutRepairPrompt(finalCode, layouts));
+      if (candidate.trim() && layoutParts(candidate).length) {
+        const again = await read(candidate);
+        // The repair stays when it reads better (fewer errors) than the first answer.
+        if (errors(again.v) < errors(layouts)) {
+          finalCode = again.code;
+          layouts = again.v;
+          cutsFixed += again.fixed;
+          opts.onCode(finalCode);
+        }
+        layoutRepaired = true;
+      }
+    }
+    // The layout reads but does not hold what its brief asks: one round told what the brief asked and what the layout has.
+    if (!opts.signal?.aborted && errors(layouts) === 0 && briefFailures(layouts).length) {
+      opts.onStatus?.('Repairing the layout against the brief…');
+      const lines = brief.length ? brief : layouts.flatMap((v) => v.read?.brief?.storeys.map((s) => s.text) ?? []);
+      const candidate = await repairRound(formatBriefRepairPrompt(finalCode, layouts, lines));
+      if (!opts.signal?.aborted && candidate.trim() && layoutParts(candidate).length) {
+        const again = await read(candidate);
+        // The repair stays when it still reads and fails fewer of the brief's checks.
+        if (errors(again.v) === 0 && briefFailures(again.v).length < briefFailures(layouts).length) {
+          finalCode = again.code;
+          layouts = again.v;
+          cutsFixed += again.fixed;
+          opts.onCode(finalCode);
+          briefRepaired = true;
+        }
+      }
+    }
+  }
+
+  return {
+    code: finalCode, model, tokens, seconds, repaired, remainingIssues, layouts, layoutRepaired,
+    ...(brief.length ? { brief, briefNotes } : {}), briefRepaired, cutsFixed,
+  };
 }

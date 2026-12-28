@@ -11,7 +11,7 @@ import type { Vec2 } from '../../platform/module';
 import type { DrawingDto } from '../drawing';
 import { SnapIndex, findSnap, isLineSnap, modesFor, snapsOn, type SnapMode } from './snaps';
 import { DEFAULT_PREFS, usePrefs } from '../../app/prefs';
-import { fromFrame, isIdentity, toFrame, ucsOf, useLocation, type Frame } from '../../app/location';
+import { fromFrame, isIdentity, projectPoints, toFrame, ucsOf, useLocation, type Frame } from '../../app/location';
 import { fromJson, intersectPrims, keyPoints, nearestOnShape, prims, type Shape } from './shapes';
 import { applyOrtho } from './input';
 import { hvHold, track, trackOnOrtho, type Guide } from './tracking';
@@ -25,6 +25,7 @@ import { viewFrameAt } from '../viewFrame';
 import { insetUnder } from '../insetMap';
 import { usePaneIndex } from '../../app/pane';
 import { registerCadHost } from './hosts';
+import { holdCompound } from './snapCompound';
 
 /** What holds an aimed point that no object snap took: the ortho line from the base (on, or Shift held), a polar angle from the base, or a tracking guide through an acquired point. */
 export type AimLock = 'ortho' | 'polar' | 'tracking' | 'parallel' | 'tangent' | 'own';
@@ -254,8 +255,8 @@ export function useCadCanvas(o: {
   extra?: Shape[];
   /** Pixels per metre. */
   scale: number;
-  /** Anything selectable under a point (the view's own picking). */
-  pickAny: (p: Vec2) => string | null;
+  /** Anything selectable under a point (the view's own picking); `linked`: a linked element too (the tag tool's, decision 4491). */
+  pickAny: (p: Vec2, o?: { linked?: boolean }) => string | null;
   /** A model element under a point, drafting and annotations left out. */
   pickModel?: (p: Vec2) => string | null;
   /** An element's outline in this view (a plan's modelling lines), for previews and the move's ghost. */
@@ -336,7 +337,7 @@ export function useCadCanvas(o: {
         for (const [id, list] of drafts) for (const s of list) { const d = nearestOnShape(s, p).dist; if (d <= tol) out.push({ id, shape: s, d }); }
         return out.sort((a, b) => a.d - b.d);
       },
-      pickAny: (p) => pickRef.current(p),
+      pickAny: (p, o) => pickRef.current(p, o),
       pickModel: (p) => pickModelRef.current?.(p) ?? null,
       pickLevel: (p) => levelLineAt(p, 8 / scaleRef.current, marks),
       shapeOf: (id) => drafts.get(id)?.[0] ?? null,
@@ -377,7 +378,7 @@ export function useCadCanvas(o: {
     const near = snapping ? nearRef.current?.(raw, tol) ?? [] : [];
     const shapes = near.length ? indexed.concat(near) : indexed;
     const index = near.length ? { query: (lo: Vec2, hi: Vec2) => [...indexedIndex.query(lo, hi), ...near.map((_, i) => indexed.length + i)] } : indexedIndex;
-    const s = snapping ? findSnap(raw, shapes, index, { tolerance: tol, modes: modesFor(cad.snapOverride, prefs.snapModes, cad.gridOnly), from: base, wallAxes: wallAxesRef.current, gridAxes: gridAxesRef.current, curves: curvesRef.current, divisions: prefs.snapDivisions, distance: prefs.snapDistance }) : null;
+    const s = snapping ? findSnap(raw, shapes, index, { tolerance: tol, modes: modesFor(cad.snapOverride, prefs.snapModes, cad.gridOnly), from: base, wallAxes: wallAxesRef.current, gridAxes: gridAxesRef.current, curves: curvesRef.current, divisions: prefs.snapDivisions, distance: prefs.snapDistance, origins: planRef.current ? projectPoints(useLocation.getState().loc) : undefined }) : null;
     const modes = modesFor(cad.snapOverride, prefs.snapModes, cad.gridOnly);
     if (s && !isLineSnap(s)) {
       // Resting on a snap acquires it for the guide lines, and an end of a line or an arc for the Extension snap (issue #189).
@@ -395,9 +396,12 @@ export function useCadCanvas(o: {
     const frame = planRef.current ? ucsOf(useLocation.getState().loc) ?? axesRef.current : null;
     // "Grid only": no guides, no relations, no grid snapping: the point is on a grid axis or where the cursor is (ortho and polar stay the user's).
     const gridOnlyNow = cad.gridOnly && !cad.snapOverride;
-    const aimed = resolveAim(raw, { base, ortho: cad.ortho || !!o2.orthoHeld, polar: cad.polar, polarStep: prefs.polarStep, snap: s ? { point: s.point, mode: s.mode, shape: s.on ?? shapes[s.shape], along: s.along } : null, acquired: gridOnlyNow ? [] : acquired.current, tol, grid: gridOnlyNow ? undefined : o2.grid, frame, along: o2.along, relate: gridOnlyNow ? undefined : { ...related, reach: 40 / scaleRef.current }, extensions: !cad.step?.raw && snapsOn(cad.snapOverride, cad.osnap, cad.gridOnly) && modes.has('extension') ? extended.current : undefined,
+    const aimed0 = resolveAim(raw, { base, ortho: cad.ortho || !!o2.orthoHeld, polar: cad.polar, polarStep: prefs.polarStep, snap: s ? { point: s.point, mode: s.mode, shape: s.on ?? shapes[s.shape], along: s.along } : null, acquired: gridOnlyNow ? [] : acquired.current, tol, grid: gridOnlyNow ? undefined : o2.grid, frame, along: o2.along, relate: gridOnlyNow ? undefined : { ...related, reach: 40 / scaleRef.current }, extensions: !cad.step?.raw && snapsOn(cad.snapOverride, cad.osnap, cad.gridOnly) && modes.has('extension') ? extended.current : undefined,
       // H and V (decision 1790): not on a pick, not with a snap armed, not in "Grid only".
       hv: cad.step?.raw || cad.step?.want === 'pick' || cad.snapOverride || gridOnlyNow ? undefined : { tol, anchors: o2.square ?? (o2.along && !o2.along.round ? [o2.along.from] : undefined) } });
+    // A compound snap waiting for its last point (.X, .Y, Mid between 2 points) holds the cursor, with its guide.
+    const held = cad.snapCompound ? holdCompound(cad.snapCompound, aimed0.point) : null;
+    const aimed = held ? { ...aimed0, point: held.point, guides: [...aimed0.guides, ...held.guides], ...(held.moved ? { mode: undefined } : {}) } : aimed0;
     // The drafted shape the point lies on: the snap's own, else the first drafted shape through the point (the model's lines may be found first where they coincide).
     const owner = aimed.mode ? (s && aimed.mode === s.mode && s.shape >= 0 ? owners[s.shape] : null) ?? draftThrough(drafts, aimed.point, aimed.mode) : null;
     return owner ? { ...aimed, raw, shapeId: owner } : { ...aimed, raw };

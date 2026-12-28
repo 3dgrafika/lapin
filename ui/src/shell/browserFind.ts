@@ -14,6 +14,7 @@ import { planViewIdOf } from '../viewport/storeyPlan';
 import { sheetOfPaper } from '../viewport/paperView';
 import type { BrowserItem, SetGroup } from './browserSets';
 import type { MenuItem } from './ContextMenu';
+import { toolDefaultsOf } from '../app/toolDefaults';
 
 /** The view, sheet or schedule a pane or a tab shows (a level's default plan as `plan:<storey>`, {3D} as `3d`); null for a module's own view. */
 export function viewIdOfTab(t: Pane & { storeyId?: string | null }, nodes: ReadonlyMap<string, NodeDto>): string | null {
@@ -29,7 +30,7 @@ export function viewIdOfTab(t: Pane & { storeyId?: string | null }, nodes: Reado
 }
 
 /** The browser's fold under a set for each kind of item (ProjectBrowser's `Kind` ids). */
-const KIND_FOLD: Record<BrowserItem['kind'], string> = { plan: 'plans', section: 'sections', elevation: 'elevations', plane: 'planes', '3d': '3d', sheet: 'sheets', schedule: 'schedules', profile: 'profiles', site: 'site' };
+const KIND_FOLD: Record<BrowserItem['kind'], string> = { plan: 'plans', section: 'sections', elevation: 'elevations', plane: 'planes', drafting: 'drafting', '3d': '3d', sheet: 'sheets', schedule: 'schedules', profile: 'profiles', site: 'site' };
 
 /**
  * The folds to open so the item `id` shows: the Site's, or the first set holding it and its kind there (a callout's
@@ -69,6 +70,23 @@ export function placedOn(nodes: ReadonlyMap<string, NodeDto>): Map<string, NodeD
   return on;
 }
 
+/**
+ * The views and schedules placed on a sheet, each once, in the order they were placed (GitHub issue 234): what the browser lists
+ * under the sheet. A viewport with content of its own (a legend, a note) has no view and is not listed; a view that is no longer
+ * there (`nameOf` gives null) is left out.
+ */
+export function viewsOnSheet(sheet: NodeDto, nameOf: (viewId: string) => string | null): { id: string; name: string }[] {
+  const vps = Array.isArray(sheet.props.viewports) ? (sheet.props.viewports as { viewId?: unknown }[]) : [];
+  const out: { id: string; name: string }[] = [];
+  for (const v of vps) {
+    const id = v?.viewId;
+    if (typeof id !== 'string' || out.some((o) => o.id === id)) continue;
+    const name = nameOf(id);
+    if (name != null) out.push({ id, name });
+  }
+  return out;
+}
+
 const sheetNumber = (s: NodeDto): string => String(s.props.number ?? '');
 
 /** A sheet as the interface names it: A-101 · Plans. */
@@ -93,7 +111,19 @@ export function matchingSheets(nodes: ReadonlyMap<string, NodeDto>, typed: strin
 }
 
 /** The paper a new sheet takes: the last sheet's (its size and orientation), else A3 landscape. */
+/** The paper the project keeps for new sheets (★ Use for new, audit P13), or null. */
+export function keptPaper(nodes: ReadonlyMap<string, NodeDto>): Record<string, unknown> | null {
+  const d = toolDefaultsOf(nodes);
+  return d.sheetPaper ? { paper: d.sheetPaper, orientation: d.sheetOrientation ?? 'landscape' } : null;
+}
+
+/** A new sheet's paper from a button that makes one: the project's for new sheets, else A3 as before. */
+export const newSheetPaper = (nodes: ReadonlyMap<string, NodeDto>): Record<string, unknown> => keptPaper(nodes) ?? { paper: 'A3' };
+
 export function paperForNew(nodes: ReadonlyMap<string, NodeDto>): Record<string, unknown> {
+  // The project's paper for new sheets (★ Use for new, audit P13) first.
+  const kept = keptPaper(nodes);
+  if (kept) return kept;
   const last = matchingSheets(nodes, '').at(-1);
   if (!last) return { paper: 'A3' };
   const p: Record<string, unknown> = { paper: last.props.paper ?? 'A3', orientation: last.props.orientation ?? 'landscape' };

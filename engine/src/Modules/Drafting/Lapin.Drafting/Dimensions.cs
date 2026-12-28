@@ -15,7 +15,9 @@ namespace Lapin.Drafting;
 /// edge's direction kept in the element's own frame (its axis, its placement and rotation, its outline's first side, its
 /// path's first piece), so the end follows a move, a turn, a thicker wall, a wider stair; elements without a frame keep
 /// the point from their middle (the old way). <see cref="FrameRev"/> 2: the rotation read in degrees, as every element
-/// keeps it (older ends read it in radians, brought up to date as a project opens: <see cref="DimensionFrameUpgrade"/>);</item>
+/// keeps it (older ends read it in radians, brought up to date as a project opens: <see cref="DimensionFrameUpgrade"/>).
+/// <see cref="Off"/>: on a line parallel to the face, that far to the left of its direction (a room's finished face in front
+/// of the wall's, forum topic 620), so it follows the face;</item>
 /// <item>"grid": a grid axis (by its tag), how far along it;</item>
 /// <item>"axis": a wall's (or beam's) centre line, how far along it;</item>
 /// <item>"opening": a door's, window's or bare opening's place in its wall (forum topic 78): <c>local</c> from its
@@ -58,6 +60,7 @@ public sealed record DimEndRef(string Kind, string Element, Vec2 Offset, Vec2 Di
                     if (FrameRev > 0) o["frame"] = FrameRev;
                 }
                 if (Len is { } len) o["len"] = len;
+                if (Math.Abs(Off) > 1e-12) o["off"] = Off;
                 break;
         }
         return o;
@@ -74,7 +77,7 @@ public sealed record DimEndRef(string Kind, string Element, Vec2 Offset, Vec2 Di
             case "vertex" when (string?)o["element"] is { Length: > 0 } e && Json.Number(o["index"]) is { } ix && ix >= 0: return new("vertex", e, default, default, S: Math.Floor(ix));
             case "opening" when (string?)o["element"] is { Length: > 0 } e && V(o["local"]) is { } l: return new("opening", e, default, default, l, V(o["localDir"]));
             case "edge" when (string?)o["element"] is { Length: > 0 } e && V(o["offset"]) is { } off && V(o["dir"]) is { } d:
-                return new("edge", e, off, d, V(o["local"]), V(o["localDir"]), Len: Json.Number(o["len"]), FrameRev: (int)(Json.Number(o["frame"]) ?? 0));
+                return new("edge", e, off, d, V(o["local"]), V(o["localDir"]), Len: Json.Number(o["len"]), FrameRev: (int)(Json.Number(o["frame"]) ?? 0), Off: Json.Number(o["off"]) ?? 0);
         }
         return null;
     }
@@ -283,8 +286,16 @@ public static class Dimensions
         if (viewKind == "plan" && r.Local is { } local && r.LocalDir is { } ld && Frame(m.Get(r.Element), r.FrameRev) is { } frame && Middle(d, r.Element) != null)
         {
             (q, dir) = (FromLocal(frame, local), DirFromLocal(frame, ld).Normalized());
-            // A face along an element made longer or shorter (an end dragged along it): the point stays where it was measured (report #126).
-            if (Math.Abs(ld.Normalized().Y) < Parallel && r.Len is { } len0 && hint is { } h && LengthOf(m.Get(r.Element)) is { } len1 && Math.Abs(len1 - len0) > 1e-6) q = h;
+            var along = Math.Abs(ld.Normalized().Y) < Parallel;
+            if (r.Len is { } len0 && LengthOf(m.Get(r.Element)) is { } len1 && Math.Abs(len1 - len0) > 1e-6)
+            {
+                // A face along an element made longer or shorter (an end dragged along it): the point stays where it was measured
+                // (report #126), taken onto the face's line where it is now, so an end dragged across (the wall turned) keeps it on it.
+                if (along) { if (hint is { } h) q = FromLocal(frame, new Vec2(ToLocal(frame, h).X, local.Y)); }
+                // A face at the element's end (across it, or mitred): kept from that end, so it follows the end dragged however far
+                // or the element turned however much (in-app report #375: kept from the start, it was lost past the reach below).
+                else if (local.X > len0 / 2) q = FromLocal(frame, local + new Vec2(len1 - len0, 0));
+            }
         }
         else if (Middle(d, r.Element) is { } mid)
             (q, dir) = (mid + r.Offset, r.Dir);
@@ -300,7 +311,37 @@ public static class Dimensions
             var dist = (q - onLine).Length;
             if (dist <= Reach && (best == null || dist < best.Value.Dist)) best = (dist, onLine);
         }
-        return best?.P;
+        // Off: a line parallel to the face, as far to the left of its direction (forum topic 620).
+        return best is { } hit ? hit.P + (Math.Abs(r.Off) > 1e-12 ? dir.Normalized().Perp * r.Off : default) : null;
+    }
+
+    /// <summary>
+    /// The end <paramref name="r"/> (held at <paramref name="from"/>) held at <paramref name="to"/> instead, on the same thing:
+    /// a face's end slid along the face and moved off it square (<see cref="DimEndRef.Off"/>), an axis's along it and off it,
+    /// so it follows what it held on as the first did (a room's string to its finished face, forum topic 620). Null for an
+    /// end that cannot be moved off what it holds on (a jamb, a grid, a drafted point).
+    /// </summary>
+    public static DimEndRef? Moved(IModelView m, DimEndRef? r, Vec2 from, Vec2 to)
+    {
+        if (r == null) return null;
+        var v = to - from;
+        if (v.Length < 1e-9) return r;
+        switch (r.Kind)
+        {
+            case "edge":
+            {
+                var dir = r.Dir.Normalized();
+                var along = Vec2.Dot(v, dir);
+                var local = r.Local is { } l && Frame(m.Get(r.Element), r.FrameRev) is { } f ? ToLocal(f, FromLocal(f, l) + dir * along) : r.Local;
+                return r with { Offset = r.Offset + dir * along, Local = local, Off = r.Off + Vec2.Dot(v, dir.Perp) };
+            }
+            case "axis" when m.Get(r.Element) is { } w && Frame(w) is { } fa:
+            {
+                var along = Vec2.Dot(v, fa.U);
+                return r with { S = r.S + along, S2 = r.S2 - along, Off = r.Off + Vec2.Dot(v, fa.U.Perp) };
+            }
+        }
+        return null;
     }
 
     /// <summary>The points of a drafted line or polyline (null: not a drafted shape with corners: a circle, an arc, a hatch, or not drafted at all).</summary>
@@ -502,6 +543,79 @@ public static class Dimensions
         return o;
     }
 
+    /// <summary>A string set to show EQ (in-app report #321, Revit's equality display): <c>eq</c> true.</summary>
+    public const string EqAttr = "eq";
+
+    /// <summary>Two segments this near (m) are equal for EQ: half a millimetre, what a dimension rounds to.</summary>
+    public const double EqTolerance = 5e-4;
+
+    /// <summary>Whether a string is set to show EQ.</summary>
+    public static bool IsEq(JsonObject attrs) => attrs[EqAttr] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+
+    /// <summary>
+    /// The texts a string is drawn with: its own (<see cref="TextsOf"/>), and on a string set to EQ whose segments are equal
+    /// now (within <see cref="EqTolerance"/>, measured along <paramref name="u"/>), "EQ" over each segment that has no text of its
+    /// own (in-app report #321). Worked out on every draw: once what it measures moves apart, the values come back.
+    /// </summary>
+    public static List<string?> ShownTexts(Entity dim, IReadOnlyList<Vec2> pts, Vec2 u)
+    {
+        var texts = TextsOf(dim.Attrs, pts.Count - 1);
+        if (!IsEq(dim.Attrs) || pts.Count < 3 || !AreEqual(pts, u)) return texts;
+        return texts.Select(t => (string?)(t ?? "EQ")).ToList();
+    }
+
+    /// <summary>Whether a string's segments, measured along <paramref name="u"/>, are all one length (and not none).</summary>
+    public static bool AreEqual(IReadOnlyList<Vec2> pts, Vec2 u)
+    {
+        var lengths = Enumerable.Range(0, pts.Count - 1).Select(i => Math.Abs(Vec2.Dot(pts[i + 1] - pts[i], u))).ToList();
+        return lengths.Count > 0 && lengths[0] > EqTolerance && lengths.All(l => Math.Abs(l - lengths[0]) <= EqTolerance);
+    }
+
+    /// <summary>
+    /// A string made equal (in-app report #321, Revit's EQ): its first and last points stay, and what each point between them holds
+    /// on moves along the string so that every segment is one length, the total over the count. An element held at two points
+    /// moves once when both go the same way, else it is refused, as is one held by an end that stays or a point holding on
+    /// nothing that would have to move. The stored points follow, as <see cref="Drive"/> keeps them.
+    /// </summary>
+    public static void Equalize(ICommandContext ctx, Entity dim, ViewDrawing d, string viewKind)
+    {
+        var stations = Stations(dim);
+        if (stations.Count < 3) throw new CommandException("EQ needs a string of three points or more.");
+        var (pts, orphan) = Points(ctx.Model, viewKind, dim, d);
+        if (orphan) throw new CommandException("The dimension lost its element: free it first.");
+        if (Along(dim, pts) is not { } u) throw new CommandException("The dimension measures nothing.");
+        var n = pts.Count - 1;
+        var (s0, sn) = (0.0, Vec2.Dot(pts[n] - pts[0], u));
+        if (Math.Abs(sn) < EqTolerance) throw new CommandException("The dimension measures nothing.");
+        var push = new Dictionary<string, (DimEndRef Ref, double By)>();
+        var by = new double[pts.Count];
+        for (var i = 1; i < n; i++)
+        {
+            by[i] = s0 + (sn - s0) * i / n - Vec2.Dot(pts[i] - pts[0], u);
+            if (Math.Abs(by[i]) < 1e-9) continue;
+            if (stations[i].Ref is not { } r) throw new CommandException("A point between the ends holds on nothing: there is nothing to move there.");
+            var key = Key(r);
+            if (stations[0].Ref is { } r0 && Key(r0) == key || stations[n].Ref is { } rn && Key(rn) == key)
+                throw new CommandException("A point between the ends holds on the same element as an end, which stays.");
+            if (push.TryGetValue(key, out var was) && Math.Abs(was.By - by[i]) > 1e-9)
+                throw new CommandException("A point between the ends holds on an element held at another point too: it cannot move two ways.");
+            push[key] = (r, by[i]);
+        }
+        // An element held at an interior point that does not move stays put: refuse when another of its points would move it.
+        for (var i = 1; i < n; i++)
+            if (stations[i].Ref is { } r && push.TryGetValue(Key(r), out var p) && Math.Abs(p.By - by[i]) > 1e-9)
+                throw new CommandException("A point between the ends holds on an element held at another point too: it cannot move two ways.");
+        foreach (var (r, b) in push.Values) Move(ctx, r, u * b);
+        var next = stations.Select((s, i) => (s.Ref is { } r && push.ContainsKey(Key(r)) ? pts[i] + u * push[Key(r)].By : pts[i], s.Ref)).ToList();
+        if (ctx.Model.Get(dim.Id) is { } now)
+        {
+            var attrs = now.CloneAttrs();
+            Write(attrs, next);
+            attrs[EqAttr] = true;
+            ctx.Replace(now.With(attrs: attrs));
+        }
+    }
+
     /// <summary>
     /// A string's points and texts written into <paramref name="attrs"/> (<c>pts</c>,
     /// <c>refs</c> when any point holds on something, <c>texts</c> when any segment
@@ -623,13 +737,17 @@ public static class Dimensions
         }
         var room = new TextRoom();
         foreach (var s in strings)
-            Obstacles(c, s.Dim.Id, s.Pts, s.Lay, ParamsOf(s.Dim), TextsOf(s.Dim.Attrs, s.Pts.Count - 1), OffsetsOf(s.Dim.Attrs, s.Pts.Count - 1), room, ref openings, DimensionSegments.Of(s.Dim.Attrs, s.Pts.Count - 1));
+            Obstacles(c, s.Dim.Id, s.Pts, s.Lay, ParamsOf(s.Dim), ShownTexts(s.Dim, s.Pts, s.Lay.U), OffsetsOf(s.Dim.Attrs, s.Pts.Count - 1), room, ref openings, DimensionSegments.Of(s.Dim.Attrs, s.Pts.Count - 1));
         foreach (var s in strings)
-            if (Draw(c, s.Dim.Id, s.Pts, s.Lay, ParamsOf(s.Dim), TextsOf(s.Dim.Attrs, s.Pts.Count - 1), OffsetsOf(s.Dim.Attrs, s.Pts.Count - 1), s.Orphan, ref openings, room, DimensionSegments.Of(s.Dim.Attrs, s.Pts.Count - 1)) is { } mk) yield return mk;
+            if (Draw(c, s.Dim.Id, s.Pts, s.Lay, ParamsOf(s.Dim), ShownTexts(s.Dim, s.Pts, s.Lay.U), OffsetsOf(s.Dim.Attrs, s.Pts.Count - 1), s.Orphan, ref openings, room, DimensionSegments.Of(s.Dim.Attrs, s.Pts.Count - 1)) is { } mk) yield return mk;
     }
 
     /// <summary>One segment's value as its style places it: the text, its angle, its place and baseline, its opening's height rows.</summary>
-    sealed record SegValue(string Text, double Readable, Vec2 Up, Vec2 Su, Vec2 Mid, Vec2 At, string Baseline, List<string>? Rows, double RowsTop);
+    sealed record SegValue(string Text, double Readable, Vec2 Up, Vec2 Su, Vec2 Mid, Vec2 At, string Baseline, List<string>? Rows, double RowsTop, bool Raised = false)
+    {
+        /// <summary>A text of this value's (the value, a row) as wide as it is drawn: its raised millimetres smaller (forum topic 625).</summary>
+        public double Width(string s, TextStyle text) => Raised ? RaisedDigits.Width(s, text.Height, null, text.Bold) : BuildupText.Measure(s, text.Height, text.Bold);
+    }
 
     /// <summary>
     /// Each segment's value (null: a segment of no length, or one left out of the drawing) as the style puts it, before anything
@@ -645,7 +763,7 @@ public static class Dimensions
             if (Math.Abs(Vec2.Dot(line[i + 1] - line[i], u)) < 1e-6 || looks?[i]?.Hide == true) { o.Add(null); continue; }
             var (qa, qb) = (line[i], line[i + 1]);
             var su = Vec2.Dot(qb - qa, u) >= 0 ? u : -u;
-            var value = DimensionSegments.Shown(texts[i], Standards.FormatDimension(Math.Abs(Vec2.Dot(qb - qa, u)), style.Unit, style.Precision, style.SuppressesZeros));
+            var value = DimensionSegments.Shown(texts[i], Standards.FormatDimension(Math.Abs(Vec2.Dot(qb - qa, u)), style));
             var angle = Math.Atan2(su.Y, su.X) * 180 / Math.PI;
             var readable = Standards.ReadableUpDeg(angle);
             var up = new Vec2(-Math.Sin(readable * Math.PI / 180), Math.Cos(readable * Math.PI / 180));
@@ -658,14 +776,15 @@ public static class Dimensions
             };
             List<string>? rows = null;
             double top = 0;
-            // A segment across a door, a window or a bare opening: its height under the line (decision 338).
-            if (style.OpeningHeight != "off" && (texts[i] == null || DimensionSegments.HasValue(texts[i])) && OpeningHeights.Spanned(c, openings ??= OpeningHeights.Of(c), pts[i], pts[i + 1], u) is { } opening)
+            // A segment across a door, a window or a bare opening: its height under the line (decision 338), read from the model
+            // whatever its width says, its own text too (GitHub #375: a width typed over its measure kept no height).
+            if (style.OpeningHeight != "off" && OpeningHeights.Spanned(c, openings ??= OpeningHeights.Of(c), pts[i], pts[i + 1], u) is { } opening)
             {
                 var h = text.Height * mm;
                 top = style.Placement switch { "centered" => h * 0.5 + style.TextGap * mm, "below" => style.TextGap * mm + h * OpeningHeights.Pitch, _ => style.TextGap * mm };
-                rows = OpeningHeights.Rows(style.OpeningHeight, opening, style.Unit, style.Precision, style.SuppressesZeros, style.OpeningText);
+                rows = OpeningHeights.Rows(opening, style);
             }
-            o.Add(new SegValue(value, readable, up, su, mid, tat, baseline, rows, top));
+            o.Add(new SegValue(value, readable, up, su, mid, tat, baseline, rows, top, style.RaisesMillimetres));
         }
         return o;
     }
@@ -679,7 +798,7 @@ public static class Dimensions
         {
             if (values[i] is not { } v) continue;
             var r = new Vec2(v.Up.Y, -v.Up.X);
-            var w = BuildupText.Measure(v.Text, text.Height, text.Bold) * mm;
+            var w = v.Width(v.Text, text) * mm;
             var length = (lay.Line[i + 1] - lay.Line[i]).Length;
             var centre = v.Baseline == "middle" ? v.At : v.At + v.Up * (h / 2);
             o.Add(new(i, v.Mid, length, r, v.Up, centre, w, h, DimensionTextPlacement.Fits(w, length, mm), moved[i] != null));
@@ -696,7 +815,7 @@ public static class Dimensions
         for (var k = 0; k < v.Rows.Count; k++)
         {
             var at = v.Mid - v.Up * (v.RowsTop + h + k * h * OpeningHeights.Pitch) + by;
-            yield return new TextRoom.Box(owner, TextRoom.Kind.Text, at + v.Up * (h / 2), r, v.Up, BuildupText.Measure(v.Rows[k], text.Height, text.Bold) * mm / 2, h / 2);
+            yield return new TextRoom.Box(owner, TextRoom.Kind.Text, at + v.Up * (h / 2), r, v.Up, v.Width(v.Rows[k], text) * mm / 2, h / 2);
         }
     }
 
@@ -709,7 +828,7 @@ public static class Dimensions
         var h = text.Height * mm;
         var r = new Vec2(v.Up.Y, -v.Up.X);
         var centre = v.Baseline == "middle" ? at : at + v.Up * (h / 2);
-        var boxes = new List<TextRoom.Box> { new(owner, TextRoom.Kind.Text, centre, r, v.Up, BuildupText.Measure(value, text.Height, text.Bold) * mm / 2, h / 2) };
+        var boxes = new List<TextRoom.Box> { new(owner, TextRoom.Kind.Text, centre, r, v.Up, v.Width(value, text) * mm / 2, h / 2) };
         boxes.AddRange(RowBoxes(owner, v, text, mm, by));
         return DimensionTextPlacement.LeaderEnd(boxes, v.Mid, DimensionTextPlacement.LeaderGap * mm);
     }
@@ -813,7 +932,7 @@ public static class Dimensions
             if (style.Arrow == "arrow")
             {
                 var s = style.ArrowSize * mm;
-                var outside = DimensionSegments.ArrowsOutside(looks[i], style.ArrowFit, values[i], s, BuildupText.Measure(v.Text, text.Height, text.Bold) * mm, mm);
+                var outside = DimensionSegments.ArrowsOutside(looks[i], style.ArrowFit, values[i], s, v.Width(v.Text, text) * mm, mm);
                 foreach (var (q, inward, first) in new[] { (qa, su, true), (qb, -su, false) })
                 {
                     if (looks[i]?.HidesHalf(first) == true) continue;
@@ -846,7 +965,9 @@ public static class Dimensions
                         mk.Line(mid, end, "DIMENSION", Pens.Default.Hatch, color);
                 }
             }
-            mk.Text(new PenText(tat, value, text.Height, readable, "middle", baseline, text.Bold, text.Font, text.Italic) { Dimension = $"{owner}#{i}" }, textColor);
+            // Its raised millimetres (forum topic 625) as smaller digits lifted, each a text of the segment's.
+            void Put(PenText t) { foreach (var piece in v.Raised ? RaisedDigits.Pieces(t, mm) : [t]) mk.Text(piece, textColor); }
+            Put(new PenText(tat, value, text.Height, readable, "middle", baseline, text.Bold, text.Font, text.Italic) { Dimension = $"{owner}#{i}" });
             dimTexts[i] = (tat, value);
             textAt.Add((JsonNode)J(tat));
             autoAt.Add(auto.TryGetValue(i, out var a) ? (JsonNode)J(a) : null);
@@ -856,10 +977,10 @@ public static class Dimensions
             {
                 var h = text.Height * mm;
                 for (var k = 0; k < rows.Count; k++)
-                    mk.Text(new PenText(mid - up * (v.RowsTop + h + k * h * OpeningHeights.Pitch) + (moved[i] ?? default), rows[k], text.Height, readable, "middle", "bottom", text.Bold, text.Font, text.Italic) { Dimension = $"{owner}#{i}" }, textColor);
+                    Put(new PenText(mid - up * (v.RowsTop + h + k * h * OpeningHeights.Pitch) + (moved[i] ?? default), rows[k], text.Height, readable, "middle", "bottom", text.Bold, text.Font, text.Italic) { Dimension = $"{owner}#{i}" });
             }
         }
-        DxfSegments(mk, owner, pts, line, u, ts, dimTexts, mm);
+        DxfSegments(mk, owner, pts, line, u, ts, dimTexts, mm, style.RaisesMillimetres);
         mk.Snaps.AddRange(line);
         // For the grips: the points as drawn now, and where each lands on the dimension line.
         mk.Data = new JsonObject
@@ -880,7 +1001,7 @@ public static class Dimensions
     /// one segment: a stroke at a station (its extension line, its tick) to the segment starting there (the last station's to the
     /// last segment), any other (a piece of the dimension line, a leader) to the segment whose span along the line holds its middle.
     /// </summary>
-    static void DxfSegments(ViewMark mk, string owner, IReadOnlyList<Vec2> pts, IReadOnlyList<Vec2> line, Vec2 u, IReadOnlyList<double> ts, (Vec2 At, string Text)?[] texts, double mm)
+    static void DxfSegments(ViewMark mk, string owner, IReadOnlyList<Vec2> pts, IReadOnlyList<Vec2> line, Vec2 u, IReadOnlyList<double> ts, (Vec2 At, string Text)?[] texts, double mm, bool raised = false)
     {
         var n = pts.Count - 1;
         if (n < 1) return;
@@ -905,7 +1026,7 @@ public static class Dimensions
         }
         for (var i = 0; i < n; i++)
             if (texts[i] is { } tx)
-                mk.Dimensions.Add(new PenDimension($"{owner}#{i}", pts[i], pts[i + 1], line[i + 1], u, tx.At, tx.Text, strokes[i]));
+                mk.Dimensions.Add(new PenDimension($"{owner}#{i}", pts[i], pts[i + 1], line[i + 1], u, tx.At, tx.Text, strokes[i]) { Raised = raised });
     }
 
     /// <summary>
@@ -923,7 +1044,7 @@ public static class Dimensions
             var at = v.At + (moved[i] ?? (auto.TryGetValue(i, out var a) ? a : default));
             // Moved off the line (by hand or by the placement): the line runs whole under it.
             if (Math.Abs(Vec2.Dot(at - o, n)) > h / 2) continue;
-            var half = BuildupText.Measure(v.Text, text.Height, text.Bold) * mm / 2 + style.TextGap * mm;
+            var half = v.Width(v.Text, text) * mm / 2 + style.TextGap * mm;
             var t = Vec2.Dot(at - o, u);
             gaps.Add((t - half, t + half));
         }
@@ -974,6 +1095,8 @@ public static class Dimensions
         if (e.Attrs["overrides"] is JsonObject o) foreach (var (k, v) in o) p["o." + k] = v?.DeepClone();
         // Its own text height (paper mm, decision 271) over the style's.
         if (e.NumOrNull("textHeight") is { } h) p["o.height"] = h;
+        // A leader note's own end (forum topic 560, decision 3870) over its text style's.
+        if (Standards.LeaderEndOf(e.Attrs["leaderEnd"]) is { } end) p["o.leaderEnd"] = end;
         // Its own extension lines left out (issue #66: first, second, both, or none of them whatever its style says) over the style's.
         if (e.Str("extSuppress") is { } sup && Standards.ExtSuppressChoices.Contains(sup)) p["o.extSuppress"] = sup;
         return p;

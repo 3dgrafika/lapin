@@ -23,7 +23,9 @@ public sealed partial class Session
     readonly Dictionary<string, HashSet<string>> _readers = [];
     /// <summary>The builds that took each shared set of reads whole (decision 2345), and the sets each key is in.</summary>
     readonly Dictionary<ReadGroup, HashSet<string>> _groupMembers = new(ReferenceEqualityComparer.Instance);
-    readonly Dictionary<string, List<ReadGroup>> _groupsOf = [];
+    // Sets, not lists (decision 4495): a class's cutters read whole make a group per revision, and the parts placed one by one each
+    // keep the one of their build, so a key was in hundreds of them and letting one go searched the list for each of its keys.
+    readonly Dictionary<string, HashSet<ReadGroup>> _groupsOf = [];
 
     /// <summary>The elements whose builds read <paramref name="key"/>: by their own reads, or by a shared set they took.</summary>
     IEnumerable<string> ReadersOf(string key)
@@ -68,7 +70,7 @@ public sealed partial class Session
     readonly System.Collections.Concurrent.ConcurrentDictionary<Solid, byte> _planesUsed = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>The shared bodies' meshes (docs/plan-instancing.md), each with the body it was tessellated from; and those the interface has.</summary>
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (object Body, SharedMesh Mesh)> _meshes = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (object Body, string Maps, SharedMesh Mesh)> _meshes = new();
     readonly HashSet<string> _meshesSent = [];
     /// <summary>
     /// One lock per shared body (docs/plan-performance.md, S1.3): the elements built on every core tessellate different bodies
@@ -357,8 +359,15 @@ public sealed partial class Session
     /// redos done again. The undo history comes back with them; the project
     /// is unsaved.
     /// </summary>
+    /// <remarks>
+    /// An edit that cannot be done again (an imported file changed since) refuses the whole recovery: the project open before
+    /// it comes back as it was, its model, undo steps, unsaved state and file, and its journal goes on (audit 24.12.2026, E1).
+    /// </remarks>
     public Diff Recover(IEnumerable<Entity> entities, IEnumerable<Relation> relations, string? path, IReadOnlyDictionary<string, string>? classModules, IEnumerable<HistoryEvent> edits)
     {
+        RefuseDuringStep(ownerToo: true);
+        var kept = _history.Keep();
+        var (keptPath, keptClasses, keptExtensions) = (Path, _foreignClasses.ToList(), _fileExtensions.ToList());
         _quiet = true;
         try
         {
@@ -375,7 +384,21 @@ public sealed partial class Session
                     case "redo": _history.Redo(e.Author ?? History.Me); break;
                 }
         }
+        catch
+        {
+            _history.PutBack(kept);
+            _foreignClasses.Clear();
+            foreach (var (k, v) in keptClasses) _foreignClasses[k] = v;
+            _fileExtensions.Clear();
+            foreach (var (k, v) in keptExtensions) _fileExtensions[k] = v;
+            Path = keptPath;
+            StartOver();
+            ForgetAll();
+            ForgetMeshes();
+            throw;
+        }
         finally { _quiet = false; }
+        _history.EndReplay();
         ForgetAll();
         return Snapshot();
     }
@@ -452,26 +475,50 @@ public sealed partial class Session
         JsonNode? r = null;
         // What a link brought in is read-only, except to the link commands and to the imports that make links.
         var allowLinked = command.StartsWith("link.", StringComparison.Ordinal) || command.EndsWith(".importDxf", StringComparison.Ordinal);
-        var t = Commit(LabelOf(entry, args), edit =>
+        var run = _cellRun;
+        // A kept material a cell makes again is taken by the call, but the model's rollback of a failed edit does not give it back.
+        var reuse = run?.SaveReuse();
+        Transaction? t;
+        try
         {
-            var ctx = new CommandContext(edit, _catalog, new QueryContext(this), allowLinked);
-            r = entry.Handler(ctx, args);
-            // What the command changed of elements a module drives, written back in the module's terms (docs/overrides.md, Driven elements).
-            Driven.After(ctx, edit, command);
-            // What follows from any command in a module's own terms (a sketch's constraints carried onto the shapes that replaced
-            // theirs), added to the command's result.
-            foreach (var f in ctx.Services.All<ICommandFollowUp>()) r = f.After(ctx, edit, command, args, r);
-            // An element that took a type in the command: the type's instance defaults it lacks (TypeDefaults).
-            TypeDefaults.Settle(edit);
-            // An instance of a component changed: the others follow, in the same undo step (docs/components.md).
-            Components.Settle(ctx, edit);
-        }, author);
-        result = r;
+            t = Commit(LabelOf(entry, args), CommandBody(entry, command, args, author, allowLinked, run, x => r = x), author);
+        }
+        catch
+        {
+            run?.RestoreReuse(reuse);
+            throw;
+        }
+        // A notebook cell run again (docs/plan-python-notebook-2.md §1.3): the ids its new elements took are the ones the script reads back.
+        result = t != null && t.Seq == 0 ? AfterReuse(r, t) : r;
+        // A step of its own that Adjust last operation can do again with other values (Session.AdjustLast.cs).
+        if (t is { Seq: not 0 }) NoteAdjustable(t, command, args, author);
         if (t == null) return Empty();
         // In an open step the journal gets the step once, when it is committed (Session.Step.cs).
         if (t.Seq != 0) Emit("tx", t);
         return DiffAfter(t);
     }
+
+    /// <summary>
+    /// What running a command does inside its transaction: its handler, then what follows from any command (the elements a module
+    /// drives, the modules' follow-ups, type defaults, components), its result handed to <paramref name="answer"/>. Shared by
+    /// <see cref="Execute(string, JsonObject, string, out JsonNode?)"/> and <see cref="AmendLast"/>.
+    /// </summary>
+    Action<IEdit> CommandBody(CommandEntry entry, string command, JsonObject args, string author, bool allowLinked, CellRun? run, Action<JsonNode?> answer) => edit =>
+    {
+        var ctx = new CommandContext(edit, _catalog, new QueryContext(this), allowLinked, author);
+        if (run != null) ctx.AnsweredByRun = (name, a) => name == "material.create" ? TakeKeptMaterial(ctx, run, a) : null;
+        var r = ctx.AnsweredByRun?.Invoke(command, args) ?? entry.Handler(ctx, args);
+        // What the command changed of elements a module drives, written back in the module's terms (docs/overrides.md, Driven elements).
+        Driven.After(ctx, edit, command);
+        // What follows from any command in a module's own terms (a sketch's constraints carried onto the shapes that replaced
+        // theirs), added to the command's result.
+        foreach (var f in ctx.Services.All<ICommandFollowUp>()) r = f.After(ctx, edit, command, args, r);
+        // An element that took a type in the command: the type's instance defaults it lacks (TypeDefaults).
+        TypeDefaults.Settle(edit);
+        // An instance of a component changed: the others follow, in the same undo step (docs/components.md).
+        Components.Settle(ctx, edit);
+        answer(r);
+    };
 
     /// <summary>The longest name a batch may give its undo step.</summary>
     public const int MaxBatchLabel = 120;
@@ -490,6 +537,7 @@ public sealed partial class Session
     {
         var t = Commit(label, edit, Author);
         if (t == null) return Empty();
+        if (t.Seq == 0) AfterReuse(null, t);
         if (t.Seq != 0) Emit("tx", t);
         // Being recovered (an import done again): the snapshot at the end draws everything once.
         return _quiet ? Empty() : DiffAfter(t);
@@ -566,7 +614,7 @@ public sealed partial class Session
         {
             if (Stale(d.Since, d.Reads)) { o.Add(new(d.Label, "stale", d.Since.Author)); continue; }
             Transaction? t;
-            try { t = Commit(d.Label, edit => d.Apply(new CommandContext(edit, _catalog, new QueryContext(this))), d.Since.Author); }
+            try { t = Commit(d.Label, edit => d.Apply(new CommandContext(edit, _catalog, new QueryContext(this), author: d.Since.Author)), d.Since.Author); }
             catch (Exception ex)
             {
                 // A background result must not take the session down: the model is as it was, the host says why.
@@ -604,6 +652,8 @@ public sealed partial class Session
     public Diff Undo(string? author = null)
     {
         author ??= Author;
+        // Adjust last operation ends with an undo or a redo (docs/plan-adjust-last.md).
+        _adjustable = null;
         RefuseDuringStep(ownerToo: true);
         if (_history.Undo(author) is not { } t) return Empty();
         Interlocked.Increment(ref _changes);
@@ -615,6 +665,8 @@ public sealed partial class Session
     public Diff Redo(string? author = null)
     {
         author ??= Author;
+        // Adjust last operation ends with an undo or a redo (docs/plan-adjust-last.md).
+        _adjustable = null;
         RefuseDuringStep(ownerToo: true);
         if (_history.Redo(author) is not { } t) return Empty();
         Interlocked.Increment(ref _changes);
@@ -623,11 +675,49 @@ public sealed partial class Session
         return DiffAfterUndoing(t);
     }
 
+    /// <summary>
+    /// <paramref name="count"/> of <paramref name="author"/>'s steps undone in one go (the Undo list, forum topic 555, decision
+    /// 3872), stopping where the history ends: each one as <see cref="Undo(string?)"/> does it, journalled one by
+    /// one, with one diff for them all. In a shared history a step refused (someone changed it since) ends the run there: what was
+    /// undone before it stays undone, and the refusal is said as a warning (thrown when it is the first).
+    /// </summary>
+    public Diff Undo(string? author, int count) => count <= 1 ? Undo(author) : Steps(author ?? Author, count, undo: true);
+
+    /// <summary><paramref name="count"/> of <paramref name="author"/>'s undone steps done again in one go, as <see cref="Undo(string?, int)"/>.</summary>
+    public Diff Redo(string? author, int count) => count <= 1 ? Redo(author) : Steps(author ?? Author, count, undo: false);
+
+    Diff Steps(string author, int count, bool undo)
+    {
+        // Adjust last operation ends with an undo or a redo (docs/plan-adjust-last.md).
+        _adjustable = null;
+        RefuseDuringStep(ownerToo: true);
+        var done = new List<Transaction>();
+        try
+        {
+            for (var i = 0; i < count; i++)
+            {
+                if ((undo ? _history.Undo(author) : _history.Redo(author)) is not { } t) break;
+                Interlocked.Increment(ref _changes);
+                Changed(t);
+                if (undo) { if (t.Reverts != null) Emit("tx", t); else Emit("undo", t, author); }
+                else if (t.Redoes != null) Emit("tx", t); else Emit("redo", t, author);
+                // Alone, an undo hands back the transaction it took off, whose changes ran the other way.
+                done.Add(undo && t.Reverts == null ? History.Backwards(t) : t);
+            }
+        }
+        catch (ModelException ex) when (done.Count > 0)
+        {
+            lock (_warnings) _warnings.Add(ex.Message);
+        }
+        if (done.Count == 0) return Empty();
+        return DiffAfterUndoing(History.Fold(done.Count == 1 ? done[0].Label : $"{(undo ? "Undo" : "Redo")} {done.Count} steps", done));
+    }
+
     /// <summary>The document's state as <paramref name="author"/> sees it: their own undo and redo.</summary>
     public DocState StateFor(string author) => State() with
     {
         CanUndo = _history.CanUndoOf(author), CanRedo = _history.CanRedoOf(author),
-        UndoLabel = _history.UndoLabelOf(author), RedoLabel = _history.RedoLabelOf(author),
+        UndoLabel = _history.UndoLabelOf(author), RedoLabel = _history.RedoLabelOf(author), Adjust = AdjustFor(author),
     };
 
     public JsonNode? Query(string name, JsonObject args)
@@ -671,6 +761,13 @@ public sealed partial class Session
         if (_built.Count > 0) return;
         var missing = _store.Entities.Where(e => ProducerOf(e) != null).ToList();
         if (missing.Count > 0) BuildMany(missing);
+    }
+
+    /// <summary>What its render says went wrong building an element (<see cref="IQueryContext.BuildProblems"/>), built first when it is not yet.</summary>
+    public IReadOnlyList<string> BuildProblems(string id)
+    {
+        Geometry(id);
+        return _built.TryGetValue(id, out var b) && b.Item?.Diagnostics is { Count: > 0 } d ? d : [];
     }
 
     /// <summary>An element's geometry as it is now (built when first asked for).</summary>
@@ -758,11 +855,17 @@ public sealed partial class Session
         // A reference (its body from a file) measures by its file's quantities and its body, not by its class's native rules (ReferenceQuantities).
         if (ReferenceQuantities.Applies(e)) return ReferenceQuantities.Quantities(e, Geometry(id), _store);
         if (_catalog.QuantitiesOf(e.Class) is not { } producer) return [];
-        var sets = producer(e, Geometry(id), _store).ToList();
+        var geometry = Geometry(id);
+        var sets = producer(e, geometry, _store).ToList();
+        // Cuts it should have had were not made (an opening left uncut, forum topic 612): no net values, rather than its gross ones as net.
+        if (geometry is { CutsMissing: true }) sets = QuantitySets.WithoutNet(sets);
         // What other modules measure on it (a roof's panels and their accessories, IQuantityFilter).
         foreach (var f in _catalog.All<IQuantityFilter>()) sets.AddRange(f.Add(e, _store));
         return sets;
     }
+
+    /// <summary>How level a cap's face is to be drawn as a plan's cut: its normal's vertical share (as the caps' hatch lays it).</summary>
+    const double LevelCap = 0.9;
 
     /// <summary>
     /// The caps a section seen in 3D closes the cut elements with
@@ -771,8 +874,8 @@ public sealed partial class Session
     /// their outlines less the seams where one material goes on from one
     /// element into another (the 2D sections' rule). <paramref name="lift"/>
     /// moves them into the kept side, so the renderer's own clipping keeps them.
-    /// <paramref name="drawing"/>: as a sheet draws the cut, each cap with its material's section
-    /// fill and hatch, the hatch at 1:<paramref name="scale"/>.
+    /// <paramref name="drawing"/>: as a sheet draws the cut, each cap with its material's fill and hatch (a
+    /// level cap its Cut (plan) graphics, an upright one its Cut (section)), the hatch at 1:<paramref name="scale"/>.
     /// </summary>
     /// <param name="fine">The bodies as a 3D view at LOD 400 draws them (decision 415), so the caps close them.</param>
     /// <param name="maquette">The plants as a 3D view in the vegetation's maquette style draws them (decision 818).</param>
@@ -818,37 +921,59 @@ public sealed partial class Session
                 seamKeys.Add(Views.SeamKeyOf(_store, g.Parts[i].Material, cls, keys));
             }
         }
-        var (caps, faces) = SectionCaps.MakeWithFaces(solids, planes, seamKeys, lift);
         var byNode = new Dictionary<string, List<CapPart>>();
-        var patterns = drawing ? DraftingResources.Patterns(_store) : null;
+        List<CapPart> PartsOf(string id)
+        {
+            if (!byNode.TryGetValue(id, out var list)) { byNode[id] = list = []; result.Add(new CapItem(id, list)); }
+            return list;
+        }
+        if (!drawing)
+        {
+            var caps = SectionCaps.Make(solids, planes, seamKeys, lift);
+            for (var k = 0; k < caps.Length; k++)
+            {
+                var m = caps[k];
+                if (m.Indices.Length == 0) continue;
+                var (id, part, gp) = owners[k];
+                PartsOf(id).Add(new CapPart(part, gp.Color, gp.Material, m.Positions, m.Normals, m.Indices, m.Edges));
+            }
+            return result;
+        }
+        // Drawn as a sheet draws the cut: a level cap as a plan's (its material's Cut (plan) graphics), an upright one as a
+        // section's (GitHub issue #244: the box's level face took the section's hatch); a part cut by both, each face its own.
+        var grouped = SectionCaps.MakeGrouped(solids, planes, n => Math.Abs(n.Z) >= LevelCap ? 1 : 0, seamKeys, lift);
+        var cuts = new List<(int Owner, int Group, TriMesh Mesh, List<CapFace> Faces)>();
+        for (var k = 0; k < grouped.Length; k++)
+            foreach (var (g, mesh, fs) in grouped[k])
+                if (mesh.Indices.Length > 0) cuts.Add((k, g, mesh, fs));
+        var patterns = DraftingResources.Patterns(_store);
         var standard = MaterialStandards.Of(_store);
         // The types' layers' own graphics (decision 758), when any gives them: each element's layers read once.
-        var layerLooks = drawing && LayerGraphics.Any(_store) ? new Dictionary<string, IReadOnlyList<LayerBand>?>() : null;
-        var looks = new ResolvedMaterial?[caps.Length];
-        for (var k = 0; k < caps.Length && drawing; k++)
+        var layerLooks = LayerGraphics.Any(_store) ? new Dictionary<string, IReadOnlyList<LayerBand>?>() : null;
+        var looks = new ResolvedMaterial?[cuts.Count];
+        for (var c = 0; c < cuts.Count; c++)
         {
-            if (caps[k].Indices.Length == 0) continue;
-            var (id, _, gp) = owners[k];
+            var (id, _, gp) = owners[cuts[c].Owner];
+            var kind = cuts[c].Group == 1 ? "plan" : "section";
             // At the drawing's scale, its step by scale (decision 680).
-            var look = MaterialGraphics.Resolve(gp.Material == null ? null : _store.Get(gp.Material), "section", gp.Material != null && _store.Get(gp.Material) == null && !GlobalId.IsValid(gp.Material) ? gp.Material : null, scale: scale, standard: standard);
+            var cutMaterial = gp.Material == null ? null : _store.Get(gp.Material);
+            var look = MaterialGraphics.Resolve(cutMaterial, kind, gp.Material != null && cutMaterial == null && !GlobalId.IsValid(gp.Material) ? gp.Material : null, scale: scale, standard: standard,
+                textureColour: Materials.FillTextureColour(_store, cutMaterial));
             if (layerLooks != null && gp.Material != null)
             {
                 if (!layerLooks.TryGetValue(id, out var own)) layerLooks[id] = own = LayerSets.DrawnBandsOf(_store, id);
                 look = LayerGraphics.Over(look, LayerGraphics.Of(own, gp.Key, gp.Material), scale)!;
             }
-            looks[k] = look;
+            looks[c] = look;
         }
         // The batts of caps on one plane laid together, so one material's batt turns the corners its caps share (as the drawings').
-        var batts = drawing ? CapBatts(faces, looks, owners.Select(x => x.Id).ToList(), seamKeys, patterns!, scale) : null;
-        for (var k = 0; k < caps.Length; k++)
+        var batts = CapBatts([.. cuts.Select(c => c.Faces)], looks, [.. cuts.Select(c => owners[c.Owner].Id)], [.. cuts.Select(c => seamKeys[c.Owner])], patterns, scale);
+        for (var c = 0; c < cuts.Count; c++)
         {
-            var m = caps[k];
-            if (m.Indices.Length == 0) continue;
-            var (id, part, gp) = owners[k];
-            if (!byNode.TryGetValue(id, out var list)) { byNode[id] = list = []; result.Add(new CapItem(id, list)); }
-            if (!drawing) { list.Add(new CapPart(part, gp.Color, gp.Material, m.Positions, m.Normals, m.Indices, m.Edges)); continue; }
-            var (fill, hatch) = CapHatch(faces[k], looks[k]!, patterns!, scale, batts!, k);
-            list.Add(new CapPart(part, gp.Color, gp.Material, m.Positions, m.Normals, m.Indices, m.Edges, fill, hatch));
+            var (id, part, gp) = owners[cuts[c].Owner];
+            var m = cuts[c].Mesh;
+            var (fill, hatch) = CapHatch(cuts[c].Faces, looks[c]!, patterns, scale, batts, c);
+            PartsOf(id).Add(new CapPart(part, gp.Color, gp.Material, m.Positions, m.Normals, m.Indices, m.Edges, fill, hatch));
         }
         return result;
     }
@@ -968,31 +1093,86 @@ public sealed partial class Session
         var render = EmitMany(ids, grid, whole: true);
         _meshesSent.Clear();
         MaintainMemory();
+        var meshes = MeshesFor(render);
+        PartMeshesGone(render, [], reset: true);
         return new Diff(++_version, true,
             _store.Entities.Select(Dto).ToList(), [], [], [],
             render, [], State(),
-            _store.Relations.Select(Dto).ToList(), [], MeshesFor(render), []);
+            _store.Relations.Select(Dto).ToList(), [], meshes, []);
     }
 
     /// <summary>
-    /// A diff in parts of at most <paramref name="max"/> nodes, render items and relationships each, so
-    /// no frame outgrows what one message carries (a million references imported at once). The first part
-    /// keeps the reset, the removals and the meshes; each part after it has a version of its own, in order,
-    /// so the interface applies them one after the other as ordinary diffs.
+    /// The model's entities and relationships as a snapshot gives them, without building anything (<c>doc.nodes</c>): what a script
+    /// reads the model by (lapinbim's <c>lapin.model</c>), which before asked for a whole snapshot, every element built again and
+    /// its render made, each time the model had changed (docs/plan-boolean-cache.md).
     /// </summary>
-    public IReadOnlyList<Diff> Parts(Diff d, int max)
+    public Diff Nodes() =>
+        new(_version, true, _store.Entities.Select(Dto).ToList(), [], [], [], [], [], State(), _store.Relations.Select(Dto).ToList(), [], [], []);
+
+    /// <summary>A diff in parts of at most <paramref name="max"/> nodes, render items and relationships each and <see cref="PartBytes"/> of meshes and render.</summary>
+    public IReadOnlyList<Diff> Parts(Diff d, int max) => Parts(d, max, PartBytes);
+
+    /// <summary>
+    /// The most bytes of meshes and render one part of a diff carries (decision 3472): a frame's offsets are 32-bit and the window
+    /// takes each frame whole, so a bridge's 14,000 bars (3 GB of render while every copy was sent whole) failed as one frame.
+    /// </summary>
+    public const long PartBytes = 64L << 20;
+
+    /// <summary>
+    /// A diff in parts of at most <paramref name="max"/> nodes, render items and relationships each (a million references imported
+    /// at once) and about <paramref name="bytes"/> bytes of meshes and render (<see cref="WireBytes(RenderItem)"/>), so no frame
+    /// outgrows what one message carries. The first part keeps the reset and the removals; the meshes go first, before any render
+    /// item (one may use any of them); each part after the first has a version of its own, in order, so the interface applies them
+    /// one after the other as ordinary diffs. An item or a mesh larger than <paramref name="bytes"/> goes in a part alone.
+    /// </summary>
+    public IReadOnlyList<Diff> Parts(Diff d, int max, long bytes)
     {
+        if (max <= 0) max = int.MaxValue;
+        if (bytes <= 0) bytes = long.MaxValue;
+        var meshes = d.Meshes ?? [];
         var n = Math.Max(d.Nodes.Count, Math.Max(d.Render.Count, d.Relations.Count));
-        if (max <= 0 || n <= max) return [d];
+        if (n <= max && meshes.Sum(WireBytes) + d.Render.Sum(WireBytes) <= bytes) return [d];
         var o = new List<Diff>();
-        for (var k = 0; k * max < n; k++)
+        int ni = 0, ri = 0, li = 0, mi = 0;
+        while (o.Count == 0 || ni < d.Nodes.Count || ri < d.Render.Count || li < d.Relations.Count || mi < meshes.Count)
         {
-            var first = k == 0;
-            List<T> Slice<T>(IReadOnlyList<T> l) => [.. l.Skip(k * max).Take(max)];
-            o.Add(new Diff(first ? d.Version : ++_version, first && d.Reset, Slice(d.Nodes), first ? d.RemovedNodes : [], first ? d.Edges : [], first ? d.RemovedEdges : [],
-                Slice(d.Render), first ? d.RenderRemoved : [], d.State, Slice(d.Relations), first ? d.RemovedRelations : [], first ? d.Meshes : [], first ? d.MeshesRemoved : []));
+            var first = o.Count == 0;
+            long used = 0;
+            var ms = new List<SharedMesh>();
+            while (mi < meshes.Count && (ms.Count == 0 || used + WireBytes(meshes[mi]) <= bytes)) { used += WireBytes(meshes[mi]); ms.Add(meshes[mi++]); }
+            var nodes = d.Nodes.Skip(ni).Take(max).ToList();
+            ni += nodes.Count;
+            // The render once every mesh is out, in the room the meshes left (the first item of a part without meshes whatever its size).
+            var render = new List<RenderItem>();
+            if (mi == meshes.Count)
+                while (ri < d.Render.Count && render.Count < max && ((ms.Count == 0 && render.Count == 0) || used + WireBytes(d.Render[ri]) <= bytes)) { used += WireBytes(d.Render[ri]); render.Add(d.Render[ri++]); }
+            var relations = d.Relations.Skip(li).Take(max).ToList();
+            li += relations.Count;
+            o.Add(new Diff(first ? d.Version : ++_version, first && d.Reset, nodes, first ? d.RemovedNodes : [], first ? d.Edges : [], first ? d.RemovedEdges : [],
+                render, first ? d.RenderRemoved : [], d.State, relations, first ? d.RemovedRelations : [], ms, first ? d.MeshesRemoved : []));
         }
         return o;
+    }
+
+    /// <summary>About how many bytes a render item takes in a frame: its arrays as they are, its plan points and snaps as JSON numbers.</summary>
+    public static long WireBytes(RenderItem r)
+    {
+        long b = 256 + (r.Positions.Length + r.Normals.Length + r.Indices.Length + r.Edges.Length + (r.Lines?.Length ?? 0)) * 4L + r.Snaps.Length * 24L;
+        foreach (var i in r.Plan) b += 96 + i.Points.Length * 24L + (i.Text?.Length ?? 0) * 2L;
+        foreach (var x in r.Diagnostics) b += 16 + x.Length * 2L;
+        if (r.Instance is { } inst) { b += 128; foreach (var e in inst.Edges ?? []) b += (e?.Length ?? 0) * 4L; }
+        foreach (var p in r.Parts ?? []) b += WireBytes(p);
+        return b;
+    }
+
+    /// <summary>About how many bytes a mesh takes in a frame.</summary>
+    public static long WireBytes(SharedMesh m) => 128 + m.Parts.Sum(WireBytes);
+
+    static long WireBytes(RenderPart p)
+    {
+        long b = 256 + (p.Positions.Length + p.Normals.Length + p.Indices.Length + p.Edges.Length + (p.Soft?.Length ?? 0)) * 4L;
+        foreach (var l in p.Lods ?? []) b += 64 + (l.Positions.Length + l.Normals.Length + l.Indices.Length + l.Edges.Length) * 4L;
+        return b;
     }
 
     Diff Empty() => new(++_version, false, [], [], [], [], [], [], State(), [], []);
@@ -1072,8 +1252,10 @@ public sealed partial class Session
         var removedRelations = t.Relations.Where(c => _store.GetRelation(c.Id) == null).Select(c => c.Id).ToList();
 
         // Rebuild what read anything the edit touched, and the elements the edit left in the model (new ones; an undone deletion brings one back).
+        // An adjustment's diff: what it forgot the builds of as well (they read the step it did again, and are no longer its readers).
         var rebuild = touched.SelectMany(ReadersOf)
             .Concat(t.Entities.Where(c => _store.Get(c.Id) is { } now && ProducerOf(now) != null).Select(c => c.Id))
+            .Concat(_forgotten?.Keys ?? Enumerable.Empty<string>())
             .Distinct().ToList();
         var renderRemoved = new List<string>();
         var emit = new List<string>();
@@ -1084,8 +1266,12 @@ public sealed partial class Session
         // The level bands of the same elements (NearReads.Levels): read by what looks at a class across a height (a storey's free space).
         var levels = new HashSet<string>();
         var runBoxes = new List<(Vec3 Min, Vec3 Max)>();
+        // A class's members read whole (an element's cutters, decision 4495): their keys, and the boxes where those built again were and are.
+        var memberKeys = new HashSet<string>();
+        var memberBoxes = new List<(Vec3 Min, Vec3 Max)>();
         var anyCell = false;
         Dictionary<string, string>? goneClass = null;
+        HashSet<string>? raisedInEdit = null;
         string? ClassOf(string id) => _store.Get(id)?.Class
             ?? (goneClass ??= t.Entities.Where(c => c.Before != null).GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First().Before!.Class)).GetValueOrDefault(id);
         void Rebuild(IReadOnlyList<string> ids)
@@ -1094,7 +1280,8 @@ public sealed partial class Session
             var was = new Dictionary<string, (Vec3 Min, Vec3 Max)?>();
             foreach (var id in ids)
             {
-                if (_built.TryGetValue(id, out var old) && old.HadItem) hadItems.Add(id);
+                if (!_built.TryGetValue(id, out var old)) _forgotten?.TryGetValue(id, out old);
+                if (old is { HadItem: true }) hadItems.Add(id);
                 if (old?.Bounds is { } box) boxes.Add(box);
                 was[id] = old?.Bounds;
                 // Kept a while: an undo puts back what it read, and the element is as it was.
@@ -1118,17 +1305,23 @@ public sealed partial class Session
                 else if (hadItems.Contains(id)) renderRemoved.Add(id);
                 var cls = ClassOf(id);
                 if (cls == null) continue;
-                // What reads this class only near it (NearReads, the same second round as a run's hosts).
+                // What reads this class only near it (NearReads, the same second round as a run's hosts), or its members whole (an element's
+                // cutters, decision 4495): those its boxes reach, the same round.
+                var members = HasReaders(NearReads.Members(cls));
+                // The readers of only those ranked by their own priority or class: one of those, before or after.
+                var raised = HasReaders(NearReads.RaisedMembers(cls)) && (RaisedEntity(_store.Get(id)) || (raisedInEdit ??= [.. t.Entities.Where(c => RaisedEntity(c.Before) || RaisedEntity(c.After)).Select(c => c.Id)]).Contains(id));
                 var near = HasReaders(NearReads.Any(cls));
                 // What reads this class across a height (a storey's free space, NearReads.AtLevel): its level bands, the same round.
                 var level = HasReaders(NearReads.AnyLevel(cls));
                 var cuts = _catalog.CutsByProvisions(cls);
-                if (!near && !level && !cuts) continue;
+                if (!near && !members && !raised && !level && !cuts) continue;
                 var (before, after) = (was.GetValueOrDefault(id), built?.Bounds);
                 if (before == null && after == null)
                 {
                     if (cuts) cells.Add(Coordination.ProvisionCells.Any);
                     if (near) cells.Add(NearReads.Any(cls));
+                    if (members) memberKeys.Add(NearReads.Members(cls));
+                    if (raised) memberKeys.Add(NearReads.RaisedMembers(cls));
                     if (level) levels.Add(NearReads.AnyLevel(cls));
                     anyCell = true;
                 }
@@ -1136,6 +1329,9 @@ public sealed partial class Session
                 {
                     if (cuts) cells.UnionWith(Coordination.ProvisionCells.Of(b));
                     if (near) cells.UnionWith(NearReads.Cells(cls, b));
+                    if (members) memberKeys.Add(NearReads.Members(cls));
+                    if (raised) memberKeys.Add(NearReads.RaisedMembers(cls));
+                    if (members || raised) memberBoxes.Add(b);
                     // An element's level bands only when its box moved: one built again as it stood (a wall beside one moved, on
                     // every storey above it) crosses the same levels, and a reader that took it read it, and what made it, itself.
                     if (level && before != after) levels.UnionWith(NearReads.Levels(cls, b));
@@ -1145,14 +1341,18 @@ public sealed partial class Session
         }
         Rebuild(rebuild);
         // The hosts round the runs rebuilt (where they were and are), built again with their provision openings; only those.
-        if (cells.Count > 0 || levels.Count > 0)
+        if (cells.Count > 0 || levels.Count > 0 || memberKeys.Count > 0)
         {
             var done = rebuild.ToHashSet();
             // The cells find them; their boxes say which the run reaches (a host beside it in the same cell is left alone).
             const double reach = Coordination.ProvisionCells.Margin;
             bool Reached(string id) => anyCell || !_built.TryGetValue(id, out var b) || b.Bounds is not { } hb
                 || runBoxes.Any(rb => Overlaps(hb, (rb.Min - new Vec3(reach, reach, reach), rb.Max + new Vec3(reach, reach, reach))));
+            // A class's members read whole: the readers whose boxes they meet (a cutter cuts only what it overlaps; one that did cut a
+            // reader is among its reads by id, so it was built again with the first round).
+            bool Met(string id) => anyCell || !_built.TryGetValue(id, out var b) || b.Bounds is not { } hb || memberBoxes.Any(mb => Overlaps(hb, mb));
             var hosts = cells.SelectMany(ReadersOf).Where(id => !done.Contains(id)).Distinct().Where(Reached)
+                .Concat(memberKeys.SelectMany(ReadersOf).Where(id => !done.Contains(id)).Distinct().Where(Met))
                 // A level's readers whatever their boxes: a wall that comes to close round a room's point may lie away from the room's last outline.
                 .Concat(levels.SelectMany(ReadersOf).Where(id => !done.Contains(id))).Distinct().ToList();
             if (hosts.Count > 0) { Rebuild(hosts); rebuild = [.. rebuild, .. hosts]; }
@@ -1166,10 +1366,16 @@ public sealed partial class Session
         foreach (var c in t.Entities)
             // (Before, or After for an undone add: undoing an import diffs the import, whose bodies were added.)
             if ((c.Before ?? c.After)?.Class == StoredBodies.SharedClass && _store.Get(c.Id) == null && _meshes.TryRemove(c.Id, out _)) { _meshesSent.Remove(c.Id); _meshLocks.TryRemove(c.Id, out _); meshesRemoved.Add(c.Id); }
-        return new Diff(++_version, false, nodes, removedNodes, [], [], render, renderRemoved, State(), relations, removedRelations, MeshesFor(render), meshesRemoved);
+        var meshes = MeshesFor(render);
+        // The parts' meshes no element draws any more (decision 3472), out of the interface too.
+        meshesRemoved.AddRange(PartMeshesGone(render, renderRemoved));
+        return new Diff(++_version, false, nodes, removedNodes, [], [], render, renderRemoved, State(), relations, removedRelations, meshes, meshesRemoved);
     }
 
-    DocState State() => new(_history.CanUndo, _history.CanRedo, _history.UndoLabel, _history.RedoLabel, _history.Dirty, Path, _store.EntityCount, _store.RelationCount);
+    /// <summary>An element ranked by its own priority or the class it is written as (what a reader of a class ranked under it looks at).</summary>
+    static bool RaisedEntity(Entity? e) => e != null && (e.Attrs.ContainsKey("cutPriority") || e.Attrs.ContainsKey("exportAs"));
+
+    DocState State() => new(_history.CanUndo, _history.CanRedo, _history.UndoLabel, _history.RedoLabel, _history.Dirty, Path, _store.EntityCount, _store.RelationCount, AdjustFor(History.Me));
 
     NodeDto Dto(Entity e)
     {
@@ -1274,7 +1480,7 @@ public sealed partial class Session
             if (!_groupMembers.TryGetValue(g, out var members))
             {
                 _groupMembers[g] = members = [];
-                foreach (var key in g.Keys) (_groupsOf.TryGetValue(key, out var gs) ? gs : _groupsOf[key] = []).Add(g);
+                foreach (var key in g.Keys) (_groupsOf.TryGetValue(key, out var gs) ? gs : _groupsOf[key] = new(ReferenceEqualityComparer.Instance)).Add(g);
             }
             members.Add(e.Id);
         }
@@ -1426,7 +1632,14 @@ public sealed partial class Session
     /// </summary>
     static float[]? SoftOf(GeometryPart p, string cls) => p.Mesh != null || Unseamed.Contains(cls) ? null : Silhouettes.Soft(p.Solid);
 
-    static bool Seamed(Entity? e) => e != null && !StoredBodies.Has(e) && !Unseamed.Contains(e.Class);
+    static bool Seamed(Entity? e) => e != null && !StoredBodies.Has(e) && !Unseamed.Contains(e.Class) && !Unjoined.Contains(e.Class);
+
+    /// <summary>
+    /// Elements that never run on into one another, so no neighbour's faces take their edges away: bars (decision 3404). A curved
+    /// deck's bars turned along their path have boxes that overlap their neighbours' far and wide, and each bar's edges were tried
+    /// against every neighbour's faces (seconds per set); two bars touching are two bars. Their soft edges stay (<see cref="Unseamed"/>'s do not).
+    /// </summary>
+    static readonly HashSet<string> Unjoined = ["IfcReinforcingBar", "IfcTendon"];
 
     /// <summary>
     /// A site's long bodies: no facade to carry on across, and every element placed on them lies within their box, so each
@@ -1448,27 +1661,101 @@ public sealed partial class Session
         if (b.Geometry is not { } g || b.Bounds is not { } box || item.Parts is not { Count: > 0 } parts || parts.Count != g.Parts.Count) return item;
         if (!Seamed(_store.Get(id))) return item;
         var cls = _store.Get(id)?.Class ?? item.Type;
-        var near = new List<(Built Built, string Class)>();
-        foreach (var (nid, _) in grid.Near([box]))
-            if (nid != id && _built.TryGetValue(nid, out var nb) && nb.Geometry != null && Seamed(_store.Get(nid))) near.Add((nb, _store.Get(nid)?.Class ?? nb.Item?.Type ?? ""));
+        var near = SeamNeighbours(id, box, grid);
         if (near.Count == 0) return item;
         List<RenderPart>? trimmed = null;
+        List<RenderJoint>? joints = null;
         for (var i = 0; i < parts.Count; i++)
         {
-            var part = g.Parts[i];
-            if (part.Mesh != null || part.FaceCount > SeamedUpTo) continue;
-            var key = Views.SeamKeyOf(_store, part.Material, cls, keys);
-            if (key == null || part.Bounds() is not { } pbox) continue;
-            var onward = new List<Seams.Plane>();
-            foreach (var (nb, ncls) in near)
-                foreach (var q in nb.Geometry!.Parts)
-                    if (q.Mesh == null && q.FaceCount <= SeamedUpTo && Views.SeamKeyOf(_store, q.Material, ncls, keys) == key && q.Bounds() is { } qbox && Overlaps(pbox, qbox)) onward.AddRange(SeamPlanes(q.Solid));
-            if (onward.Count == 0) continue;
+            if (PartSeams(g.Parts[i], cls, near, keys) is not { } seams) continue;
+            var (kept, js) = seams;
             trimmed ??= [.. parts];
-            trimmed[i] = parts[i] with { Edges = Seams.Flat(Seams.Edges(part.Solid, onward)) };
+            trimmed[i] = parts[i] with { Edges = Seams.Flat(kept) };
+            AddJoints(i, js, near, ref joints);
         }
-        return trimmed == null ? item : item with { Parts = trimmed };
+        return trimmed == null ? item : item with { Parts = trimmed, Joints = joints };
     }
+
+    /// <summary>The neighbours whose faces may take an element's edges away: those of the box grid near its box, built, seamed.</summary>
+    List<(string Id, Built Built, string Class)> SeamNeighbours(string id, (Vec3 Min, Vec3 Max) box, BoxGrid grid)
+    {
+        var near = new List<(string, Built, string)>();
+        foreach (var (nid, _) in grid.Near([box]))
+            if (nid != id && _built.TryGetValue(nid, out var nb) && nb.Geometry != null && Seamed(_store.Get(nid))) near.Add((nid, nb, _store.Get(nid)?.Class ?? nb.Item?.Type ?? ""));
+        return near;
+    }
+
+    /// <summary>
+    /// A part's edges as the seams leave them and the joints they take away, each joint's owners indices into <paramref name="near"/>;
+    /// null when no neighbour's part of its seam key touches it.
+    /// </summary>
+    (List<(Vec3 A, Vec3 B)> Kept, List<Seams.Joint> Joints)? PartSeams(GeometryPart part, string cls, List<(string Id, Built Built, string Class)> near, Dictionary<string, string?> keys)
+    {
+        if (part.Mesh != null || part.FaceCount > SeamedUpTo) return null;
+        var key = Views.SeamKeyOf(_store, part.Material, cls, keys);
+        if (key == null || part.Bounds() is not { } pbox) return null;
+        // The neighbours' solids it may go on into, in order, each with its owner (its index in near).
+        var solids = new List<(Solid Solid, int Owner)>();
+        for (var k = 0; k < near.Count; k++)
+        {
+            var (_, nb, ncls) = near[k];
+            foreach (var q in nb.Geometry!.Parts)
+                if (q.Mesh == null && q.FaceCount <= SeamedUpTo && Views.SeamKeyOf(_store, q.Material, ncls, keys) == key && q.Bounds() is { } qbox && Overlaps(pbox, qbox))
+                    solids.Add((q.Solid, k));
+        }
+        if (solids.Count == 0) return null;
+        // Kept with the part's solid (docs/plan-boolean-cache.md) under the numbers of those solids and their owners: the same solids
+        // beside it, owned alike, give the same edges and joints, as EdgesAndJoints reads nothing else. Small parts among few faces
+        // (a tower's thousands of walls) are worked out each time: keeping them costs more than that.
+        long faces = 0;
+        foreach (var (q, _) in solids) faces += q.Faces.Length;
+        long[]? ids = null;
+        if (SeamMemoOn && faces * part.Solid.Faces.Length >= SeamMemoFrom)
+        {
+            ids = new long[solids.Count * 2];
+            for (var i = 0; i < solids.Count; i++) { ids[2 * i] = SolidIds.Of(solids[i].Solid); ids[2 * i + 1] = solids[i].Owner; }
+            if (_seamMemo.TryGetValue(part.Solid, out var memo) && memo.Onward.AsSpan().SequenceEqual(ids)) { Interlocked.Increment(ref _seamHits); return memo.Seams; }
+        }
+        var onward = new List<Seams.Plane>();
+        var owner = new List<int>();
+        foreach (var (q, k) in solids)
+        {
+            var planes = SeamPlanes(q);
+            onward.AddRange(planes);
+            for (var j = 0; j < planes.Count; j++) owner.Add(k);
+        }
+        (List<(Vec3 A, Vec3 B)> Kept, List<Seams.Joint> Joints)? made = onward.Count == 0 ? null : Seams.EdgesAndJoints(part.Solid, onward, owner);
+        if (ids != null) _seamMemo.AddOrUpdate(part.Solid, new SeamMemo(ids, made));
+        return made;
+    }
+
+    /// <summary>A part's joints as they travel: one <see cref="RenderJoint"/> per set of owners, its segments together.</summary>
+    static void AddJoints(int part, List<Seams.Joint> js, List<(string Id, Built Built, string Class)> near, ref List<RenderJoint>? into)
+    {
+        if (js.Count == 0) return;
+        var bySet = new Dictionary<string, (string[] By, List<(Vec3, Vec3)> Edges)>();
+        foreach (var j in js)
+        {
+            var setKey = string.Join(',', j.By);
+            if (!bySet.TryGetValue(setKey, out var e)) bySet[setKey] = e = (j.By.Select(k => near[k].Id).ToArray(), []);
+            e.Edges.Add((j.A, j.B));
+        }
+        into ??= [];
+        foreach (var (by, edges) in bySet.Values) into.Add(new RenderJoint(part, by, Seams.Flat(edges)));
+    }
+
+    /// <summary>The seams kept with the parts' solids; off for a run with <c>LAPIN_NOCACHE=seams</c>, or by a test.</summary>
+    public static bool SeamMemoOn = !CacheSwitch.Off("seams");
+
+    /// <summary>The part's faces times its neighbours' from which its seams are kept (below: worked out again, in microseconds).</summary>
+    const long SeamMemoFrom = 50_000;
+
+    sealed record SeamMemo(long[] Onward, (List<(Vec3 A, Vec3 B)> Kept, List<Seams.Joint> Joints)? Seams);
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<Solid, SeamMemo> _seamMemo = new();
+    long _seamHits;
+
+    /// <summary>How many parts' seams were taken from what was worked out before (a test counts them).</summary>
+    public long SeamHits => Interlocked.Read(ref _seamHits);
 
     /// <summary>A solid's faces ready for the seams, kept (or marked used, for the planes let go when the tuning says so).</summary>
     List<Seams.Plane> SeamPlanes(Solid s) { if (!_tuning.KeepSeamPlanes) _planesUsed[s] = 0; return _planes.GetOrAdd(s, Seams.Planes); }
@@ -1479,33 +1766,25 @@ public sealed partial class Session
     /// the parts a neighbour trims (<see cref="RenderInstance.Edges"/>, in its own frame), trimmed as any element's are
     /// (<see cref="Trimmed"/>), so a run of pieces or windows of one material, or a reveal going on into its wall's render, shows no
     /// joint where none showed (decision 2431: its faces stay the shared mesh's; before, such a copy was sent with parts of its own).
+    /// The joints taken away travel with the item, in world coordinates (<see cref="RenderItem.Joints"/>, GitHub #263).
     /// </summary>
     RenderItem SeamedCopy(string id, RenderItem item, ElementGeometry g, (Vec3 Min, Vec3 Max) box, Dictionary<string, string?> keys, BoxGrid grid)
     {
         var cls = _store.Get(id)?.Class ?? item.Type;
-        var near = new List<(Built Built, string Class)>();
-        foreach (var (nid, _) in grid.Near([box]))
-            if (nid != id && _built.TryGetValue(nid, out var nb) && nb.Geometry != null && Seamed(_store.Get(nid))) near.Add((nb, _store.Get(nid)?.Class ?? nb.Item?.Type ?? ""));
+        var near = SeamNeighbours(id, box, grid);
         if (near.Count == 0) return item;
         if (item.Instance is not { } inst || !_meshes.TryGetValue(inst.Mesh, out var shared) || shared.Mesh.Parts.Count != g.Parts.Count) return item;
         float[]?[]? edges = null;
+        List<RenderJoint>? joints = null;
         for (var i = 0; i < g.Parts.Count; i++)
         {
-            var part = g.Parts[i];
-            if (part.Mesh != null || part.FaceCount > SeamedUpTo) continue;
-            var key = Views.SeamKeyOf(_store, part.Material, cls, keys);
-            if (key == null || part.Bounds() is not { } pbox) continue;
-            var onward = new List<Seams.Plane>();
-            foreach (var (nb, ncls) in near)
-                foreach (var q in nb.Geometry!.Parts)
-                    if (q.Mesh == null && q.FaceCount <= SeamedUpTo && Views.SeamKeyOf(_store, q.Material, ncls, keys) == key && q.Bounds() is { } qbox && Overlaps(pbox, qbox)) onward.AddRange(SeamPlanes(q.Solid));
-            if (onward.Count == 0) continue;
-            var kept = Seams.Edges(part.Solid, onward);
-            if (kept.Count == Seams.Edges(part.Solid, []).Count) continue;
+            if (PartSeams(g.Parts[i], cls, near, keys) is not { } seams || seams.Joints.Count == 0) continue;
+            var (kept, js) = seams;
             // Its edges as the seams leave them, in the copy's own frame: the placement's inverse (a turn and a move) applied to each point.
             (edges ??= new float[]?[g.Parts.Count])[i] = Unplaced(Seams.Flat(kept), inst.Matrix);
+            AddJoints(i, js, near, ref joints);
         }
-        return edges == null ? item : item with { Instance = inst with { Edges = edges } };
+        return edges == null ? item : item with { Instance = inst with { Edges = edges }, Joints = joints };
     }
 
     /// <summary>World points (x y z …) taken into a copy's own frame: <paramref name="m"/> a turn and a move (12 numbers, decision 2406), so its inverse is its transpose.</summary>
@@ -1551,36 +1830,82 @@ public sealed partial class Session
 
     SharedMesh MeshOf(string bodyId, object body, IReadOnlyList<GeometryPart> shared, Entity e, IModelView read, Dictionary<string, IReadOnlyList<LayerBand>?> bands)
     {
-        if (_meshes.TryGetValue(bodyId, out var known) && ReferenceEquals(known.Body, body)) return known.Mesh;
-        lock (_meshLocks.GetOrAdd(bodyId, _ => new object())) return MeshOfLocked(bodyId, body, shared, e, read, bands);
+        // Its materials' projections (decision 3935) are part of what it is: one changed makes it again.
+        var maps = TextureMaps.Signature(read, shared.Select(p => p.Material));
+        if (_meshes.TryGetValue(bodyId, out var known) && ReferenceEquals(known.Body, body) && known.Maps == maps) return known.Mesh;
+        lock (_meshLocks.GetOrAdd(bodyId, _ => new object())) return MeshOfLocked(bodyId, body, maps, shared, e, read, bands);
     }
 
-    SharedMesh MeshOfLocked(string bodyId, object body, IReadOnlyList<GeometryPart> shared, Entity e, IModelView read, Dictionary<string, IReadOnlyList<LayerBand>?> bands)
+    SharedMesh MeshOfLocked(string bodyId, object body, string maps, IReadOnlyList<GeometryPart> shared, Entity e, IModelView read, Dictionary<string, IReadOnlyList<LayerBand>?> bands)
     {
-        if (_meshes.TryGetValue(bodyId, out var known) && ReferenceEquals(known.Body, body)) return known.Mesh;
+        if (_meshes.TryGetValue(bodyId, out var known) && ReferenceEquals(known.Body, body) && known.Maps == maps) return known.Mesh;
         var parts = new List<RenderPart>();
         (Vec3 Min, Vec3 Max)? box = null;
         foreach (var p in shared)
         {
             var m = p.Tessellate();
             // Its soft edges too: an element drawn as a copy of it draws its silhouettes as one built in place does (decision 2406).
-            parts.Add(new RenderPart(p.Name, p.Color, m.Positions, m.Normals, m.Indices, m.Edges, p.Material, ViewStyles.HiddenBy(read, e.Id, p, bands), RenderLod.Of(m, RenderLod.KeepsEdges(p)), p.Key, RenderPart.GrainOf(p), SoftOf(p, e.Class)));
+            // Its materials' own projections (decision 3935), in the body's frame: every copy shares them.
+            var rp = new RenderPart(p.Name, p.Color, m.Positions, m.Normals, m.Indices, m.Edges, p.Material, ViewStyles.HiddenBy(read, e.Id, p, bands), RenderLod.Of(m, RenderLod.KeepsEdges(p)), p.Key, RenderPart.GrainOf(p), SoftOf(p, e.Class));
+            parts.Add(TextureMaps.Has(read, null, p.Material, p.Key) ? rp.Mapped(read, null, m) : rp);
             if (p.Bounds() is { } b) box = box is { } o ? (new Vec3(Math.Min(o.Min.X, b.Min.X), Math.Min(o.Min.Y, b.Min.Y), Math.Min(o.Min.Z, b.Min.Z)), new Vec3(Math.Max(o.Max.X, b.Max.X), Math.Max(o.Max.Y, b.Max.Y), Math.Max(o.Max.Z, b.Max.Z))) : b;
         }
         var (lo, hi) = box ?? (Vec3.Zero, Vec3.Zero);
         var mesh = new SharedMesh(bodyId, parts, [(float)lo.X, (float)lo.Y, (float)lo.Z, (float)hi.X, (float)hi.Y, (float)hi.Z]);
-        _meshes[bodyId] = (body, mesh);
+        _meshes[bodyId] = (body, maps, mesh);
         lock (_meshesSent) _meshesSent.Remove(bodyId);
         return mesh;
     }
 
-    /// <summary>The meshes <paramref name="render"/>'s instances use that the interface does not have yet; marked as sent.</summary>
+    /// <summary>The meshes <paramref name="render"/>'s instances and parts sent as references use that the interface does not have yet; marked as sent.</summary>
     List<SharedMesh> MeshesFor(IEnumerable<RenderItem> render)
     {
         var o = new List<SharedMesh>();
         foreach (var r in render)
+        {
             if (r.Instance is { } i && !_meshesSent.Contains(i.Mesh) && _meshes.TryGetValue(i.Mesh, out var m)) { o.Add(m.Mesh); _meshesSent.Add(i.Mesh); }
+            foreach (var p in r.Parts ?? [])
+                if (p.Of is { Source: { } source } && _meshesSent.Add(source.Id)) o.Add(source);
+        }
         return o;
+    }
+
+    /// <summary>Each element's render's parts sent as references (decision 3472): the meshes they use, and how many elements use each.</summary>
+    readonly Dictionary<string, string[]> _partMeshesOf = [];
+    readonly Dictionary<string, int> _partMeshUsers = [];
+
+    /// <summary>
+    /// The parts' meshes counted again after <paramref name="render"/> went out and <paramref name="removed"/> was taken away (every
+    /// count anew on a <paramref name="reset"/>): those no element's render uses any more, which the interface had, to be taken out of
+    /// it (<see cref="Diff.MeshesRemoved"/>). A mesh taken out and used again later is sent again.
+    /// </summary>
+    List<string> PartMeshesGone(IEnumerable<RenderItem> render, IEnumerable<string> removed, bool reset = false)
+    {
+        if (reset) { _partMeshesOf.Clear(); _partMeshUsers.Clear(); }
+        var touched = new HashSet<string>();
+        void Drop(string node)
+        {
+            if (!_partMeshesOf.Remove(node, out var was)) return;
+            foreach (var m in was) { _partMeshUsers[m] = _partMeshUsers.GetValueOrDefault(m) - 1; touched.Add(m); }
+        }
+        foreach (var id in removed) Drop(id);
+        foreach (var r in render)
+        {
+            Drop(r.NodeId);
+            HashSet<string>? uses = null;
+            foreach (var p in r.Parts ?? []) if (p.Of is { } of) (uses ??= []).Add(of.Mesh);
+            if (uses == null) continue;
+            _partMeshesOf[r.NodeId] = [.. uses];
+            foreach (var m in uses) _partMeshUsers[m] = _partMeshUsers.GetValueOrDefault(m) + 1;
+        }
+        var gone = new List<string>();
+        foreach (var m in touched)
+        {
+            if (_partMeshUsers.GetValueOrDefault(m) > 0) continue;
+            _partMeshUsers.Remove(m);
+            if (_meshesSent.Remove(m)) gone.Add(m);
+        }
+        return gone;
     }
 
     /// <summary>Another project: the shared bodies' meshes of the last one go (the interface is sent a whole snapshot).</summary>
@@ -1622,20 +1947,42 @@ public sealed partial class Session
                 mesh.Parts.FirstOrDefault()?.Color ?? "#c9ced6", [], [], [], [], plan2d, [],
                 [.. problems, .. g.Diagnostics ?? []], [], new RenderInstance(inst.Body, [.. inst.Xf.Select(v => (float)v)]));
         }
-        // A part that is another one moved (SolidBuilder.Translate keeps its faces: a free bar set's copies, decision 2786) is drawn
-        // from the first's render moved, not tessellated, simplified and outlined again.
-        Dictionary<Face[], (GeometryPart Of, RenderPart Part)>? moved = null;
+        // A part that is another one moved (SolidBuilder.Translate keeps its faces: a free bar set's copies, decision 2786; and bars of
+        // the same shape in other sets, which share one body, decision 3402) is drawn from the first's render moved, not tessellated,
+        // simplified and outlined again. An element no neighbour's faces trim (bars, decision 3404) sends such a part as a reference to
+        // that render and a placement (decision 3472): the render travels once, and the window draws every copy from one geometry.
+        var asRefs = !Seamed(e);
         foreach (var p in element.Mesh != null ? [] : g?.Parts ?? [])
         {
-            if (p.Mesh == null && p.HasSolid && moved != null && moved.TryGetValue(p.Solid.Faces, out var src) && src.Of.LodKeepsEdges == p.LodKeepsEdges && Moved(src.Of.Solid, p.Solid) is { } by)
+            var unseamed = Unseamed.Contains(e.Class);
+            // A part with a texture mapping of its own (decision 3935) is drawn from its own mesh, its coordinates worked out on it.
+            var mapped = TextureMaps.Has(read, e, p.Material, p.Key);
+            if (!mapped && p.Mesh == null && p.HasSolid && MovedRenders.TryGetValue(p.Solid.Faces, out var src) && src.Unseamed == unseamed && src.Of.LodKeepsEdges == p.LodKeepsEdges && Moved(src.Of.Solid, p.Solid) is { } by)
             {
-                parts.Add(MovedPart(src.Part, by) with { Name = p.Name, Color = p.Color, Material = p.Material, HiddenBy = ViewStyles.HiddenBy(read, e.Id, p, bands), Key = p.Key, Grain = RenderPart.GrainOf(p) });
+                // (The same body where it was drawn, an element built again, keeps arrays of its own: only a copy elsewhere is a reference.)
+                parts.Add(asRefs && by.Length > 1e-9
+                    ? RefPart(src, [1, 0, 0, 0, 1, 0, 0, 0, 1, (float)by.X, (float)by.Y, (float)by.Z], p, ViewStyles.HiddenBy(read, e.Id, p, bands))
+                    : MovedPart(src.Part, by) with { Name = p.Name, Color = p.Color, Material = p.Material, HiddenBy = ViewStyles.HiddenBy(read, e.Id, p, bands), Key = p.Key, Grain = RenderPart.GrainOf(p) });
+                continue;
+            }
+            // A part that is another one turned (SolidBuilder.Turned: a free bar set's copies turned along its path, decision 3404):
+            // the render of the body it was turned from, turned the same way.
+            if (!mapped && p.Mesh == null && p.HasSolid && TurnedFromSource(p, unseamed) is var (tsrc, tx, ty, tz, tt))
+            {
+                parts.Add(asRefs
+                    ? RefPart(tsrc, [(float)tx.X, (float)tx.Y, (float)tx.Z, (float)ty.X, (float)ty.Y, (float)ty.Z, (float)tz.X, (float)tz.Y, (float)tz.Z, (float)tt.X, (float)tt.Y, (float)tt.Z], p, ViewStyles.HiddenBy(read, e.Id, p, bands))
+                    : TurnedPart(tsrc.Part, tx, ty, tz, tt) with { Name = p.Name, Color = p.Color, Material = p.Material, HiddenBy = ViewStyles.HiddenBy(read, e.Id, p, bands), Key = p.Key, Grain = RenderPart.GrainOf(p) });
                 continue;
             }
             var m = p.Tessellate();
+            if (mapped)
+            {
+                parts.Add(new RenderPart(p.Name, p.Color, m.Positions, m.Normals, m.Indices, m.Edges, p.Material, ViewStyles.HiddenBy(read, e.Id, p, bands), null, p.Key, RenderPart.GrainOf(p), SoftOf(p, e.Class)).Mapped(read, e, m));
+                continue;
+            }
             var part = new RenderPart(p.Name, p.Color, m.Positions, m.Normals, m.Indices, m.Edges, p.Material, ViewStyles.HiddenBy(read, e.Id, p, bands), RenderLod.Of(m, RenderLod.KeepsEdges(p)), p.Key, RenderPart.GrainOf(p), SoftOf(p, e.Class));
             parts.Add(part);
-            if (p.Mesh == null && p.HasSolid) (moved ??= new(ReferenceEqualityComparer.Instance))[p.Solid.Faces] = (p, part);
+            if (p.Mesh == null && p.HasSolid) MovedRenders.AddOrUpdate(p.Solid.Faces, new MovedSource(p, part, unseamed));
         }
         // The interface's plan lines (picking, snapping, the selection): an entourage's outline symbols, whatever a view draws; a
         // piece's mask (forum topic 294) is no line of its own: the engine's drawings use it.
@@ -1655,9 +2002,92 @@ public sealed partial class Session
         return new RenderItem(e.Id, e.Class, Spatial.ShownOn(_store, e)?.Id, (_catalog.OwnerOf(e.Class) != null || StoredBodies.Has(e)),
             g?.LineColor ?? element.Mesh?.Parts.FirstOrDefault()?.Color ?? parts.FirstOrDefault()?.Color ?? "#c9ced6", [], [], [], [], plan, snaps,
             [.. problems, .. g?.Diagnostics ?? []], parts,
-            element.Mesh != null ? new RenderInstance(element.Instance!.Body, [.. element.Instance.Xf.Select(v => (float)v)], true) : null,
-            lines, lines != null && g?.GhostLines == true ? true : null);
+            element.Mesh != null ? new RenderInstance(element.Instance!.Body, [.. element.Instance.Xf.Select(v => (float)v)], true, Uvs: WorldUvs(g!, element.Mesh, element.Instance.Xf, read)) : null,
+            lines, lines != null && g?.GhostLines == true ? true : null, lines != null && g?.GhostLines == true && g.GhostReference ? true : null);
     }
+
+    /// <summary>
+    /// A copy's own texture coordinates (GitHub #340, decision 4743): for each part of its mesh whose texture lies in the world
+    /// (<see cref="GeometryPart.WorldTexture"/>), the box laid on the part placed by <paramref name="xf"/> and turned by its material,
+    /// as an element built in place has it; null when it has none.
+    /// </summary>
+    static float[]?[]? WorldUvs(ElementGeometry g, SharedMesh mesh, double[] xf, IModelView read)
+    {
+        if (g.Parts.Count != mesh.Parts.Count || xf.Length < 12) return null;
+        float[]?[]? o = null;
+        for (var i = 0; i < g.Parts.Count; i++)
+        {
+            if (!g.Parts[i].WorldTexture || mesh.Parts[i] is not { Uv: null, Positions.Length: > 0 } mp) continue;
+            var (pos, nrm) = (new float[mp.Positions.Length], new float[mp.Normals.Length]);
+            for (var k = 0; k + 2 < mp.Positions.Length; k += 3)
+            {
+                double x = mp.Positions[k], y = mp.Positions[k + 1], z = mp.Positions[k + 2];
+                pos[k] = (float)(xf[0] * x + xf[3] * y + xf[6] * z + xf[9]);
+                pos[k + 1] = (float)(xf[1] * x + xf[4] * y + xf[7] * z + xf[10]);
+                pos[k + 2] = (float)(xf[2] * x + xf[5] * y + xf[8] * z + xf[11]);
+            }
+            for (var k = 0; k + 2 < mp.Normals.Length; k += 3)
+            {
+                double x = mp.Normals[k], y = mp.Normals[k + 1], z = mp.Normals[k + 2];
+                nrm[k] = (float)(xf[0] * x + xf[3] * y + xf[6] * z);
+                nrm[k + 1] = (float)(xf[1] * x + xf[4] * y + xf[7] * z);
+                nrm[k + 2] = (float)(xf[2] * x + xf[5] * y + xf[8] * z);
+            }
+            var rotation = MaterialLook.Of(g.Parts[i].Material is { } mid ? read.Get(mid) : null).TextureRotation;
+            (o ??= new float[]?[g.Parts.Count])[i] = TextureProjection.Box(pos, nrm, rotation);
+        }
+        return o;
+    }
+
+    /// <summary>
+    /// A body's render as first drawn, for the parts that are it moved (<see cref="MovedPart"/>), and that render as a mesh of one part
+    /// (<see cref="Mesh"/>, made at the first part sent as a reference to it: <see cref="RefPart"/>).
+    /// </summary>
+    sealed class MovedSource(GeometryPart of, RenderPart part, bool unseamed)
+    {
+        public GeometryPart Of { get; } = of;
+        public RenderPart Part { get; } = part;
+        public bool Unseamed { get; } = unseamed;
+        SharedMesh? _mesh;
+
+        /// <summary>The render as a shared mesh, its id unique in this process (the table of sources is the process's: <see cref="MovedRenders"/>).</summary>
+        public SharedMesh Mesh
+        {
+            get
+            {
+                if (Volatile.Read(ref _mesh) is { } known) return known;
+                var made = new SharedMesh($"part:{Interlocked.Increment(ref _nextPartMesh)}", [Part with { HiddenBy = null }], BoxOf(Part.Positions));
+                return Interlocked.CompareExchange(ref _mesh, made, null) ?? made;
+            }
+        }
+
+        static float[] BoxOf(float[] xyz)
+        {
+            if (xyz.Length < 3) return [0, 0, 0, 0, 0, 0];
+            float[] o = [xyz[0], xyz[1], xyz[2], xyz[0], xyz[1], xyz[2]];
+            for (var i = 3; i + 2 < xyz.Length; i += 3)
+                for (var k = 0; k < 3; k++) { o[k] = Math.Min(o[k], xyz[i + k]); o[3 + k] = Math.Max(o[3 + k], xyz[i + k]); }
+            return o;
+        }
+    }
+
+    static long _nextPartMesh;
+
+    /// <summary>
+    /// A part sent as <paramref name="src"/>'s render placed by <paramref name="matrix"/> (decision 3472): no arrays of its own, its name,
+    /// colour, material, layers modes, key and grain its own. The diff that first carries one sends the mesh (<see cref="MeshesFor"/>).
+    /// </summary>
+    static RenderPart RefPart(MovedSource src, float[] matrix, GeometryPart p, string[]? hiddenBy)
+    {
+        var mesh = src.Mesh;
+        return new RenderPart(p.Name, p.Color, [], [], [], [], p.Material, hiddenBy, null, p.Key, RenderPart.GrainOf(p), null, new PartRef(mesh.Id, 0, matrix) { Source = mesh });
+    }
+
+    /// <summary>
+    /// The renders of bodies others are moved copies of, by their faces (shared by <see cref="SolidBuilder.Translate"/>): across
+    /// elements (decision 3402), held for as long as the faces are, so for as long as a body built of them is.
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Face[], MovedSource> MovedRenders = new();
 
     /// <summary>How far <paramref name="b"/> stands from <paramref name="a"/> when it is <paramref name="a"/> moved (every vertex by the same step, within 1e-9 m); null otherwise.</summary>
     public static Vec3? Moved(Solid a, Solid b)
@@ -1670,6 +2100,56 @@ public sealed partial class Session
             if (Math.Abs(r.X) > 1e-9 || Math.Abs(r.Y) > 1e-9 || Math.Abs(r.Z) > 1e-9) return null;
         }
         return d;
+    }
+
+    /// <summary>
+    /// The render of a part turned from a body already drawn (<see cref="SolidBuilder.TurnedFrom"/>): that body's render (its own,
+    /// or one of its moved copies') turned and moved onto it, when every vertex lands within 1e-9 m; null otherwise.
+    /// </summary>
+    static (MovedSource Source, Vec3 X, Vec3 Y, Vec3 Z, Vec3 T)? TurnedFromSource(GeometryPart p, bool unseamed)
+    {
+        if (SolidBuilder.TurnedFrom(p.Solid) is not var (of, xf) || !MovedRenders.TryGetValue(of.Faces, out var src) || src.Unseamed != unseamed || src.Of.LodKeepsEdges != p.LodKeepsEdges) return null;
+        if (Moved(of, src.Of.Solid) is not { } d) return null;
+        Vec3 x = new(xf[0], xf[1], xf[2]), y = new(xf[3], xf[4], xf[5]), z = new(xf[6], xf[7], xf[8]);
+        // From the drawn body (of moved by d) onto the part: p = t + R (q − d) = R q + (t − R d).
+        var t = new Vec3(xf[9], xf[10], xf[11]) - (x * d.X + y * d.Y + z * d.Z);
+        var a = src.Of.Solid.Vertices;
+        var b = p.Solid.Vertices;
+        if (a.Length != b.Length) return null;
+        for (var i = 0; i < a.Length; i++)
+        {
+            var q = t + x * a[i].X + y * a[i].Y + z * a[i].Z - b[i];
+            if (Math.Abs(q.X) > 1e-9 || Math.Abs(q.Y) > 1e-9 || Math.Abs(q.Z) > 1e-9) return null;
+        }
+        return (src, x, y, z, t);
+    }
+
+    /// <summary>A render part turned (x, y, z: the images of the axes) and moved by <paramref name="t"/>: its points, normals, edges, coarser copies and soft edges; its triangles shared.</summary>
+    public static RenderPart TurnedPart(RenderPart p, Vec3 x, Vec3 y, Vec3 z, Vec3 t)
+    {
+        static float[] Map(float[] xyz, Vec3 x, Vec3 y, Vec3 z, Vec3 t, int stride = 3, int points = 3, int dirs = 0)
+        {
+            var o = new float[xyz.Length];
+            for (var i = 0; i + stride <= o.Length; i += stride)
+                for (var j = 0; j < points + dirs; j += 3)
+                {
+                    double px = xyz[i + j], py = xyz[i + j + 1], pz = xyz[i + j + 2];
+                    var by = j < points ? t : Vec3.Zero;
+                    o[i + j] = (float)(by.X + x.X * px + y.X * py + z.X * pz);
+                    o[i + j + 1] = (float)(by.Y + x.Y * px + y.Y * py + z.Y * pz);
+                    o[i + j + 2] = (float)(by.Z + x.Z * px + y.Z * py + z.Z * pz);
+                }
+            return o;
+        }
+        return p with
+        {
+            Positions = Map(p.Positions, x, y, z, t),
+            Normals = Map(p.Normals, x, y, z, t, points: 0, dirs: 3),
+            Edges = Map(p.Edges, x, y, z, t),
+            Lods = p.Lods?.Select(l => l with { Positions = Map(l.Positions, x, y, z, t), Normals = Map(l.Normals, x, y, z, t, points: 0, dirs: 3), Edges = Map(l.Edges, x, y, z, t) }).ToList(),
+            // A soft edge is 12 floats: its two ends, then both faces' normals.
+            Soft = p.Soft is { } s ? Map(s, x, y, z, t, 12, 6, 6) : null,
+        };
     }
 
     /// <summary>A render part moved by <paramref name="d"/>: its positions, edges, coarser copies and soft edges' ends; its normals and triangles shared.</summary>
@@ -1709,6 +2189,7 @@ public sealed partial class Session
         public ElementGeometry? Geometry(string entityId) => s.Geometry(entityId);
         public ElementGeometry? FineGeometry(string entityId) => s.FineGeometry(entityId);
         public ElementGeometry? MaquetteGeometry(string entityId) => s.MaquetteGeometry(entityId);
+        public IReadOnlyList<string> BuildProblems(string entityId) => s.BuildProblems(entityId);
         public string? Title => s.Path is { Length: > 0 } p ? System.IO.Path.GetFileNameWithoutExtension(p.Replace('\\', '/').Split('/')[^1]) : null;
         public string? ProjectPath => s.Path;
         public IReadOnlyList<string> DependentsOf(string id) => s.DependentsOf(id);
@@ -1733,8 +2214,9 @@ public sealed partial class Session
 public sealed record HistoryEvent(string Kind, Transaction? Transaction = null, string? Author = null, Action<Session>? Replay = null);
 
 /// <summary>A command's view of the edit: the model, the services, and a refusal for what this product cannot change.</summary>
-sealed class CommandContext(IEdit edit, ModuleCatalog catalog, IQueryContext query, bool allowLinked = false) : ICommandContext
+sealed class CommandContext(IEdit edit, ModuleCatalog catalog, IQueryContext query, bool allowLinked = false, string author = History.Me) : ICommandContext
 {
+    public string Author => author;
     public IQueryContext Query => query;
     public IModelView Model => edit.Model;
     public IServices Services => catalog;
@@ -1742,6 +2224,13 @@ sealed class CommandContext(IEdit edit, ModuleCatalog catalog, IQueryContext que
     public ClassDescriptor? Describe(string ifcClass) => catalog.Class(ifcClass);
     public IDeliveries? Deliveries => query.Deliveries;
     public Cde.References.IReferenceFiles? ReferenceFiles => query.ReferenceFiles;
+    public IReadOnlyList<Change<Entity>> CommandChanges => edit.EntityChanges;
+
+    /// <summary>
+    /// Set while a notebook cell's run is open: a command the run answers itself from what it kept (a result), or null for the
+    /// command's own handler. Asked for each command, and for each step of an <c>edit.batch</c>, which runs its steps' handlers directly.
+    /// </summary>
+    public Func<string, JsonObject, JsonNode?>? AnsweredByRun { get; set; }
 
     void EnsureEditable(Entity e)
     {

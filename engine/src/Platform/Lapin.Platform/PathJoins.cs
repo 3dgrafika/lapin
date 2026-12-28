@@ -443,12 +443,15 @@ public static class Joins
     /// its own, and a new corner is mitred (decision 175; a T is butt whatever is asked).
     /// </summary>
     /// <param name="stop"><paramref name="b"/> stops in <paramref name="a"/>, which is left as it is (<see cref="StopsOn"/>); a join made so stays so.</param>
-    /// <param name="extend">Ends short of the joint, any distance, are carried on to it (<see cref="JoinOptions.Extend"/>; Join walls, forum topic 249).</param>
+    /// <param name="extend">Ends short of the joint are carried on to it (<see cref="JoinOptions.Extend"/>; Join walls, forum topic 249), at most <see cref="EndReach.MaxCarry"/> (forum topic 516).</param>
     /// <param name="asBodies">Every layer ends where the join cuts the whole body (<see cref="AsBodiesKey"/>; a join found in a file).</param>
     public static WallJoin Join(IEdit edit, IPathElements paths, Entity a, Entity b, JoinStyle? style = null, char? priority = null, bool stop = false, bool extend = false, bool asBodies = false)
     {
         if (a.Id == b.Id) throw new CommandException("An element cannot be joined to itself.");
         if (a.Class != b.Class) throw new CommandException($"A {a.Class} joins only a {a.Class}.");
+        // Two options of one set never meet (docs/plan-design-options.md): only one of them is ever built.
+        if (!DesignOptions.Coexist(edit.Model, DesignOptions.OptionOf(edit, a), DesignOptions.OptionOf(edit, b)))
+            throw new CommandException($"„{a.Name}” and „{b.Name}” are in two options of one set: they never meet.");
         var existing = Between(edit.Model, a.Id, b.Id);
         char? through = stop ? 'a' : existing != null && Stops(existing) ? existing.Relating == a.Id ? 'a' : 'b' : null;
         priority ??= existing == null ? null : existing.Relating == a.Id ? 'a' : 'b';
@@ -472,6 +475,10 @@ public static class Joins
         // A crossing is worked out on straight axes: an arc's frame is only a tangent, which says nothing of where it crosses.
         if (join.Kind == JoinKind.X && (PathCurve.Of(a).IsArc || PathCurve.Of(b).IsArc))
             throw new CommandException("A curved element is not joined where it crosses another: split it there.");
+        // Carried on to the joint (Join walls): at most EndReach.MaxCarry, as every tool that works out where an end goes (forum topic 516).
+        if (extend)
+            foreach (var (e, side) in new[] { (a, join.A), (b, join.B) })
+                EndReach.Check((side.Wall.End - side.Wall.Start).Length - (End(e) - Start(e)).Length, e.Name);
         MoveAxis(edit, a, join.A);
         MoveAxis(edit, b, join.B);
         var (relating, related, relatingSide, relatedSide) = join.Relating == 'a' ? (a, b, join.A, join.B) : (b, a, join.B, join.A);
@@ -480,7 +487,9 @@ public static class Joins
             ["relatingConnection"] = Name(relatingSide.Connection),
             ["relatedConnection"] = Name(relatedSide.Connection),
             ["kind"] = join.Kind.ToString(),
-            ["style"] = join.Style == JoinStyle.Mitre ? "mitre" : "butt",
+            // In line (an arc running on along its tangent) a join has no style of its own: it keeps its corner's, so a wall bent
+            // into a half circle and made straight again is mitred as it was (GitHub #377).
+            ["style"] = join.Kind == JoinKind.Butt && existing != null ? StyleOf(existing) == JoinStyle.Mitre ? "mitre" : "butt" : join.Style == JoinStyle.Mitre ? "mitre" : "butt",
         };
         if (through != null) attrs[StopsOn] = true;
         if (asBodies) attrs[AsBodiesKey] = true;
@@ -517,7 +526,9 @@ public static class Joins
         var m = edit.Model;
         if (PathCurve.Of(e).IsArc || paths.FrameOf(e, m) is not { } fe) return null;
         var at = end == 0 ? Start(e) : End(e);
-        foreach (var wall in walls.Where(w => w.Id != e.Id && w.Class == e.Class && !PathCurve.Of(w).IsArc && Between(m, w.Id, e.Id) == null).OrderBy(w => DistanceTo(w, at)))
+        var option = DesignOptions.Any(m) ? DesignOptions.OptionOf(edit, e) : null;
+        foreach (var wall in walls.Where(w => w.Id != e.Id && w.Class == e.Class && !PathCurve.Of(w).IsArc && Between(m, w.Id, e.Id) == null
+            && (option == null || DesignOptions.Coexist(m, option, DesignOptions.OptionOf(edit, w)))).OrderBy(w => DistanceTo(w, at)))
         {
             if (paths.FrameOf(wall, m) is not { } fw || JoinWall.Apart(fw, fe)) continue;
             if (StopTrial(m, paths, wall, e, end) == null) continue;
@@ -574,9 +585,13 @@ public static class Joins
         // One above the other (a wall set on another by its base offset, on the same storey and axis): they do not meet.
         var own = paths.FrameOf(e, m);
         bool Level(Entity o) => own == null || paths.FrameOf(o, m) is not { } fo || !JoinWall.Apart(own, fo);
-        var others = (storey == null ? m.OfClass(e.Class) : m.RelatedOf(storey.Id, IfcClass.RelContainedInSpatialStructure))
+        // Two options of one set never meet (docs/plan-design-options.md); one made in this command is in the active option.
+        var options = DesignOptions.Any(m);
+        var option = options ? DesignOptions.OptionOf(edit, e) : null;
+        bool Meets(Entity o) => !options || DesignOptions.Coexist(m, option, DesignOptions.OptionOf(edit, o));
+        var others = Neighbours(m, e, storey, own)
             .Where(o => o.Class == e.Class && o.Id != id && skip?.Contains(o.Id) != true && o.Attrs["start"] is JsonArray && o.Attrs["end"] is JsonArray
-                && Near(o) && Between(m, id, o.Id) == null && Materials.Joins(m, o) && Level(o)).ToList();
+                && Near(o) && Between(m, id, o.Id) == null && Materials.Joins(m, o) && Level(o) && Meets(o)).ToList();
         foreach (var end in new[] { 0, 1 })
         {
             e = m.Get(id)!;
@@ -607,6 +622,12 @@ public static class Joins
                 // element when the crossing is on its run or in its corner's body (forum topic 473).
                 if (trial.B.Connection != Connection.AtPath && JoinedEnds(m, current)[theirs] && !node)
                 {
+                    // Its axis running into the corner's very point (forum topic 587): a node there, not a stop in one of its walls.
+                    if (!joinedHere && trial.Kind == JoinKind.L && IntoCorner(edit, paths, current, theirs, m.Get(id)!, end, style))
+                    {
+                        joinedHere = true;
+                        break;
+                    }
                     if (!joinedHere && trial.Kind is JoinKind.L or JoinKind.Butt && StopTrial(m, paths, current, m.Get(id)!, end) != null)
                     {
                         Join(edit, paths, current, m.Get(id)!, JoinStyle.Butt, stop: true);
@@ -640,9 +661,12 @@ public static class Joins
             if (trial.Kind is JoinKind.L or JoinKind.Butt && trial.B.Connection != Connection.AtPath && JoinedEnds(m, e)[trial.A.Connection == Connection.AtStart ? 0 : 1]
                 && TakenElsewhere(m, e, trial.A.Connection, current.Id, trial.Point))
             {
-                // A free end a few centimetres from this element's corner (forum topic 473): it stops in this element, the corner kept.
+                // A free end a few centimetres from this element's corner (forum topic 473): it stops in this element, the corner kept;
+                // its axis running into the corner's very point (forum topic 587), a node there.
                 var end = trial.B.Connection == Connection.AtStart ? 0 : 1;
-                if (!JoinedEnds(m, current)[end] && AutoAt(current, end) && StopTrial(m, paths, e, current, end) != null) Join(edit, paths, e, current, JoinStyle.Butt, stop: true);
+                if (JoinedEnds(m, current)[end] || !AutoAt(current, end)) continue;
+                if (trial.Kind == JoinKind.L && IntoCorner(edit, paths, e, trial.A.Connection == Connection.AtStart ? 0 : 1, current, end, style)) continue;
+                if (StopTrial(m, paths, e, current, end) != null) Join(edit, paths, e, current, JoinStyle.Butt, stop: true);
                 continue;
             }
             if (trial.Kind != JoinKind.T || trial.A.Connection != Connection.AtPath) continue;
@@ -673,6 +697,67 @@ public static class Joins
             if (trial.Kind != JoinKind.X) continue;
             Join(edit, paths, current, e);
         }
+    }
+
+    /// <summary>
+    /// A free end whose axis runs into the point of a corner already made (the corner's walls joined there end to end), within
+    /// a quarter of its thickness of it: its tip is put on that point and it joins every wall there, a node of three or more cut
+    /// as a fan (forum topic 587, decision 4121: a short wall drawn up from a V's outer corner stopped on one of the V's walls only,
+    /// leaving a hole on the other side). One whose axis passes farther from the point still stops in the wall it reaches (forum
+    /// topic 473). Whether it did.
+    /// </summary>
+    static bool IntoCorner(IEdit edit, IPathElements paths, Entity corner, int cornerEnd, Entity ending, int end, JoinStyle style)
+    {
+        var m = edit.Model;
+        if (PathCurve.Of(corner).IsArc || PathCurve.Of(ending).IsArc || paths.FrameOf(ending, m) is not { } fe) return false;
+        var point = cornerEnd == 0 ? Start(corner) : End(corner);
+        var ends = EndsJoinedAt(m, corner, cornerEnd, out var onRun);
+        if (onRun || ends.Count == 0 || ends.Any(x => ((x.End == 0 ? Start(x.E) : End(x.E)) - point).Length > NodeTolerance)) return false;
+        var (tip, far) = end == 0 ? (Start(ending), End(ending)) : (End(ending), Start(ending));
+        var d = tip - far;
+        if (d.Length < 1e-9) return false;
+        var off = Math.Abs(Vec2.Cross(d.Normalized(), point - far));
+        if (off > Math.Max(NodeTolerance, fe.Thickness / 4) || (point - far).Length < 1e-3) return false;
+        // Every wall at the corner must share its height (one above or below is never joined).
+        var walls = ends.Select(x => x.E).Prepend(corner).Select(x => m.Get(x.Id)!).ToList();
+        if (walls.Any(w => paths.FrameOf(w, m) is not { } fw || JoinWall.Apart(fw, fe) || !AutoAt(w, w.Id == corner.Id ? cornerEnd : ends.First(x => x.E.Id == w.Id).End))) return false;
+        var attrs = m.Get(ending.Id)!.CloneAttrs();
+        attrs[end == 0 ? "start" : "end"] = new JsonArray(point.X, point.Y);
+        edit.Replace(m.Get(ending.Id)!.With(attrs: attrs));
+        foreach (var w in walls)
+        {
+            var e = m.Get(ending.Id)!;
+            if (Between(m, e.Id, w.Id) != null) continue;
+            try { Join(edit, paths, e, m.Get(w.Id)!, style); }
+            catch (CommandException) { }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The elements an element may meet, whatever their class: those on its storey, and, when its levels are known (a wall), those
+    /// of the storeys whose elements may share its height (forum topic 590, decision 4120: a foundation wall going up past the
+    /// ground floor meets the ground floor's walls). A storey is looked at when its band (its level to the next storey's) or the
+    /// band of the storey above it reaches into the element's height, so an element going up one storey from below is found too;
+    /// whether the two really share height is <see cref="JoinWall.Apart"/>'s to say. Only those few storeys are read, never the whole model.
+    /// </summary>
+    static IEnumerable<Entity> Neighbours(IModelView m, Entity e, Entity? storey, JoinWall? own)
+    {
+        if (storey == null) return m.OfClass(e.Class);
+        var mine = m.RelatedOf(storey.Id, IfcClass.RelContainedInSpatialStructure);
+        if (own is not { Bottom: { } bottom, Top: { } top }) return mine;
+        var storeys = Spatial.Storeys(m).ToList();
+        var near = new List<IEnumerable<Entity>> { mine };
+        for (var i = 0; i < storeys.Count; i++)
+        {
+            if (storeys[i].Id == storey.Id) continue;
+            // From its level up to the level of the storey two above (its own band and the next one's).
+            var from = storeys[i].Num("elevation");
+            var to = i + 2 < storeys.Count ? storeys[i + 2].Num("elevation") : double.PositiveInfinity;
+            if (from < top - JoinWall.HeightOverlap && to > bottom + JoinWall.HeightOverlap)
+                near.Add(m.RelatedOf(storeys[i].Id, IfcClass.RelContainedInSpatialStructure));
+        }
+        return near.Count == 1 ? mine : near.SelectMany(x => x);
     }
 
     /// <summary>How near two straight axes come (0 when they cross).</summary>
@@ -772,7 +857,7 @@ public static class Joins
         var moved = e.With(attrs: attrs);
         if ((End(moved) - Start(moved)).Length < 1e-3) return null;
         var storey = Spatial.StoreyOf(m, e.Id);
-        var others = (storey == null ? m.OfClass(e.Class) : m.RelatedOf(storey.Id, IfcClass.RelContainedInSpatialStructure))
+        var others = Neighbours(m, moved, storey, paths.FrameOf(moved, m))
             .Where(o => o.Class == e.Class && o.Id != e.Id && o.Attrs["start"] is JsonArray && o.Attrs["end"] is JsonArray && Materials.Joins(m, o));
         // The element joined at this end now stays a candidate: dragged, its join is worked out again.
         foreach (var other in others.OrderBy(o => DistanceTo(o, at)).Take(24))
@@ -808,13 +893,18 @@ public static class Joins
     /// Removes the element's joins with those it now stands above or below (its height or base changed, or an older build joined
     /// them so: a user's House C4), and joins its ends then free to what they meet. Whether any went.
     /// </summary>
-    public static bool DropStacked(IEdit edit, IPathElements paths, string id)
+    /// <param name="levelsBefore">The element's frame before the edit: when its base or top moved, its free ends join what they now
+    /// share height with (a wall's base lowered into a foundation wall's height, forum topic 590), whether or not a join went.</param>
+    public static bool DropStacked(IEdit edit, IPathElements paths, string id, JoinWall? levelsBefore = null)
     {
         var m = edit.Model;
         var gone = Of(m, id).Where(r => Stacked(m, paths, r)).ToList();
         foreach (var r in gone) edit.RemoveRelation(r.Id);
-        if (gone.Count > 0) Auto(edit, paths, id);
+        var moved = levelsBefore != null && m.Get(id) is { } e && paths.FrameOf(e, m) is { } now
+            && (!Same(now.Bottom, levelsBefore.Bottom) || !Same(now.Top, levelsBefore.Top));
+        if (gone.Count > 0 || moved) Auto(edit, paths, id);
         return gone.Count > 0;
+        static bool Same(double? a, double? b) => a == null ? b == null : b != null && Math.Abs(a.Value - b.Value) < 1e-9;
     }
 
     /// <summary>Whether a join's two elements stand one above the other (<see cref="JoinWall.Apart"/>).</summary>

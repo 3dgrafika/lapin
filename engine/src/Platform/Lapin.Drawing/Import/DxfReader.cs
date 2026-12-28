@@ -96,6 +96,8 @@ public sealed record DxfInsert(string Block, Vec2 At, double Sx, double Sy, doub
     public double WorldZ { get; init; }
     public double Sz { get; init; } = 1;
 }
+/// <summary>A WIPEOUT (in-app report #310): the polygon it masks, in drawing units (a rectangular one by its four corners).</summary>
+public sealed record DxfWipeout(List<Vec2> Pts) : DxfEntity;
 /// <summary>A filled quad (SOLID, TRACE), its corners in drawing order.</summary>
 public sealed record DxfSolid(Vec2[] Pts) : DxfEntity;
 /// <summary>A POINT: a surveyed point, with its height.</summary>
@@ -120,6 +122,13 @@ public sealed record DxfOther(string Type) : DxfEntity;
 public sealed class DxfDocument
 {
     public string Version { get; init; } = "";
+    /// <summary>What the drawing was read from: "DXF", or "DWG" (the DWG reader, Lapin.Dwg, gives the same document).</summary>
+    public string Format { get; init; } = "DXF";
+    /// <summary>
+    /// The entities a reader counted but did not bring in, by type name, when it keeps them out of <see cref="Entities"/> (the DWG
+    /// reader's HATCH, DIMENSION, SPLINE…): what the import says it leaves out, beside the <see cref="DxfOther"/> records.
+    /// </summary>
+    public Dictionary<string, int> LeftOut { get; } = new(StringComparer.Ordinal);
     /// <summary>The file's first comment (group 999), where Lapin writes what wrote it (its view, profile and layer map, decision 1523); null: none.</summary>
     public string? Comment { get; init; }
     /// <summary>How many sections the file had (HEADER, TABLES, BLOCKS, ENTITIES…): none, and it was no DXF.</summary>
@@ -228,11 +237,14 @@ public static class DxfReader
     {
         if (bytes.StartsWith(BinarySentinel))
             return "This is a binary DXF; Lapin reads DXF files saved as text (ASCII). Save it again as DXF without the Binary option (in AutoCAD: Save As → Tools → Options → DXF Options), then import it.";
-        // A DWG begins with its version, AC1015, AC1032…, then bytes no text DXF has.
-        if (bytes.Length >= 6 && bytes[..4].SequenceEqual("AC10"u8) && bytes[4] is >= (byte)'0' and <= (byte)'9' && bytes[5] is >= (byte)'0' and <= (byte)'9')
+        if (IsDwg(bytes))
             return "This is a DWG file, not a DXF. Save it as DXF (in AutoCAD: Save As → AutoCAD DXF), then import it.";
         return null;
     }
+
+    /// <summary>Whether the bytes are a DWG: it begins with its version, AC1015, AC1032…, then bytes no text DXF has.</summary>
+    public static bool IsDwg(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= 6 && bytes[..4].SequenceEqual("AC10"u8) && bytes[4] is >= (byte)'0' and <= (byte)'9' && bytes[5] is >= (byte)'0' and <= (byte)'9';
 
     public static DxfDocument Read(string text)
     {
@@ -510,6 +522,9 @@ public static class DxfReader
                     o.Add(With(r, new DxfInsert(Str(r, 2) ?? "", at, sx == 0 ? 1 : sx, sy == 0 ? 1 : sy, rot, Math.Max(1, Int(r, 70) ?? 1), Math.Max(1, Int(r, 71) ?? 1), Num(r, 44) ?? 0, Num(r, 45) ?? 0, attribs) { Z = Num(r, 30), WorldZ = z, Sz = sz, Values = values }));
                     break;
                 }
+                case "WIPEOUT":
+                    if (Wipeout(r) is { } wo) o.Add(With(r, wo));
+                    break;
                 case "SOLID":
                 case "TRACE":
                 {
@@ -550,6 +565,26 @@ public static class DxfReader
             }
         }
         return o;
+    }
+
+    /// <summary>
+    /// A WIPEOUT's polygon in the drawing (in-app report #310): its clip vertices (14/24) are in the image's pixels, (−0.5, −0.5) its
+    /// top left corner, v down; a point is the insertion point (10) + u (11) · (x + 0.5) + v (12) · (height (23) − y − 0.5). A
+    /// rectangular boundary (71 = 1) gives two opposite corners. Null when it has fewer than three points.
+    /// </summary>
+    static DxfWipeout? Wipeout(Raw r)
+    {
+        var (at, u, v) = (Pt(r, 10), Pt(r, 11), Pt(r, 12));
+        var height = Num(r, 23) ?? 1;
+        var px = Points(r, 14).Select(p => at + u * (p.X + 0.5) + v * (height - p.Y - 0.5)).ToList();
+        if (Int(r, 71) == 1 && px.Count == 2)
+        {
+            var (a, b) = (px[0], px[1]);
+            px = [a, new Vec2(b.X, a.Y), b, new Vec2(a.X, b.Y)];
+        }
+        if (px.Count > 1 && (px[0] - px[^1]).Length < 1e-12) px.RemoveAt(px.Count - 1);
+        if (Mirrored(r)) px = [.. px.Select(p => p with { X = -p.X })];
+        return px.Count >= 3 ? new DxfWipeout(px) : null;
     }
 
     static List<Vec2> Points(Raw r, int xCode)

@@ -253,7 +253,7 @@ export function StructureTypesDialog() {
     </label>
     {shape === 'library' && <>
       <label className="field-line"><span className="eyebrow">Library profile</span>
-        <ProfilePickerField testId="structure-library-profile" value={lib.picked?.profile.name ?? (edited?.props.section as { name?: string } | undefined)?.name} onPick={pickProfile} /></label>
+        <ProfilePickerField use={kind === 'beam' ? 'beam' : 'column'} testId="structure-library-profile" value={lib.picked?.profile.name ?? (edited?.props.section as { name?: string } | undefined)?.name} onPick={pickProfile} /></label>
       {lib.section && <div className="row" style={{ gap: 10, alignItems: 'center' }}><SectionGlyph section={lib.section} size={56} />
         <span className="small" data-no-i18n>{`${lib.picked?.profile.name ?? ''}${lib.mass != null ? ` · ${lib.mass.toFixed(1)} kg/m` : ''}`}</span></div>}
     </>}
@@ -316,7 +316,7 @@ export function StructureTypesDialog() {
     <ul className="type-list">
       {list.map((t) => (
         <li key={t.id} className={`tree-item${editing === t.id ? ' on' : ''}`} title="Click to change the type; its elements follow." onClick={() => pick(t)}>{t.name}<span className="muted small"> · {describeType(t)}</span>
-          <button type="button" className="icon mini" title="Delete the type (refused while elements use it)" onClick={(e) => { e.stopPropagation(); void deleteType(t.id).then((ok) => { if (ok && editing === t.id) fresh(); }); }}><Trash2 size={11} /></button>
+          <button type="button" className="icon mini" title="Delete the type (refused while elements use it)" aria-label="Delete the type (refused while elements use it)" onClick={(e) => { e.stopPropagation(); void deleteType(t.id).then((ok) => { if (ok && editing === t.id) fresh(); }); }}><Trash2 size={11} /></button>
         </li>
       ))}
     </ul>
@@ -369,7 +369,7 @@ export function StructureTypesDialog() {
       <div className="dialog wide">
         <header className="dialog-head">
           <span className="panel-title">Structure types</span>
-          <button type="button" className="icon" onClick={() => useUi.setState({ dialog: null })} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={() => useUi.setState({ dialog: null })} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body split">
           <div>

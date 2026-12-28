@@ -59,7 +59,15 @@ public sealed class StudioPlacement : IElementPlacement
     }
 
     /// <summary>The solid's own numbers carried by the move: a primitive's or a body's point and turn, a pushed face's outline, the steps; a solid on another view's placement.</summary>
-    static JsonObject Carried(IModelView m, Entity e, Placement2D t)
+    /// <summary>
+    /// Whether the plane the solid is sketched on is hosted by an element this move carries (decision 3802): the plane follows its
+    /// host and takes the solid with it, so its own placement stays (else it would move twice).
+    /// </summary>
+    static bool PlaneCarries(IModelView m, Entity e, IReadOnlySet<string>? moving) =>
+        moving != null && m.Get(e.Str("profile") ?? "") is { } profile && m.Get(profile.Str("viewId") ?? "") is { } plane
+        && PlaneHosts.HostOf(plane) is { } host && moving.Contains(host) && !moving.Contains(plane.Id);
+
+    static JsonObject Carried(IModelView m, Entity e, Placement2D t, IReadOnlySet<string>? moving = null)
     {
         var attrs = e.CloneAttrs();
         Vec3 Pt(Vec3 p) { var q = t.Point(p.Xy); return new Vec3(q.X, q.Y, p.Z); }
@@ -87,7 +95,7 @@ public sealed class StudioPlacement : IElementPlacement
                 break;
             }
         }
-        if (FromSketch(e) && !OnPlan(m, e))
+        if (FromSketch(e) && !OnPlan(m, e) && !PlaneCarries(m, e, moving))
         {
             // Placed: the move after whatever placed it before.
             var old = StudioModule.Placed(e) ?? [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
@@ -108,7 +116,7 @@ public sealed class StudioPlacement : IElementPlacement
                 if (Drafts.ShapeOf(d) is { } s) Drafts.Set(ctx, d, AnnotationPlacement.Map(s, t));
                 else if (StudioModule.IsPath3D(d) && ctx.Services.All<IElementPlacement>().FirstOrDefault(x => x.Handles(d)) is { } pl) pl.Transform(ctx, d, t, moving);
             }
-        ctx.Replace(e.With(attrs: Carried(ctx.Model, e, t)));
+        ctx.Replace(e.With(attrs: Carried(ctx.Model, e, t, moving)));
     }
 
     public string? Copy(ICommandContext ctx, Entity e, Placement2D t)
@@ -215,6 +223,9 @@ public sealed class StudioRise : IElementRise
 
     public bool Lift(ICommandContext ctx, Entity e, double dz)
     {
+        // A placed part goes up by its own height over its storey (its z), not by a step of its own: a step makes it a body of its
+        // own, no longer a copy of the one its part shares (an array climbing a rake drew each bulb apart; decision 4496).
+        if (PartRise.Lift(e, dz) is { } raised) { ctx.Replace(raised); return true; }
         var list = (e.Attrs["features"] as JsonArray)?.OfType<JsonObject>().Select(f => (JsonObject)f.DeepClone()).ToList() ?? [];
         var last = list.Count > 0 ? list[^1] : null;
         if (last != null && (string?)last["op"] == "move" && !Features.Off(last) && Features.P(last["by"]) is { } by && Math.Abs(by.X) < 1e-12 && Math.Abs(by.Y) < 1e-12)
@@ -261,6 +272,32 @@ public sealed class StudioAttached : IAttachedElements, ITransformFollowers
         return o;
     }
 
+    /// <summary>
+    /// A plain solid subtracted from a solid copied without it (in-app report #374, decision 4220): a move leaves it where it is,
+    /// the user's own, but a copy takes a copy of it along, so the copy is what the user sees and not the solid whole again.
+    /// </summary>
+    public IEnumerable<string> CopiedAlong(IModelView m, IReadOnlySet<string> carried)
+    {
+        var o = new HashSet<string>();
+        foreach (var id in carried)
+            foreach (var r in m.RelationsOf(id, IfcClass.RelInterferesElements).Where(x => x.Relating == id && TypeOf(x) == "Subtract"))
+                foreach (var t in r.Related)
+                    if (!carried.Contains(t) && m.Get(t) is { } tool && tool.Str("operation") != null && !StudioModule.IsVoid(tool)) o.Add(t);
+        return o;
+    }
+
+    /// <summary>Their copies cut only, not drawn: the copy of the target is cut as the original is, with no second solid to see.</summary>
+    public void CopiedAlong(ICommandContext ctx, IReadOnlyDictionary<string, string> copies)
+    {
+        foreach (var c in copies.Values)
+        {
+            if (ctx.Model.Get(c) is not { } e || e.Str("operation") == null) continue;
+            var attrs = e.CloneAttrs();
+            attrs["void"] = true;
+            ctx.Replace(e.With(attrs: attrs));
+        }
+    }
+
     public object? Before(ICommandContext ctx, IReadOnlySet<string> moving, IReadOnlySet<string> selected) => null;
 
     /// <summary>Copied together, a boolean between copies: the copy of a void cuts the copy of its target.</summary>
@@ -277,5 +314,61 @@ public sealed class StudioAttached : IAttachedElements, ITransformFollowers
             if (m.RelationsOf(target, IfcClass.RelInterferesElements).Any(x => x.Relating == target && tools.All(x.Related.Contains))) continue;
             ctx.AddRelation(new Relation(ctx.NewId(), r.Class, target, tools, r.Attrs?.DeepClone() as JsonObject));
         }
+    }
+}
+
+/// <summary>
+/// A placed part raised or lowered (decision 4496): by its <c>z</c>, so it stays a copy of the body its part shares. Upright move steps
+/// it already has (what an earlier build gave a part moved up) are folded into its <c>z</c> too; with any other step it is left to
+/// the steps (null), since a step after it is made where the part stood.
+/// </summary>
+public static class PartRise
+{
+    /// <summary>Whether a step is an upright move (no x or y), on.</summary>
+    public static bool UprightMove(JsonNode? f, out double dz)
+    {
+        dz = 0;
+        if (f is not JsonObject o || (string?)o["op"] != "move" || Features.Off(o) || Features.P(o["by"]) is not { } by) return false;
+        if (Math.Abs(by.X) > 1e-12 || Math.Abs(by.Y) > 1e-12) return false;
+        dz = by.Z;
+        return true;
+    }
+
+    /// <summary>The placed part raised by <paramref name="dz"/> through its z, its upright move steps folded in; null when it is not a placed part or has other steps.</summary>
+    public static Entity? Lift(Entity e, double dz)
+    {
+        if (!Parts.IsInstance(e)) return null;
+        var steps = e.Attrs["features"] as JsonArray;
+        var up = 0.0;
+        foreach (var f in steps ?? [])
+        {
+            if (!UprightMove(f, out var d)) return null;
+            up += d;
+        }
+        var attrs = e.CloneAttrs();
+        attrs.Remove("features");
+        attrs["z"] = Math.Round((e.Num("z") + up + dz) * 1e9) / 1e9;
+        return e.With(attrs: attrs);
+    }
+}
+
+/// <summary>
+/// A project saved before decision 4496: a placed part raised by an array whose step climbs, or by a move up, kept the rise as an
+/// upright move step, which made it a body of its own. Opened, a placed part whose steps are all upright moves has them folded into
+/// its z (the same place, the same id and GlobalId), so it is drawn as a copy of its part's shared body again.
+/// </summary>
+public sealed class PartRiseUpgrade : IProjectUpgrade
+{
+    public (IReadOnlyList<Entity> Entities, IReadOnlyList<Relation> Relations) Upgrade(IReadOnlyList<Entity> entities, IReadOnlyList<Relation> relations)
+    {
+        List<Entity>? es = null;
+        for (var i = 0; i < entities.Count; i++)
+        {
+            var e = entities[i];
+            if (e.Attrs["features"] is not JsonArray { Count: > 0 } || PartRise.Lift(e, 0) is not { } folded) continue;
+            es ??= [.. entities];
+            es[i] = folded;
+        }
+        return (es ?? entities, relations);
     }
 }

@@ -93,6 +93,16 @@ public interface IAttachedElements
 {
     /// <summary>The ids attached to <paramref name="carried"/> (not among them) that go with them.</summary>
     IEnumerable<string> Attached(IModelView m, IReadOnlySet<string> carried);
+
+    /// <summary>
+    /// What only a copy takes along (in-app report #374, decision 4220): ids of <paramref name="carried"/>'s that a move leaves
+    /// where they are, yet without which a copy would not be what the user sees (a solid subtracted from a copied one). Their
+    /// copies are handed to <see cref="CopiedAlong(ICommandContext, IReadOnlyDictionary{string, string})"/>.
+    /// </summary>
+    IEnumerable<string> CopiedAlong(IModelView m, IReadOnlySet<string> carried) => [];
+
+    /// <summary>The copies of what <see cref="CopiedAlong(IModelView, IReadOnlySet{string})"/> gave (original → copy), once made, in the same undo step.</summary>
+    void CopiedAlong(ICommandContext ctx, IReadOnlyDictionary<string, string> copies) { }
 }
 
 /// <summary>
@@ -147,6 +157,8 @@ public static class ElementRise
         var fields = c?.Fields.Where(f => f.Kind == "length" && !f.ReadOnly).Select(f => f.Key).ToHashSet() ?? [];
         bool Has(string k) => fields.Contains(k) || Json.Number(e.Attrs[k]) != null;
         var keys = new[] { "baseOffset", "topOffset" }.Where(Has).ToList();
+        // A sloped beam's end height (decision 3784) moves with its start's; only when it holds one, so a level beam stays level.
+        if (keys.Contains("topOffset") && Json.Number(e.Attrs["topOffsetEnd"]) != null) keys.Add("topOffsetEnd");
         if (keys.Count > 0) return keys;
         foreach (var k in new[] { "eaveOffset", "offset" })
             if (Has(k)) return [k];
@@ -196,6 +208,8 @@ public static class Placement
             }
         // The attribute is in degrees; the transformation works in radians.
         if (a["rotation"] != null && e.Class != IfcClass.Annotation) a["rotation"] = t.Angle((Json.Number(a["rotation"]) ?? 0) * Math.PI / 180) * 180 / Math.PI;
+        // A leaning column's direction in plan (docs/plan-slanted-members.md S3) turns and mirrors as its rotation does.
+        if (a["leanToward"] != null) a["leanToward"] = t.Angle((Json.Number(a["leanToward"]) ?? 0) * Math.PI / 180) * 180 / Math.PI;
         if (a["contour"] is JsonArray c)
         {
             var pts = c.OfType<JsonArray>().Select(p => t.Point(Args.PointOf(p))).ToList();

@@ -1,3 +1,5 @@
+using System.Text.Json.Nodes;
+
 namespace Lapin.Model;
 
 /// <summary>What a command may do to the model. Every change goes into one transaction: one undo step.</summary>
@@ -102,6 +104,15 @@ public sealed record Transaction(long Seq, string Label, IReadOnlyList<Change<En
     public IEnumerable<string> TouchedIds() =>
         Entities.Select(c => c.Id).Concat(Relations.SelectMany(Concerned)).Distinct();
 
+    /// <summary>Whether <paramref name="shorter"/> is the start of <paramref name="longer"/>.</summary>
+    static bool Prefix(IReadOnlyList<string> shorter, IReadOnlyList<string> longer)
+    {
+        if (shorter.Count > longer.Count) return false;
+        for (var i = 0; i < shorter.Count; i++)
+            if (!ReferenceEquals(shorter[i], longer[i]) && !string.Equals(shorter[i], longer[i], StringComparison.Ordinal)) return false;
+        return true;
+    }
+
     public static IEnumerable<string> Concerned(Change<Relation> c)
     {
         yield return c.Id;
@@ -113,6 +124,9 @@ public sealed record Transaction(long Seq, string Label, IReadOnlyList<Change<En
             yield break;
         }
         yield return a.Relating;
+        // Elements added at its end, or taken from it (an element placed on a storey of thousands, decision 4495): those, without a set of each side.
+        if (Prefix(b.Related, a.Related)) { for (var i = b.Related.Count; i < a.Related.Count; i++) yield return a.Related[i]; yield break; }
+        if (Prefix(a.Related, b.Related)) { for (var i = a.Related.Count; i < b.Related.Count; i++) yield return b.Related[i]; yield break; }
         var before = b.Related.ToHashSet();
         var after = a.Related.ToHashSet();
         foreach (var x in after) if (!before.Contains(x)) yield return x;
@@ -240,6 +254,92 @@ sealed class TransactionBuilder(ModelStore store, Func<string> newId) : IEdit
     public IReadOnlyList<Change<Relation>> RelationChanges =>
         _relationOrder.Select(id => _relations[id]).Where(c => !(c.Before == null && c.After == null)).ToList();
 
+    /// <summary>
+    /// The entities this edit created given ids <paramref name="pool"/> holds for their class, in the order they were made
+    /// (a notebook cell run again, docs/plan-python-notebook-2.md §1.3: each takes the id of the one the run before made with
+    /// the same key, else the n-th of its class made, decision 4330; each noted in the pool as made), and every reference to them in what the edit wrote (attributes,
+    /// relationships) rewritten with them. Only what
+    /// this edit wrote can name an entity it created, so nothing else is looked at. Null when nothing was renamed; else each
+    /// id given and the id it took.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? Reuse(IdReuse pool)
+    {
+        Dictionary<string, string>? map = null;
+        // Each made entity's key (IdReuse.Key) reads every id this edit made as a blank: fresh ids differ at each run, and
+        // whether one takes an old id must not change the keys (the first run has none to give).
+        var made = _entityOrder.Where(id => _entities[id] is { Before: null, After: not null }).ToList();
+        var ids = made.ToDictionary(x => x, _ => "~", StringComparer.Ordinal);
+        // An entity made again keeps its id, but is read as a blank like a new one: what the edit made that names it had it blank the
+        // run before, when it was new.
+        var keyIds = new Dictionary<string, string>(ids, StringComparer.Ordinal);
+        foreach (var id in _entityOrder) if (pool.IsMadeAgain(id)) keyIds[id] = "~";
+        var relatedBy = new Dictionary<string, List<Relation>>(StringComparer.Ordinal);
+        var given = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rid in _relationOrder)
+            if (_relations[rid].After is { } r)
+                foreach (var x in r.Related)
+                    if (ids.ContainsKey(x) || pool.IsMadeAgain(x)) (relatedBy.TryGetValue(x, out var l) ? l : relatedBy[x] = []).Add(r);
+        // In the order the edit touched them: an entity it makes again keeps its place among what it made.
+        foreach (var id in _entityOrder.ToList())
+        {
+            if (!ids.ContainsKey(id))
+            {
+                if (pool.IsMadeAgain(id) && _entities[id].After is { } again)
+                    pool.Made(id, IdReuse.Key(again, relatedBy.GetValueOrDefault(id) ?? [], keyIds));
+                continue;
+            }
+            var e = _entities[id].After!;
+            var key = IdReuse.Key(e, relatedBy.GetValueOrDefault(id) ?? [], keyIds);
+            var old = pool.Take(e.Class, x => store.Get(x) == null && store.GetRelation(x) == null && !given.Contains(x), key);
+            if (old != null) { (map ??= new(StringComparer.Ordinal))[id] = old.Value.Id; given.Add(old.Value.Id); }
+            pool.Made(old?.Id ?? id, key);
+        }
+        pool.ForgetAgain();
+        if (map == null) return null;
+        var orders = pool.Orders;
+        // Relationships first (the store indexes them by the ids they name), then the entities.
+        foreach (var id in _relationOrder)
+        {
+            var c = _relations[id];
+            if (c.After is not { } r) continue;
+            var attrs = r.Attrs is { } ra && IdRewrite.Names(ra, map) ? (JsonObject)IdRewrite.Apply(ra.DeepClone(), map)! : r.Attrs;
+            var related = r.Related.Any(map.ContainsKey) ? r.Related.Select(x => map.GetValueOrDefault(x, x)).ToList() : r.Related;
+            if (!map.ContainsKey(r.Relating) && ReferenceEquals(related, r.Related) && ReferenceEquals(attrs, r.Attrs)) continue;
+            var next = r with { Relating = map.GetValueOrDefault(r.Relating, r.Relating), Related = related, Attrs = attrs };
+            store.Put(next);
+            _relations[id] = c with { After = next };
+        }
+        var order = _entityOrder.ToList();
+        var changes = new Dictionary<string, Change<Entity>>(_entities);
+        _entityOrder.Clear();
+        _entities.Clear();
+        foreach (var id in order)
+        {
+            var c = changes[id];
+            if (c.After is { } e)
+            {
+                var to = map.GetValueOrDefault(id, id);
+                var attrs = IdRewrite.Names(e.Attrs, map) ? (JsonObject)IdRewrite.Apply(e.Attrs.DeepClone(), map)! : e.Attrs;
+                if (to != id)
+                {
+                    var renamed = new Entity(to, e.Class, e.Name, attrs, e.PredefinedType);
+                    store.Delete(id);
+                    store.Put(renamed, orders.TryGetValue(to, out var at) ? at : null);
+                    c = new Change<Entity>(to, null, renamed, store.OrderOf(to)!.Value);
+                }
+                else if (!ReferenceEquals(attrs, e.Attrs))
+                {
+                    var rewritten = new Entity(e.Id, e.Class, e.Name, attrs, e.PredefinedType);
+                    store.Put(rewritten);
+                    c = c with { After = rewritten };
+                }
+            }
+            _entities[c.Id] = c;
+            _entityOrder.Add(c.Id);
+        }
+        return map;
+    }
+
     /// <summary>Put the model back as it was (a command threw half way).</summary>
     public void Rollback() =>
         Replaying.Revert(store, _entityOrder.Select(id => _entities[id]).ToList(), _relationOrder.Select(id => _relations[id]).ToList());
@@ -325,10 +425,155 @@ public sealed class History(ModelStore store)
     public bool CanRedoOf(string author) => NextOf(author) != null;
     public string? UndoLabelOf(string author) => LastOf(author)?.Label;
     public string? RedoLabelOf(string author) => NextOf(author)?.Label;
-    /// <summary>The transactions since the project was opened, oldest first: what the journal writes.</summary>
+    /// <summary>
+    /// The transactions since the project was opened, oldest first (what the journal writes); with a <see cref="Limit"/>, only
+    /// the latest that many while one author edits.
+    /// </summary>
     public IReadOnlyList<Transaction> Done => _undo;
     /// <summary>Changed since the last save (or open).</summary>
-    public bool Dirty => (_undo.Count > 0 ? _undo[^1].Seq : 0) != _savedAt;
+    public bool Dirty => Top != _savedAt;
+
+    /// <summary>The last transaction's sequence number; when every one kept was undone, the last one dropped by the <see cref="Limit"/> (0 when none).</summary>
+    long Top => _undo.Count > 0 ? _undo[^1].Seq : _floor;
+
+    // ------------------------------------------------------------ the steps listed, and how many are kept (decision 3872)
+
+    /// <summary>
+    /// The steps <paramref name="author"/>'s undo would take, one after the other, most recent first (forum topic 555, decision
+    /// 3872): the first is <see cref="UndoLabelOf"/>'s. In a shared history only their own, not yet undone.
+    /// </summary>
+    public IReadOnlyList<Transaction> UndoStepsOf(string author = Me)
+    {
+        var steps = new List<Transaction>();
+        var solo = Solo(author);
+        for (var i = _undo.Count - 1; i >= 0; i--)
+            if (solo || _undo[i] is { } t && t.Author == author && t.Reverts == null && !_undone.Contains(t.Seq)) steps.Add(_undo[i]);
+        return steps;
+    }
+
+    /// <summary>The steps <paramref name="author"/>'s redo would do again, one after the other, the next first.</summary>
+    public IReadOnlyList<Transaction> RedoStepsOf(string author = Me)
+    {
+        var steps = new List<Transaction>();
+        for (var i = _redo.Count - 1; i >= 0; i--) if (_redo[i].Author == author) steps.Add(_redo[i]);
+        return steps;
+    }
+
+    /// <summary>
+    /// The most steps undo keeps (decision 3872, Preferences → General → Undo): past it the oldest are dropped
+    /// from the history (their changes stay in the model, out of undo's reach). 0, the default: every step, as before. Only a
+    /// history one author edits is trimmed: a shared one keeps its log whole (each undoes their own, checked against it).
+    /// </summary>
+    public int Limit
+    {
+        get => _limit;
+        set { _limit = Math.Max(0, value); Trim(); }
+    }
+
+    int _limit;
+    /// <summary>The sequence number of the last transaction dropped by the limit: what <see cref="Dirty"/> compares once every one kept is undone.</summary>
+    long _floor;
+
+    /// <summary>
+    /// What the steps undo keeps may hold beyond the model, in estimated bytes (<see cref="HeldBytes(Transaction)"/>, decision 4347):
+    /// past it the oldest steps are dropped as <see cref="Limit"/> drops them, the last one always kept. A step holds what it took
+    /// out of the model, so a notebook's Run all holds the whole of the last run's elements: Sagrada Família's about 8 MB by this
+    /// estimate (15 MB of heap measured, with the bodies cached for its replaced part definitions), and run after run the history
+    /// grew with no end while the steps limit is 0, its default. 0: no budget. Only a history one author edits is trimmed, as by
+    /// the limit.
+    /// </summary>
+    public long ByteBudget
+    {
+        get => _byteBudget;
+        set { _byteBudget = Math.Max(0, value); Trim(); }
+    }
+
+    /// <summary>The budget a history starts with: 64 MB of the states its steps took out (seven Run alls of Sagrada Família, about twenty of Trei Ierarhi, thousands of ordinary edits).</summary>
+    public const long DefaultByteBudget = 64L << 20;
+
+    long _byteBudget = DefaultByteBudget;
+
+    /// <summary>The estimated bytes the steps undo keeps hold beyond the model (<see cref="HeldBytes(Transaction)"/> summed).</summary>
+    public long UndoBytes => _undo.Sum(HeldBytes);
+
+    void Trim()
+    {
+        if (_authors.Count > 1) return;
+        var over = _limit > 0 ? _undo.Count - _limit : 0;
+        if (_byteBudget > 0 && _undo.Count > 1)
+        {
+            long held = 0;
+            var keep = 0;
+            for (var i = _undo.Count - 1; i >= 0; i--)
+            {
+                held += HeldBytes(_undo[i]);
+                if (keep > 0 && held > _byteBudget) break;
+                keep++;
+            }
+            over = Math.Max(over, _undo.Count - keep);
+        }
+        if (over <= 0) return;
+        _floor = _undo[over - 1].Seq;
+        _undo.RemoveRange(0, over);
+    }
+
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Transaction, System.Runtime.CompilerServices.StrongBox<long>> _held = [];
+
+    /// <summary>
+    /// What a step holds beyond the model, estimated once per step: the states it took out (each change's before, its attributes
+    /// unless the after shares them); what it put in is the model's, or the next step's before. A new element costs nothing, a
+    /// replaced one its old attributes, a removed one all of it.
+    /// </summary>
+    public static long HeldBytes(Transaction t) => _held.GetValue(t, x =>
+    {
+        long bytes = 96;
+        foreach (var c in x.Entities)
+            if (c.Before is { } b) bytes += 120 + (ReferenceEquals(b.Attrs, c.After?.Attrs) ? 0 : JsonBytes(b.Attrs));
+        foreach (var c in x.Relations)
+            if (c.Before is { } r) bytes += 120 + r.Related.Count * 8L + (r.Attrs is { } a && !ReferenceEquals(a, c.After?.Attrs) ? JsonBytes(a) : 0);
+        return new(bytes);
+    }).Value;
+
+    /// <summary>A JSON tree's size in the heap, roughly (measured against System.Text.Json.Nodes: an object's entry and key, a value's box, a string's characters).</summary>
+    public static long JsonBytes(JsonNode? n)
+    {
+        switch (n)
+        {
+            case null: return 0;
+            case JsonObject o:
+            {
+                long bytes = 96;
+                foreach (var (k, v) in o) bytes += 48 + 2L * k.Length + JsonBytes(v);
+                return bytes;
+            }
+            case JsonArray a:
+            {
+                long bytes = 72;
+                foreach (var v in a) bytes += 8 + JsonBytes(v);
+                return bytes;
+            }
+            default:
+                return n is JsonValue jv && jv.TryGetValue<string>(out var str) ? 56 + 2L * str.Length : 40;
+        }
+    }
+
+    /// <summary>
+    /// Several transactions done one after the other, as one (each id's state before the first and after the last, in the order
+    /// first touched; what came and went again left out): what a run of undos or redos changed, for its diff.
+    /// </summary>
+    public static Transaction Fold(string label, IEnumerable<Transaction> parts)
+    {
+        var step = new OpenStep(label, Me);
+        foreach (var t in parts) step.Join(t);
+        return new Transaction(0, label, step.Entities, step.Relations, DateTimeOffset.UtcNow);
+    }
+
+    /// <summary><paramref name="t"/>'s changes the other way round, last first: what undoing it does.</summary>
+    public static Transaction Backwards(Transaction t) => t with
+    {
+        Entities = [.. t.Entities.Reverse().Select(c => new Change<Entity>(c.Id, c.After, c.Before, c.Order))],
+        Relations = [.. t.Relations.Reverse().Select(c => new Change<Relation>(c.Id, c.After, c.Before, c.Order))],
+    };
 
     /// <summary>
     /// Runs <paramref name="edit"/> as one transaction; nothing changed means no transaction (null). A throw leaves the model as it was.
@@ -338,8 +583,14 @@ public sealed class History(ModelStore store)
     public Transaction? Execute(string label, Action<IEdit> edit, string author = Me)
     {
         var b = new TransactionBuilder(store, NewId);
-        try { edit(b); }
-        catch { b.Rollback(); throw; }
+        LastRenamed = null;
+        try
+        {
+            edit(b);
+            // A notebook cell run again (docs/plan-python-notebook-2.md §1.3): what it makes takes the ids its last run's had.
+            if (_open != null && Reuse is { } pool) LastRenamed = b.Reuse(pool);
+        }
+        catch { b.Rollback(); LastRenamed = null; Reuse?.ForgetAgain(); throw; }
         if (b.EntityChanges.Count == 0 && b.RelationChanges.Count == 0) return null;
         if (_open != null)
         {
@@ -352,12 +603,51 @@ public sealed class History(ModelStore store)
         return t;
     }
 
+    /// <summary>
+    /// The last step done again another way (Adjust last operation, docs/plan-adjust-last.md, decision 4801): <paramref name="last"/>,
+    /// which must be the top of the history, taken back, and <paramref name="edit"/> run from the state before it, its new entities
+    /// given the ids <paramref name="pool"/> holds (the ones <paramref name="last"/> made, <see cref="IdReuse.Of"/>), so what names
+    /// them keeps working. The transaction it makes takes <paramref name="last"/>'s place: still one undo step, by its author. A throw,
+    /// or an edit that changes nothing, leaves the model and the history as they were (<paramref name="last"/> back on top).
+    /// <paramref name="reverted"/> is called once the step is taken back, before the edit runs.
+    /// </summary>
+    public Transaction Amend(Transaction last, string label, Action<IEdit> edit, IdReuse pool, Action? reverted = null)
+    {
+        if (_open != null) throw new ModelException($"A step is open („{_open.Label}”).");
+        if (_undo.Count == 0 || !ReferenceEquals(_undo[^1], last)) throw new ModelException($"„{last.Label}” is no longer the last step: it cannot be adjusted.");
+        Replaying.Revert(store, last.Entities, last.Relations);
+        _undo.RemoveAt(_undo.Count - 1);
+        var b = new TransactionBuilder(store, NewId);
+        LastRenamed = null;
+        try
+        {
+            // What was built from the step's state is stale now (<paramref name="reverted"/>: the session forgets it).
+            reverted?.Invoke();
+            edit(b);
+            LastRenamed = b.Reuse(pool);
+            if (b.EntityChanges.Count == 0 && b.RelationChanges.Count == 0) throw new ModelException($"With these values „{last.Label}” changes nothing: the step is left as it was.");
+        }
+        catch
+        {
+            b.Rollback();
+            LastRenamed = null;
+            pool.ForgetAgain();
+            Replaying.Apply(store, last.Entities, last.Relations);
+            _undo.Add(last);
+            throw;
+        }
+        var t = new Transaction(++_seq, label, b.EntityChanges, b.RelationChanges, DateTimeOffset.UtcNow, last.Author);
+        Push(t);
+        return t;
+    }
+
     void Push(Transaction t)
     {
         _undo.Add(t);
         _authors.Add(t.Author);
         // A new edit ends what its author could redo (and no one else's).
         _redo.RemoveAll(x => x.Author == t.Author);
+        Trim();
     }
 
     // ------------------------------------------------------------ a step held open
@@ -388,11 +678,32 @@ public sealed class History(ModelStore store)
             else { map[c.Id] = c; order.Add(c.Id); }
         }
 
+        public int EntityCount => _entityOrder.Count;
+        public IReadOnlyList<string> EntityOrder => _entityOrder;
+
         public IReadOnlyList<Change<Entity>> Entities => _entityOrder.Select(id => _entities[id]).Where(c => !(c.Before == null && c.After == null)).ToList();
         public IReadOnlyList<Change<Relation>> Relations => _relationOrder.Select(id => _relations[id]).Where(c => !(c.Before == null && c.After == null)).ToList();
     }
 
     OpenStep? _open;
+
+    /// <summary>
+    /// While a step is open, the ids the entities its edits create take, by class (<see cref="IdReuse"/>): a notebook cell
+    /// run again gives its new elements the ids of the ones its last run made. Null otherwise; dropped when the step ends.
+    /// </summary>
+    public IdReuse? Reuse { get; set; }
+
+    /// <summary>The ids the last edit's new entities were given from <see cref="Reuse"/> (each id made and the one it took); null when none.</summary>
+    public IReadOnlyDictionary<string, string>? LastRenamed { get; private set; }
+
+    /// <summary>The open step's changes of entities so far, folded (each id's state before the step and now), in the order first touched; none when no step is open.</summary>
+    public IReadOnlyList<Change<Entity>> StepEntities => _open?.Entities ?? [];
+
+    /// <summary>How many entities the open step has touched so far: a mark between two parts of it (a notebook's cells run together).</summary>
+    public int StepEntityCount => _open?.EntityCount ?? 0;
+
+    /// <summary>The ids the open step has touched, in the order first touched (<see cref="StepEntityCount"/> counts them).</summary>
+    public IReadOnlyList<string> StepEntityIds => _open?.EntityOrder ?? [];
 
     /// <summary>Whether a step is open (<see cref="Begin"/>).</summary>
     public bool StepOpen => _open != null;
@@ -415,6 +726,7 @@ public sealed class History(ModelStore store)
     {
         var o = _open ?? throw new ModelException("No step is open.");
         _open = null;
+        Reuse = null;
         var entities = o.Entities;
         var relations = o.Relations;
         if (entities.Count == 0 && relations.Count == 0) return null;
@@ -431,6 +743,7 @@ public sealed class History(ModelStore store)
     {
         var o = _open ?? throw new ModelException("No step is open.");
         _open = null;
+        Reuse = null;
         var entities = o.Entities;
         var relations = o.Relations;
         if (entities.Count == 0 && relations.Count == 0) return null;
@@ -558,18 +871,50 @@ public sealed class History(ModelStore store)
         _redo.Clear();
         _undone.Clear();
         _replayed.Clear();
+        _places.Clear();
         _authors.Clear();
         _open = null;
+        Reuse = null;
         _savedAt = 0;
+        _floor = 0;
         _seq = 0;
     }
 
     /// <summary>The sequence numbers of the transactions replayed, as they were recorded: an undo recorded as a transaction names what it reverts by them.</summary>
     readonly Dictionary<long, long> _replayed = [];
 
+    /// <summary>
+    /// Where this model keeps what a replayed change names, by its id and the place the session that recorded it had it at. That
+    /// session counted its places on from the model it had (interleaved, with gaps where things went), this one from the file read
+    /// again, so the same entity stands at another number here (audit 28.12.2026): an entity changed keeps the place it has here,
+    /// one taken out and put back returns to the place it had here, and a new one comes after everything, in the order recorded.
+    /// </summary>
+    readonly Dictionary<(string Id, int Order), int> _places = [];
+
+    /// <summary><paramref name="recorded"/> with each change at its place in this model (<see cref="_places"/>).</summary>
+    Transaction Placed(Transaction recorded)
+    {
+        int? Known(string id, int order) => store.OrderOf(id) ?? (_places.TryGetValue((id, order), out var was) ? was : null);
+        // What is new here takes the next places, in the order the recording session gave them.
+        var fresh = recorded.Entities.Select(c => (c.Id, c.Order)).Concat(recorded.Relations.Select(c => (c.Id, c.Order)))
+            .Where(x => Known(x.Id, x.Order) == null).Distinct().OrderBy(x => x.Order).ToList();
+        foreach (var x in fresh) _places[x] = store.Reserve();
+        Change<T> At<T>(Change<T> c) where T : class
+        {
+            var at = Known(c.Id, c.Order)!.Value;
+            _places[(c.Id, c.Order)] = at;
+            return at == c.Order ? c : c with { Order = at };
+        }
+        return recorded with { Entities = [.. recorded.Entities.Select(At)], Relations = [.. recorded.Relations.Select(At)] };
+    }
+
+    /// <summary>The replay ended (a recovery done): the places it looked up are let go.</summary>
+    public void EndReplay() => _places.Clear();
+
     /// <summary>A transaction recorded earlier (the recovery journal), done again: applied, and the top of the undo stack.</summary>
     public Transaction Replay(Transaction recorded)
     {
+        recorded = Placed(recorded);
         Replaying.Apply(store, recorded.Entities, recorded.Relations);
         long? Mapped(long? seq) => seq is { } x ? _replayed.GetValueOrDefault(x, x) : null;
         var t = recorded with { Seq = ++_seq, Reverts = Mapped(recorded.Reverts), Redoes = Mapped(recorded.Redoes) };
@@ -583,6 +928,7 @@ public sealed class History(ModelStore store)
         else _redo.RemoveAll(x => x.Author == t.Author);
         _undo.Add(t);
         _authors.Add(t.Author);
+        Trim();
         return t;
     }
 
@@ -602,7 +948,53 @@ public sealed class History(ModelStore store)
         return Replay(new Transaction(0, recorded.Label, entities, relations, recorded.At, recorded.Author));
     }
 
-    public void MarkSaved() => _savedAt = _undo.Count > 0 ? _undo[^1].Seq : 0;
+    public void MarkSaved() => _savedAt = Top;
+
+    /// <summary>The model and its history as they stand, to be put back by <see cref="PutBack"/> (a recovery that fails partway, audit 24.12.2026 E1).</summary>
+    public sealed class Kept
+    {
+        internal IReadOnlyList<Entity> Entities = [];
+        internal IReadOnlyList<Relation> Relations = [];
+        /// <summary>Each one's place in the model, and the next place: the steps kept name them (an undo puts an entity back at its own).</summary>
+        internal Dictionary<string, int> Orders = [];
+        internal int Next;
+        internal Transaction[] Undo = [], Redo = [];
+        internal string[] Authors = [];
+        internal long[] Undone = [];
+        internal KeyValuePair<long, long>[] Replayed = [];
+        internal long Seq, SavedAt, Floor;
+    }
+
+    /// <summary>What <see cref="PutBack"/> restores: the model's entities and relations, the undo and redo steps, what is saved. Not while a step is open.</summary>
+    public Kept Keep()
+    {
+        if (_open != null) throw new InvalidOperationException("A step is open.");
+        return new Kept
+        {
+            Entities = [.. store.Entities], Relations = [.. store.Relations],
+            Orders = store.Entities.Select(e => e.Id).Concat(store.Relations.Select(r => r.Id)).ToDictionary(id => id, id => store.OrderOf(id)!.Value), Next = store.Next,
+            Undo = [.. _undo], Redo = [.. _redo], Authors = [.. _authors], Undone = [.. _undone], Replayed = [.. _replayed],
+            Seq = _seq, SavedAt = _savedAt, Floor = _floor,
+        };
+    }
+
+    /// <summary>The model and history <see cref="Keep"/> took, back as they were.</summary>
+    public void PutBack(Kept k)
+    {
+        store.Clear();
+        foreach (var e in k.Entities) store.Put(e, k.Orders[e.Id]);
+        foreach (var r in k.Relations) store.Put(r, k.Orders[r.Id]);
+        store.Next = k.Next;
+        Reset();
+        _undo.AddRange(k.Undo);
+        _redo.AddRange(k.Redo);
+        _authors.UnionWith(k.Authors);
+        _undone.UnionWith(k.Undone);
+        foreach (var (a, b) in k.Replayed) _replayed[a] = b;
+        _seq = k.Seq;
+        _savedAt = k.SavedAt;
+        _floor = k.Floor;
+    }
 
     /// <summary>Loads entities and relationships as they were saved: no transaction, no undo step.</summary>
     public void Load(IEnumerable<Entity> entities, IEnumerable<Relation> relations)

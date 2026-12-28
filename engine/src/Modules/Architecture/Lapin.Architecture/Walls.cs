@@ -107,7 +107,7 @@ public static partial class Walls
     /// <remarks>In a wall whose thickness varies along its length (<see cref="WallWedge"/>), <see cref="From"/> and <see cref="To"/> are at its
     /// drawn start and <see cref="KFrom"/>, <see cref="KTo"/> how far each edge moves across per metre along the axis; both 0 for every other wall.</remarks>
     public readonly record struct Band(double From, double To, string? Material, string Name, bool Core = false, int Index = 0, double? Z0 = null, double? Z1 = null, IReadOnlyList<LayerPart>? Parts = null, int Rank = Layers.CoreRank,
-        bool ExtendDown = false, bool ExtendUp = false, double KFrom = 0, double KTo = 0)
+        bool ExtendDown = false, bool ExtendUp = false, double KFrom = 0, double KTo = 0, bool Wraps = false)
     {
         /// <summary>An edge's place across the axis at <paramref name="x"/> along it from the wall's drawn start.</summary>
         public double FromAt(double x) => KFrom == 0 ? From : From + KFrom * x;
@@ -123,7 +123,7 @@ public static partial class Walls
     /// <summary>The wall's section as its layers lay it, whatever its lean.</summary>
     public static IReadOnlyList<Band> SectionPlumb(IModelView m, Entity wall)
     {
-        if (LayerSets.BandsOf(m, wall.Id) is { } bands) return bands.Select(b => new Band(b.From, b.To, b.Material, b.Name, b.Core, b.Index, b.Z0, b.Z1, b.Parts, b.Rank, b.ExtendDown, b.ExtendUp)).ToList();
+        if (LayerSets.BandsOf(m, wall.Id) is { } bands) return bands.Select(b => new Band(b.From, b.To, b.Material, b.Name, b.Core, b.Index, b.Z0, b.Z1, b.Parts, b.Rank, b.ExtendDown, b.ExtendUp, Wraps: b.Wraps)).ToList();
         var t = wall.NumOrNull("thickness") ?? DefaultThickness;
         return [new Band(-t / 2, t / 2, null, wall.Name, true)];
     }
@@ -187,7 +187,7 @@ public static partial class Walls
         // The free ends' shapes (forum topic 396, decision 1280; a finish wrapped round them, report #192): what each layer loses there.
         var wrap = WallEndShapes.Of(m, wall, bands, joined, corners, extents, length, (k, y) => k == 0 ? -AtEnd(0, y) : length + AtEnd(1, y), P, start, dir, problems);
         double BaseReach(int end, Band b, bool atFrom) =>
-            corners[end] is { } f ? (atFrom ? f(b).From : f(b).To) : AtEnd(end, atFrom ? b.From : b.To) + (ends[end] == null ? LayerEnd(wall, b.Index, end, atFrom) : 0) - (wrap?.Short(end, b) ?? 0);
+            corners[end] is { } f ? (atFrom ? f(b).From : f(b).To) : AtEnd(end, atFrom ? b.From : b.To) + (ends[end] == null ? LayerEnd(wall, b.Index, end, atFrom) : 0) - (wrap?.Short(end, b, atFrom) ?? 0);
         // A layer's own extent short of an end (forum topic 89); one past it is a piece of its own (ExtentPieces).
         double Reach(int end, Band b, bool atFrom) => BaseReach(end, b, atFrom) + LayerExtents.Short(extents, b.Index, end == 0 ? LayerExtents.Start : LayerExtents.End);
         var fills = paths != null ? new[] { NodeFill(m, wall, 0, ranked), NodeFill(m, wall, 1, ranked) } : new (int Band, Vec2[] Insert)?[2];
@@ -381,6 +381,10 @@ public static partial class Walls
         if (WallTaper.Problem(m, wall, services) is { } taperProblem) problems.Add(taperProblem);
         // One whose thickness varies along its length (forum topic 336, decision 1480); one it cannot build keeps its thickness and says why.
         if (WallWedge.Problem(m, wall) is { } wedgeProblem) problems.Add(wedgeProblem);
+        // Another wall lying on top of this one (in-app report #314): named, with the length they share.
+        if (WallOverlaps.Problem(m, wall) is { } overlapProblem) problems.Add(overlapProblem);
+        // A layer past its face that it cannot build (decision 3868: straight, plumb walls of one thickness only).
+        if (WallFaceExtents.Problem(m, wall) is { } faceProblem) problems.Add(faceProblem);
         if (WallLean.Touches(m, wall) && LeanGeometry(wall, m, services, problems) is { } leaning) return leaning;
         var paths = services?.Get<IPathElements>();
         // Its ends where its joins put them; a free end cut at its own angle (startAngle, endAngle).
@@ -421,7 +425,7 @@ public static partial class Walls
         // the end and the other layers stop its thickness short, a chamfer, a bullnose, a point or a drawn profile cuts every layer.
         var wrap = WallEndShapes.Of(m, wall, bands, joinedEnds, corners, extents, length, (k, y) => k == 0 ? -AtEnd(0, y) : length + AtEnd(1, y), P, start, dir, problems);
         double Reach(int end, Band b, bool atFrom) =>
-            (corners[end] is { } f ? (atFrom ? f(b).From : f(b).To) : AtEnd(end, atFrom ? b.From : b.To) + (ends[end] == null ? LayerEnd(wall, b.Index, end, atFrom) : 0) - (wrap?.Short(end, b) ?? 0))
+            (corners[end] is { } f ? (atFrom ? f(b).From : f(b).To) : AtEnd(end, atFrom ? b.From : b.To) + (ends[end] == null ? LayerEnd(wall, b.Index, end, atFrom) : 0) - (wrap?.Short(end, b, atFrom) ?? 0))
             + LayerExtents.Short(extents, b.Index, end == 0 ? LayerExtents.Start : LayerExtents.End);
 
         // A joined end free above the lower walls joined there (forum topic 426, decision 1830): over their top, every layer squared
@@ -451,8 +455,8 @@ public static partial class Walls
                 var wrapU = WallEndShapes.Of(m, wall, bands, joinedU, cornersU, extents, length, EndX, P, start, dir, own);
                 foreach (var p in own) if (!problems.Contains(p)) problems.Add(p);
                 double ReachU(int end, Band b, bool atFrom) => freed[end]
-                    ? far[end] - (wrapU?.Short(end, b) ?? 0) + LayerExtents.Short(extents, b.Index, end == 0 ? LayerExtents.Start : LayerExtents.End)
-                    : (corners[end] is { } f ? (atFrom ? f(b).From : f(b).To) : AtEnd(end, atFrom ? b.From : b.To) + (ends[end] == null ? LayerEnd(wall, b.Index, end, atFrom) : 0) - (wrapU?.Short(end, b) ?? 0))
+                    ? far[end] - (wrapU?.Short(end, b, atFrom) ?? 0) + LayerExtents.Short(extents, b.Index, end == 0 ? LayerExtents.Start : LayerExtents.End)
+                    : (corners[end] is { } f ? (atFrom ? f(b).From : f(b).To) : AtEnd(end, atFrom ? b.From : b.To) + (ends[end] == null ? LayerEnd(wall, b.Index, end, atFrom) : 0) - (wrapU?.Short(end, b, atFrom) ?? 0))
                       + LayerExtents.Short(extents, b.Index, end == 0 ? LayerExtents.Start : LayerExtents.End);
                 variants.Add((lo, hi, ReachU, wrapU, freed));
             }
@@ -482,32 +486,44 @@ public static partial class Walls
         // An export wants the body the openings have not cut: IFC writes the openings and subtracts them itself.
         if (!(services?.Get<GeometryOptions>()?.CutOpenings ?? true)) cutters.Clear();
         var booleans = services?.Get<ISolidBooleans>();
-        if (cutters.Count > 0 && booleans == null) problems.Add("Openings need the boolean library (manifold), missing here: the wall is drawn uncut.");
+        // Its openings uncut (no boolean library, or a cut that failed): its net quantities withheld, not its gross ones given as net (forum topic 612).
+        var uncut = cutters.Count > 0 && booleans == null;
+        if (uncut) problems.Add("Openings need the boolean library (manifold), missing here: the wall is drawn uncut, and its net quantities are left out.");
         // Lintels over the openings, through the core; the ring beam coming down over an opening close under it; at a corner, the longer of two that meet runs through.
         var shift = Vec2.Dot(start - Start(wall), dir);
-        var lintelBoxes = new List<(Lintel Lintel, int Piece, Solid Box)>();
+        var lintelBoxes = new List<(Lintel Lintel, int Piece, Solid Box, Solid Cutter)>();
+        // The wall's two faces: the first layer's outer edge and the last's inner one.
+        var (outerFace, innerFace) = (bands.MinBy(b => b.From), bands.MaxBy(b => b.To));
         var lintelsIn = LintelJoins.Resolve(wall, LintelPieces(wall, m, services, through), m, services, out var intoCore);
         foreach (var r in lintelsIn)
         {
             if (r.Piece.Box() is not { } box) continue;
+            // What the core gives way to: where the lintel's side is a face of the wall (a wall of one layer is all core), the
+            // lintel a little wider across it, so the two faces are not one: cut on a shared face, the core kept a sliver there
+            // that showed through the window once the roof opened the hole at its top. A lintel inside the wall is cut as it is.
+            // A side follows a face when it is the face's line, its place and its slope both (a wall whose thickness varies has
+            // sides that only share a face's place at its drawn start).
+            static bool On(double y, double k, double faceY, double faceK, double shift) => Math.Abs(y - (faceY + faceK * shift)) < 1e-9 && Math.Abs(k - faceK) < 1e-12;
+            var (padIn, padOut) = (On(r.Piece.Y0, r.Piece.K0, outerFace.From, outerFace.KFrom, shift) ? LintelCutPad : 0, On(r.Piece.Y1, r.Piece.K1, innerFace.To, innerFace.KTo, shift) ? LintelCutPad : 0);
+            var cutter = padIn + padOut == 0 ? box : (r.Piece with { Y0 = r.Piece.Y0 - padIn, Y1 = r.Piece.Y1 + padOut }).Box() ?? box;
             if (r.CutBy.Count > 0 && booleans != null)
             {
-                try { box = booleans.Difference(box, r.CutBy, box.Tag) ?? box; }
+                try { box = booleans.Difference(box, r.CutBy, box.Tag) ?? box; cutter = booleans.Difference(cutter, r.CutBy, cutter.Tag) ?? cutter; }
                 catch (InvalidOperationException ex) { problems.Add($"A lintel could not be cut at its corner ({ex.Message})."); }
             }
-            if (Measure.Volume(box) > 1e-9) lintelBoxes.Add((r.Piece.Lintel, r.Piece.Piece, box));
+            if (Measure.Volume(box) > 1e-9) lintelBoxes.Add((r.Piece.Lintel, r.Piece.Piece, box, cutter));
         }
         GeometryPart Cut(GeometryPart part, double z0, double z1, bool isCore = false, IReadOnlyList<(Solid Body, double Z0, double Z1)>? gapBodies = null)
         {
             if (booleans == null) return part;
             var reach = cutters.Where(c => c.o.Sill < z1 - 1e-9 && c.o.Sill + c.o.Height > z0 + 1e-9).Select(c => c.Box!)
-                .Concat(isCore ? lintelBoxes.Where(b => b.Lintel.Z0 < z1 - 1e-9 && b.Lintel.Z1 > z0 + 1e-9).Select(b => b.Box) : [])
+                .Concat(isCore ? lintelBoxes.Where(b => b.Lintel.Z0 < z1 - 1e-9 && b.Lintel.Z1 > z0 + 1e-9).Select(b => b.Cutter) : [])
                 .Concat(isCore ? intoCore.Where(b => b.Z0 - z < z1 - 1e-9 && b.Z1 - z > z0 + 1e-9).Select(b => b.Box) : [])
                 .Concat((gapBodies ?? []).Where(g => g.Z0 < z1 - 1e-9 && g.Z1 > z0 + 1e-9).Select(g => g.Body))
                 .ToList();
             if (reach.Count == 0) return part;
             try { return booleans.Difference(part.Solid, reach, part.Solid.Tag) is { } cut ? part with { Solid = cut } : part; }
-            catch (InvalidOperationException ex) { problems.Add($"{part.Name}: an opening could not be cut ({ex.Message})."); return part; }
+            catch (InvalidOperationException ex) { uncut = true; problems.Add($"{part.Name}: an opening could not be cut ({ex.Message}); the wall's net quantities are left out."); return part; }
         }
         var layered = LayerSets.BandsOf(m, wall.Id);
         // At a node of three walls or more, the gap the cores leave there, filled by one of them.
@@ -692,10 +708,24 @@ public static partial class Walls
         // and each is one body with the part of its layer it goes on from.
         foreach (var x in ExtentPieces(wall, m, services, cuttingOnly: false))
             LayerExtents.AddJoined(parts, Cut(new GeometryPart(x.Name, Materials.ColorOf(m, x.Material), x.Solid, x.Material, x.Key), x.Z0 - z, x.Z1 - z, isCore: x.Core), booleans);
+        // The outermost layers past the wall's faces (forum topic 508, decision 3868): pieces of their own too,
+        // mitred with the walls joined at the ends, cut as the wall is (roof, bottom, top planes; reaching as far past the faces
+        // as a layer may) and by the openings.
+        if (WallFaceExtents.Extents(wall, m).Count > 0)
+        {
+            var (wLo, wHi) = (yMin - LayerExtents.MaxOffset - 0.1, yMax + LayerExtents.MaxOffset + 0.1);
+            var faceCuts = new List<Solid>();
+            if (bottom != null && WallBottoms.Below(bottom, shift, start, dir, left, z, wLo, wHi, -drop - 1) is { } underWide) faceCuts.Add(underWide);
+            if (WallTopPlanes.Of(wall) is { } planesWide)
+                faceCuts.AddRange(planesWide.Select(p => WallTopPlanes.Above(p, Start(wall), axisDir, (End(wall) - Start(wall)).Length, z, wLo, wHi, z + built + 1)).OfType<Solid>());
+            AddFacePieces(wall, m, parts, plan, booleans, start, dir, length, z, height, built, bands, zones, extents, Reach, roofTop != null, drop,
+                roofTop == null ? null : by => AboveRoof(Shifted(roofTop, by), shift, start, dir, left, z, wLo, wHi, built + Math.Max(0, by)),
+                faceCuts, openings, frame, shift, services?.Get<GeometryOptions>()?.CutOpenings ?? true, planCut0, gaps, problems);
+        }
         if (booleans != null)
         {
             var ring = zones.FirstOrDefault(zb => zb.Zone.Role == "ringBeam");
-            foreach (var (l, i, box) in lintelBoxes)
+            foreach (var (l, i, box, _) in lintelBoxes)
             {
                 var material = l.Kind == "downstand" ? ring?.Zone.Material : l.Rule?.Material is { } name ? Materials.Find(m, name)?.Id : Materials.Find(m, "Reinforced concrete")?.Id;
                 var color = material != null ? Materials.ColorOf(m, material) : "#a8a8a8";
@@ -708,7 +738,7 @@ public static partial class Walls
             if (BareOpenings.Lining(m, o, frame, o.Along - shift) is { } lining) parts.Add(lining);
         // The layers of the walls and floors round reaching into this one and set to cut what they meet (forum topic 89).
         parts = LayerExtents.CutBy(wall, m, services, parts, problems);
-        return new ElementGeometry(parts, plan, [start, end], problems.Count > 0 ? problems : null);
+        return new ElementGeometry(parts, plan, [start, end], problems.Count > 0 ? problems : null) { CutsMissing = uncut };
     }
 
     /// <summary>
@@ -1548,6 +1578,7 @@ public static partial class Walls
         if (WallLean.Problem(m, wall, services) is { } leanProblem) problems.Add(leanProblem);
         if (WallTaper.Problem(m, wall, services) is { } taperProblem) problems.Add(taperProblem);
         if (WallWedge.Problem(m, wall) is { } wedgeProblem) problems.Add(wedgeProblem);
+        if (WallFaceExtents.Problem(m, wall) is { } faceProblem) problems.Add(faceProblem);
         var paths = services?.Get<IPathElements>();
         var ends = paths != null ? Joins.EndsOf(m, wall, paths, problems) : new (Vec2 Point, EndCut Cut)?[2];
         var length = c.Length;
@@ -1573,7 +1604,9 @@ public static partial class Walls
         var cutters = (services?.Get<GeometryOptions>()?.CutOpenings ?? true)
             // With the room each door's or window's details need (forum topic 288), as a straight wall gives it.
             ? openings.SelectMany(o => Openings.ArcCutters(m, wall, c, z, yMin, yMax, o)).Select(x => (o: x.Reach, Box: (Solid?)x.Box)).ToList() : [];
-        if (cutters.Count > 0 && booleans == null) problems.Add("Openings need the boolean library (manifold), missing here: the wall is drawn uncut.");
+        // Its openings uncut (no boolean library, or a cut that failed): its net quantities withheld, not its gross ones given as net (forum topic 612).
+        var uncut = cutters.Count > 0 && booleans == null;
+        if (uncut) problems.Add("Openings need the boolean library (manifold), missing here: the wall is drawn uncut, and its net quantities are left out.");
 
         // Lintels over the openings, through the core, along the arc.
         var core = bands.FirstOrDefault(b => b.Core);
@@ -1583,7 +1616,7 @@ public static partial class Walls
             var (x0, x1) = (Math.Max(From(core.From), From(core.To)), Math.Min(To(core.From), To(core.To)));
             var lintels = Lintels.ForWall(
                 openings.Select(o => new LintelOpening(o.Opening.Id, o.Along - o.Width / 2, o.Along + o.Width / 2, o.Sill, o.Sill + o.Height,
-                    o.Spec?.Lintel is { Mode: not "none" } own ? own.Resolve(m) : null, o.Spec?.Lintel is { Mode: "none" } || BareOpenings.NoLintel(o))).ToList(),
+                    Openings.TypeLintel(o) is { Mode: not "none" } own ? own.Resolve(m) : null, Openings.TypeLintel(o) is { Mode: "none" } || BareOpenings.NoLintel(o))).ToList(),
                 zones, LintelRuleOf(m, wall), (x0, x1, height));
             foreach (var l in lintels)
             {
@@ -1601,7 +1634,7 @@ public static partial class Walls
                 .ToList();
             if (reach.Count == 0) return part;
             try { return booleans.Difference(part.Solid, reach, part.Solid.Tag) is { } cut ? part with { Solid = cut } : part; }
-            catch (InvalidOperationException ex) { problems.Add($"{part.Name}: an opening could not be cut ({ex.Message})."); return part; }
+            catch (InvalidOperationException ex) { uncut = true; problems.Add($"{part.Name}: an opening could not be cut ({ex.Message}); the wall's net quantities are left out."); return part; }
         }
         var cutAt = PlanCutAbove(m, wall);
         var gaps = openings.Where(o => o.Sill < cutAt && o.Sill + o.Height > cutAt).Select(o => (From: o.Along - o.Width / 2, To: o.Along + o.Width / 2)).OrderBy(g => g.From).ToList();
@@ -1687,8 +1720,11 @@ public static partial class Walls
         }
         // The layers of the walls and floors round reaching into this one and set to cut what they meet (forum topic 89).
         parts = LayerExtents.CutBy(wall, m, services, parts, problems);
-        return new ElementGeometry(parts, plan, [c.Start, c.End, c.PointAt(length / 2)], problems.Count > 0 ? problems : null);
+        return new ElementGeometry(parts, plan, [c.Start, c.End, c.PointAt(length / 2)], problems.Count > 0 ? problems : null) { CutsMissing = uncut };
     }
+
+    /// <summary>How much wider across the wall a lintel is where it cuts the core than as drawn: no face of the two shared.</summary>
+    const double LintelCutPad = 1e-3;
 
     /// <summary>
     /// What a roof takes off the wall: the region above its top profile (u along
@@ -1728,10 +1764,88 @@ public static partial class Walls
         // One whose thickness varies along its length (decision 1480): its trapezoid.
         var (lo, hi) = (bands.MinBy(b => b.From), bands.MaxBy(b => b.To));
         var len = (end - start).Length;
-        IReadOnlyList<Vec2> fp = c.IsArc ? c.Band(_ => 0, _ => c.Length, y0, y1) : [start + left * y0, end + left * lo.FromAt(len), end + left * hi.ToAt(len), start + left * y1];
-        var body = Prism.ExtrudeFootprint(fp, z, HeightOf(m, wall), "wall");
+        // One whose top or bottom follows a profile (its own, moved by its grips, or its roofs': in-app report #376, decision 4222):
+        // its side elevation between them, across its thickness, so what it cuts is cut by the wall that is there.
+        var profiled = c.IsArc ? null : Profiled(wall, m, start, end, left, z, y0, y1, lo.FromAt(len), hi.ToAt(len));
+        // A straight wall of one thickness ends where its joins end its body, when that is short of its drawn end (the Sagrada Família
+        // example's finding 12, decision 4336): over a lower wall it ends on, its body stops at that wall's face, and the envelope
+        // squared at its axis' end cut what stood on the lower wall beyond it.
+        var (from, to) = !c.IsArc && profiled == null && Math.Abs(lo.FromAt(len) - y0) < 1e-9 && Math.Abs(hi.ToAt(len) - y1) < 1e-9 ? JoinedSpan(wall, m, start, end) : (start, end);
+        IReadOnlyList<Vec2> fp = c.IsArc ? c.Band(_ => 0, _ => c.Length, y0, y1) : [from + left * y0, to + left * lo.FromAt(len), to + left * hi.ToAt(len), from + left * y1];
+        var body = profiled ?? Prism.ExtrudeFootprint(fp, z, HeightOf(m, wall), "wall");
         // A leaning wall's leans with it.
         return body != null && WallLean.Of(m, wall) is { } lean ? WallLean.Mapped(body, WallLean.Map(lean, start, (end - start).Normalized(), z)) : body;
+    }
+
+    /// <summary>Walls as the joins of an envelope see them: a join to anything else is not read (its end stays where it is drawn).</summary>
+    sealed class WallPaths : IPathElements
+    {
+        public static readonly WallPaths Only = new();
+        public bool IsPath(string ifcClass) => ifcClass == IfcClass.Wall;
+        public JoinWall? FrameOf(Entity entity, IModelView model) => entity.Class == IfcClass.Wall ? Frame(entity, model) : null;
+    }
+
+    /// <summary>
+    /// A straight wall's span along its drawn axis as its joins leave its body (decision 4336): each joined end at its joint moved by
+    /// the farthest its cut reaches there (square: across the whole thickness), when that is short of the drawn end; the drawn ends
+    /// otherwise, so an end its join carries past it (an L's outer corner) keeps its drawn end, as before.
+    /// </summary>
+    static (Vec2 From, Vec2 To) JoinedSpan(Entity wall, IModelView m, Vec2 start, Vec2 end)
+    {
+        if (!Joins.Of(m, wall.Id).Any()) return (start, end);
+        var len = (end - start).Length;
+        var dir = (end - start) * (1 / len);
+        var ends = Joins.EndsOf(m, wall, WallPaths.Only, []);
+        double u0 = 0, u1 = len;
+        if (ends[0] is { } s0) u0 = Math.Max(0, Vec2.Dot(s0.Point - start, dir) - Math.Max(s0.Cut.Left, s0.Cut.Right));
+        if (ends[1] is { } s1) u1 = Math.Min(len, Vec2.Dot(s1.Point - start, dir) + Math.Max(s1.Cut.Left, s1.Cut.Right));
+        if (u1 - u0 < MinLength || u0 < 1e-6 && u1 > len - 1e-6) return (start, end);
+        return (start + dir * u0, start + dir * u1);
+    }
+
+    /// <summary>
+    /// A straight wall's envelope under the top its own profile or its roofs give it, over the bottom its own profile gives it
+    /// (decision 4222): its side elevation from its start to its end, steps kept, swept across its thickness. Null when neither
+    /// changes it, or its thickness varies along it (its trapezoid then, as before).
+    /// </summary>
+    static Solid? Profiled(Entity wall, IModelView m, Vec2 start, Vec2 end, Vec2 left, double z, double y0, double y1, double y0End, double y1End)
+    {
+        var len = (end - start).Length;
+        if (Math.Abs(y0End - y0) > 1e-9 || Math.Abs(y1End - y1) > 1e-9 || y1 - y0 < 1e-9) return null;
+        var height = HeightOf(m, wall);
+        var axis = new RoofTop.WallAxis(start, (end - start) * (1 / len), len, z, height, y1 - y0);
+        var top = WallTops.Profile(wall, axis, m, null);
+        var bottom = WallBottoms.Profile(wall, axis, m, null);
+        if (top is not { Count: > 0 } && bottom is not { Count: > 0 }) return null;
+        top = top is { Count: 1 } one ? [(0, one[0].V), (len, one[0].V)] : top is { Count: > 1 } ? top : [(0, height), (len, height)];
+        bottom = bottom is { Count: 1 } b1 ? [(0, b1[0].V), (len, b1[0].V)] : bottom is { Count: > 1 } ? bottom : [(0, 0.0), (len, 0.0)];
+        static double At(List<(double U, double V)> p, double u)
+        {
+            if (u <= p[0].U) return p[0].V;
+            if (u >= p[^1].U) return p[^1].V;
+            for (var i = 0; i + 1 < p.Count; i++)
+                if (u >= p[i].U && u <= p[i + 1].U && p[i + 1].U - p[i].U > 1e-12)
+                    return p[i].V + (p[i + 1].V - p[i].V) * (u - p[i].U) / (p[i + 1].U - p[i].U);
+            return p[^1].V;
+        }
+        // Each chain from the start to the end: its value at both ends, its own points between them (a step two at one u).
+        static List<(double U, double V)> Chain(List<(double U, double V)> p, double len) =>
+            [(0, At(p, 0)), .. p.Where(q => q.U > 1e-9 && q.U < len - 1e-9), (len, At(p, len))];
+        const double gap = 1e-3;
+        var under = Chain(bottom, len);
+        var over = Chain(top, len).Select(q => (q.U, V: Math.Max(q.V, At(bottom, q.U) + gap))).ToList();
+        under = [.. under.Select(q => (q.U, V: Math.Min(q.V, At(top, q.U) - gap)))];
+        var dir = (end - start) * (1 / len);
+        Vec3 P((double U, double V) q) { var p = start + dir * q.U + left * y0; return new Vec3(p.X, p.Y, z + q.V); }
+        var ring = new List<Vec3>();
+        foreach (var q in under) ring.Add(P(q));
+        for (var i = over.Count - 1; i >= 0; i--) ring.Add(P(over[i]));
+        // Points one on another (a step at an end) would leave an edge of no length.
+        var clean = new List<Vec3>();
+        foreach (var p in ring) if (clean.Count == 0 || (p - clean[^1]).Length > 1e-9) clean.Add(p);
+        if (clean.Count > 1 && (clean[0] - clean[^1]).Length <= 1e-9) clean.RemoveAt(clean.Count - 1);
+        try { return Prism.ExtrudeOriented(clean, new Vec3(left.X, left.Y, 0) * (y1 - y0), "wall"); }
+        catch (InvalidOperationException) { return null; }
     }
 
     /// <summary>
@@ -1768,7 +1882,7 @@ public static partial class Walls
         var (x0, x1) = (-Reach(startCut, ends[0] != null), length + Reach(endCut, ends[1] != null));
         var lintels = Lintels.ForWall(
             Openings.PlacedOn(m, wall.Id).Concat(through ?? ThroughOpenings.Into(m, wall).Select(x => x.Placed).ToList()).Select(o => new LintelOpening(o.Opening.Id, o.Along - o.Width / 2 - shift, o.Along + o.Width / 2 - shift, o.Sill, o.Sill + o.Height,
-                o.Spec?.Lintel is { Mode: not "none" } own ? own.Resolve(m) : null, o.Spec?.Lintel is { Mode: "none" } || BareOpenings.NoLintel(o))).ToList(),
+                Openings.TypeLintel(o) is { Mode: not "none" } own ? own.Resolve(m) : null, Openings.TypeLintel(o) is { Mode: "none" } || BareOpenings.NoLintel(o))).ToList(),
             zones, LintelRuleOf(m, wall), (x0, x1, height));
         var pieces = new List<LintelPiece>();
         foreach (var l in lintels)
@@ -1873,6 +1987,16 @@ public static partial class Walls
         return first.Count < 3 ? [] : Polygon2.ClipHalf(first, p => to - Vec2.Dot(p - origin, dir));
     }
 
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Func<GeometryPart, IReadOnlyList<Band>, int?>> LayerPieceRules = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A module's parts that stand in place of a wall's layer (forum topic 512, decision 3460: a timber frame's boards laid on a
+    /// layer, the insulation between its studs in the core): given a part and the wall's layers, the index of the layer it is a
+    /// piece of, or null. The wall's quantities measure such pieces as their layer (<c>Lapin_WallLayerQuantities</c>), so a takeoff
+    /// by material counts them under the layer's material. Registered once per key.
+    /// </summary>
+    public static void AddLayerPieces(string key, Func<GeometryPart, IReadOnlyList<Band>, int?> rule) => LayerPieceRules[key] = rule;
+
     /// <summary>
     /// What a wall measures: Qto_WallBaseQuantities for the wall; for each
     /// part, its zone's set (blocks, mortar, concrete, steel) or its layer's
@@ -1885,6 +2009,10 @@ public static partial class Walls
         var height = HeightOf(m, wall);
         var bands = Section(m, wall);
         var width = bands.Max(b => b.To) - bands.Min(b => b.From);
+        // The parts a module builds in place of a layer (a timber frame's boards, the insulation between its studs; forum topic
+        // 512) measured as that layer: their key read as the layer's.
+        string? Piece(GeometryPart p) => LayerPieceRules.IsEmpty || p.Key == null ? null : LayerPieceRules.Values.Select(r => r(p, bands)).FirstOrDefault(i => i != null) is { } li ? $"layer:{li}" : null;
+        string KeyOf(GeometryPart p) => Piece(p) ?? p.Key ?? p.Name;
         // A tapered wall's width is its mean thickness (IFC's "nominal or average"), each layer's its normal one, the tapering layer's its mean.
         var taper = WallTaper.Of(m, wall);
         if (taper != null) width = taper.MeanThickness;
@@ -1892,7 +2020,7 @@ public static partial class Walls
         var wedge = taper == null ? WallWedge.Of(m, wall) : null;
         if (wedge != null) width = wedge.MeanThickness;
         // A layer interrupted by a wall crossing it is several parts of one key: measured together.
-        var volumes = geometry.Parts.GroupBy(p => p.Key ?? p.Name).ToDictionary(g => g.Key, g => g.Sum(p => Measure.Volume(p.Solid)));
+        var volumes = geometry.Parts.GroupBy(KeyOf).ToDictionary(g => g.Key, g => g.Sum(p => Measure.Volume(p.Solid)));
         var net = volumes.Values.Sum();
         // Gross as built (audit 22.11.2026): up to the top the roofs give it (a gable included), not the eave height alone.
         var grossSide = length * MeanTop(m, wall, height, width);
@@ -1942,7 +2070,7 @@ public static partial class Walls
             var t = taper != null && bands.ToList().IndexOf(band) is var bi and >= 0 ? taper.Width(bi)
                 : wedge != null && bands.ToList().IndexOf(band) is var wi and >= 0 ? wedge.Width(wi) : band.To - band.From;
             // A layer of several materials in its height (decision 264): a set per material, its own pieces measured.
-            var byMaterial = geometry.Parts.Where(p => p.Key == $"layer:{band.Index}").GroupBy(p => p.Material).ToList();
+            var byMaterial = geometry.Parts.Where(p => KeyOf(p) == $"layer:{band.Index}").GroupBy(p => p.Material).ToList();
             foreach (var g in byMaterial)
             {
                 var gv = byMaterial.Count == 1 ? v : g.Sum(p => Measure.Volume(p.Solid));

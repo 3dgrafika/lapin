@@ -6,7 +6,7 @@ import type { Vec2 } from '../../platform/module';
 const engine = vi.hoisted(() => ({ execute: vi.fn(), undo: vi.fn(), query: vi.fn(), useSession: { getState: vi.fn(() => ({ nodes: new Map(), error: null })), setState: vi.fn() } }));
 vi.mock('../../engine/session', () => engine);
 
-import { cancel, feedPoint, HISTORY_LINES, startCommand, submit, useCad } from './session';
+import { cancel, edgePolygon, feedPoint, HISTORY_LINES, regularPolygon, startCommand, submit, useCad } from './session';
 import { useStandards } from '../../engine/unitsStore';
 import { useUi } from '../../app/store';
 
@@ -487,11 +487,95 @@ describe('constraints recorded while drawing (decision 520, C2)', () => {
     expect(added()).toEqual([]);
   });
 
+  // Record constraints (decision 3804, stage U6): plain Draft records only with its own switch on, off by default.
+  it('Record constraints off on plain Draft: a rectangle on a plan that is no sketch records nothing, exactly as before', async () => {
+    const { setPrefs, usePrefs } = await import('../../app/prefs');
+    expect(usePrefs.getState().recordConstraintsDraft).toBe(false);
+    setPrefs({ recordConstraintsDraft: false });
+    engine.useSession.getState.mockReturnValue({ nodes: new Map(), error: null });
+    await startCommand('RECTANGLE');
+    await feedPoint(P(0, 0));
+    await submit('@3,2');
+    expect(added()).toEqual([]);
+    expect(engine.execute.mock.calls.filter(([c]) => c === 'drafting.draw')).toHaveLength(1);
+  });
+
+  it('Record constraints on in plain Draft: the rectangle keeps its four right angles and its driving 3 × 2 m, one command', async () => {
+    const { setPrefs } = await import('../../app/prefs');
+    setPrefs({ recordConstraintsDraft: true });
+    engine.useSession.getState.mockReturnValue({ nodes: new Map(), error: null });
+    try {
+      await startCommand('RECTANGLE');
+      await feedPoint(P(0, 0));
+      await submit('@3000,2000'); // millimetres, the test project's unit
+      const [call] = added();
+      expect(call.constraints?.map((c) => c.kind)).toEqual(['horizontal', 'vertical', 'horizontal', 'vertical', 'distance', 'distance']);
+      expect(call.constraints?.slice(4).map((c) => c.value)).toEqual([3, 2]);
+      expect(engine.execute.mock.calls.filter(([c]) => c === 'drafting.draw')).toHaveLength(0);
+    } finally { setPrefs({ recordConstraintsDraft: false }); }
+  });
+
+  it('the switch turns the place it is read for: a sketch\'s own, or plain Draft\'s', async () => {
+    const { usePrefs, setPrefs } = await import('../../app/prefs');
+    const { recordPlace, recordsConstraints, switchRecordConstraints } = await import('./recordSwitch');
+    expect(recordPlace('v')).toBe('sketch');
+    expect(recordsConstraints('v')).toBe(true);
+    engine.useSession.getState.mockReturnValue({ nodes: new Map(), error: null });
+    expect(recordPlace('plain')).toBe('draft');
+    expect(recordPlace('plain', 'profile')).toBe('sketch');
+    expect(recordsConstraints('plain')).toBe(false);
+    expect(switchRecordConstraints('plain')).toBe(true);
+    expect(usePrefs.getState()).toMatchObject({ recordConstraintsDraft: true, constrainWhileDrawing: true });
+    expect(switchRecordConstraints('plain')).toBe(false);
+    setPrefs({ recordConstraintsDraft: false });
+  });
+
   it('draws the shape alone when the constrained drawing cannot run (no Studio)', async () => {
     await startCommand('RECTANGLE');
     engine.execute.mockImplementation((cmd: string) => new Promise((r) => setTimeout(() => r(cmd === 'studio.drawConstrained' ? null : { ids: ['x'] }), 2)));
     await feedPoint(P(0, 0)); await feedPoint(P(5, 2));
     expect(engine.execute.mock.calls.map(([c]) => c)).toEqual(['studio.drawConstrained', 'drafting.draw']);
+  });
+});
+
+describe('CONNECT (in-app idea #320)', () => {
+  const nodes = new Map([['w1', { id: 'w1', type: 'IfcWall' }], ['w2', { id: 'w2', type: 'IfcWall' }], ['r1', { id: 'r1', type: 'LapinRailing' }]]);
+  beforeEach(() => { engine.useSession.getState.mockImplementation(() => ({ nodes, error: null }) as never); });
+  afterEach(() => { engine.useSession.getState.mockImplementation(() => ({ nodes: new Map(), error: null })); });
+
+  it('two drafted lines go to their crossing: fillet with a radius of nothing, the remembered radius untouched', async () => {
+    useCad.setState({ radius: 0.7 });
+    let n = 0;
+    useCad.getState().host!.pickDraft = () => ({ id: `d${++n}`, shape: { type: 'line', a: P(0, 0), b: P(1, 0) } });
+    await startCommand('CONNECT');
+    await feedPoint(P(0.5, 0));
+    await feedPoint(P(2, 1));
+    expect(engine.execute).toHaveBeenCalledWith('drafting.fillet', { a: 'd1', atA: [0.5, 0], b: 'd2', atB: [2, 1], radius: 0 });
+    expect(useCad.getState().radius).toBe(0.7);
+    expect(engine.execute).not.toHaveBeenCalledWith('drafting.join', expect.anything());
+  });
+
+  it('Combine then joins the two into one polyline', async () => {
+    let n = 0;
+    useCad.getState().host!.pickDraft = () => ({ id: `d${++n}`, shape: { type: 'line', a: P(0, 0), b: P(1, 0) } });
+    engine.execute.mockImplementation(() => Promise.resolve({ joined: 1 }));
+    await startCommand('CONNECT');
+    await submit('C');
+    await feedPoint(P(0.5, 0));
+    await feedPoint(P(2, 1));
+    expect(engine.execute).toHaveBeenLastCalledWith('drafting.join', { ids: ['d1', 'd2'] });
+    expect(useCad.getState().history.at(-1)).toContain('Combined');
+  });
+
+  it('two walls are connected on their axes with a radius of nothing; a railing is refused', async () => {
+    const pickAt = (id: string) => (useCad.getState().host!.pickAny = () => id);
+    useCad.setState({ filletLine: 'inside' });
+    await startCommand('CORNER');
+    pickAt('r1'); await feedPoint(P(1, 0));
+    expect(engine.execute).not.toHaveBeenCalled();
+    pickAt('w1'); await feedPoint(P(1, 0));
+    pickAt('w2'); await feedPoint(P(5, 3));
+    expect(engine.execute).toHaveBeenCalledWith('architecture.filletWalls', { a: 'w1', b: 'w2', atA: [1, 0], atB: [5, 3], radius: 0, line: 'axis' });
   });
 });
 
@@ -780,5 +864,85 @@ describe('the prompt history (in-app report #248)', () => {
     expect(h[2]).toMatch(/^LINE: /);
     expect(h.length).toBeGreaterThanOrEqual(4);
     expect(HISTORY_LINES).toBeGreaterThanOrEqual(1000);
+  });
+});
+
+// Forum topic 497: a regular polygon is a plain closed polyline.
+describe('POLYGON (forum topic 497)', () => {
+  const polys = () => engine.execute.mock.calls
+    .filter(([cmd]) => cmd === 'drafting.draw')
+    .flatMap(([, args]) => (args as { shapes: { type: string; pts?: number[][]; closed?: boolean }[] }).shapes);
+  const sideLengths = (pts: number[][]) => pts.map((p, i) => Math.hypot(pts[(i + 1) % pts.length][0] - p[0], pts[(i + 1) % pts.length][1] - p[1]));
+
+  it('inscribed: a vertex lands at the cursor, the others on the circle', () => {
+    const s = regularPolygon(P(1, 1), 6, 2, 0, false) as { pts: Vec2[] };
+    expect(s.pts).toHaveLength(6);
+    expect(s.pts[0].x).toBeCloseTo(3);
+    expect(s.pts[0].y).toBeCloseTo(1);
+    for (const p of s.pts) expect(Math.hypot(p.x - 1, p.y - 1)).toBeCloseTo(2);
+  });
+
+  it('circumscribed: the middle of a side lands at the cursor, the sides touch the circle', () => {
+    const s = regularPolygon(P(0, 0), 4, 1, 0, true) as { pts: Vec2[] };
+    // A square about the unit circle, a side's middle on +X: its corners at (1, ±1) and (-1, ±1).
+    expect(s.pts.map((p) => [Math.round(p.x * 1e6) / 1e6, Math.round(p.y * 1e6) / 1e6])).toEqual([[1, -1], [1, 1], [-1, 1], [-1, -1]]);
+  });
+
+  it('by edge: anticlockwise from the first end to the second, to the left of the edge', () => {
+    const s = edgePolygon(P(0, 0), P(2, 0), 4) as { pts: Vec2[] };
+    expect(s.pts.map((p) => [Math.round(p.x * 1e6) / 1e6, Math.round(p.y * 1e6) / 1e6])).toEqual([[0, 0], [2, 0], [2, 2], [0, 2]]);
+    const t = edgePolygon(P(0, 0), P(2, 0), 6) as { pts: Vec2[] };
+    expect(t.pts).toHaveLength(6);
+    expect(t.pts.every((p) => p.y > -1e-9)).toBe(true);
+  });
+
+  it('draws the default hexagon with the centre and a point, the side count kept for the next one', async () => {
+    await startCommand('POLYGON');
+    await submit('8');
+    await feedPoint(P(0, 0));
+    await feedPoint(P(3, 0));
+    let d = polys();
+    expect(d).toHaveLength(1);
+    expect(d[0]).toMatchObject({ type: 'polyline', closed: true });
+    expect(d[0].pts).toHaveLength(8);
+    expect(useCad.getState().command).toBeNull();
+    await startCommand('POL');
+    await feedPoint(P(0, 0));
+    await feedPoint(P(0, 2));
+    d = polys();
+    expect(d[1].pts).toHaveLength(8);
+    sideLengths(d[1].pts!).forEach((l) => expect(l).toBeCloseTo(sideLengths(d[1].pts!)[0]));
+  });
+
+  it('refuses a side count below 3 and keeps asking', async () => {
+    await startCommand('POLYGON');
+    await submit('2');
+    expect(useCad.getState().polySides).toBe(8);
+    expect(useCad.getState().step?.prompt).toContain('Number of sides');
+  });
+
+  it('C switches to circumscribed, remembered', async () => {
+    useCad.setState({ polySides: 4, polyCircum: false });
+    await startCommand('POLYGON');
+    await feedPoint(P(0, 0));
+    await submit('C');
+    expect(useCad.getState().polyCircum).toBe(true);
+    await feedPoint(P(1, 0));
+    const d = polys();
+    expect(d[0].pts).toHaveLength(4);
+    // Apothem 1: a square of side 2.
+    expect(sideLengths(d[0].pts!)[0]).toBeCloseTo(2);
+    useCad.setState({ polyCircum: false });
+  });
+
+  it('E builds a polygon on an edge', async () => {
+    useCad.setState({ polySides: 3 });
+    await startCommand('POLYGON');
+    await submit('E');
+    await feedPoint(P(0, 0));
+    await feedPoint(P(2, 0));
+    const d = polys();
+    expect(d[0].pts).toHaveLength(3);
+    expect(d[0].pts![2][1]).toBeCloseTo(Math.sqrt(3));
   });
 });

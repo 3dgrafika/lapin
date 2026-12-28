@@ -32,6 +32,17 @@ public static class DxfExports
         return new Restore(was);
     }
 
+    /// <summary>
+    /// While the scope lasts, the views drawn keep their hatches and solid fills as hatches (decision 1511), their pens by style alone:
+    /// a drawing written out as drafting (a clip's, forum topic 619), not a DXF.
+    /// </summary>
+    public static IDisposable HatchesScope()
+    {
+        var was = Current.Value;
+        Current.Value = new Asked(Pens.SourceLevel.None, true, false);
+        return new Restore(was);
+    }
+
     /// <summary>Whether the DXF write in progress keeps hatches as HATCH (decision 1511): the materials' in <see cref="Pens.Of"/>, and the
     /// surface, floor, finish and hardscape hatches the views' own code lays (decision 1521). False outside a DXF write: the screen, PDF and classic DXF.</summary>
     public static bool NativeHatches => Current.Value?.NativeHatches == true;
@@ -51,10 +62,18 @@ public static class DxfExports
     }
 
     /// <summary>A view's pen options as the DXF write in progress asks (none: as they are).</summary>
-    /// <remarks>A plan's elements carry their insertion frames when the profile writes blocks (decision 1515).</remarks>
+    /// <remarks>A plan's elements carry their insertion frames when the profile writes blocks (decision 1515); an element whose IFC
+    /// class the user chose (IfcReclass) is filed by that class, as the IFC export writes it.</remarks>
     public static Pens.Options Apply(IQueryContext q, string kind, Pens.Options o) => Current.Value is { } a
-        ? o with { Sources = a.Sources, NativeHatches = a.NativeHatches, Frames = a.Blocks && kind == "plan" ? FramesOf(q.Model, q.Services) : null }
+        ? o with { Sources = a.Sources, NativeHatches = a.NativeHatches, Frames = a.Blocks && kind == "plan" ? FramesOf(q.Model, q.Services) : null, ClassOf = ChosenClassOf(q.Model) }
         : o;
+
+    /// <summary>The class chosen for each element or its type (<see cref="IfcReclass.ChosenClass"/>), asked once per element; null: none chosen.</summary>
+    public static Func<string, string?> ChosenClassOf(IModelView m)
+    {
+        var cache = new System.Collections.Concurrent.ConcurrentDictionary<string, string?>();
+        return id => cache.GetOrAdd(id, k => m.Get(k) is { } e ? IfcReclass.ChosenClass(m, e) : null);
+    }
 
     /// <summary>
     /// Each element's insertion frame in plan (decision 1515): a module's (<see cref="IPlanInsertions"/>: a door's or window's

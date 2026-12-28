@@ -5,6 +5,7 @@
  */
 
 import { useDialogLayer } from './shell/Dialog';
+import { UndoHistoryMenu } from './shell/UndoHistoryMenu';
 import { create } from 'zustand';
 import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { AppWindow, Bot, Pencil, Box, Columns2, Footprints, Ruler, FolderTree, Layers, ListTree, PanelLeftOpen, PanelRightOpen, Rows2, SlidersHorizontal, Volume2, X } from 'lucide-react';
@@ -18,26 +19,36 @@ import './app/highlight';
 import { bindingText } from './app/commands';
 import { closePane, closeTab, focusPane, isTableView, notify, openTab, splitPane, tabKey, useUi, type ViewTab } from './app/store';
 import type { ToolDef } from './platform/module';
-import { PaneContext } from './app/pane';
+import { InPaneContext, PaneContext } from './app/pane';
 import { openViewWindow } from './app/windows';
 import { beginTabDrag, DROP_LABELS, tabToWindow, useTabDrag } from './app/tabDrag';
 import { openContextMenu, type MenuItem } from './shell/ContextMenu';
 import { QuadPanel } from './shell/QuadPanel';
-import { t as tr, useLang } from './i18n';
+import { isRtl, t as tr, useLang } from './i18n';
 import { brand } from './platform/brand';
 import { installTruncationTitles } from './shell/truncTitles';
 import { resolveTheme, setPrefs, usePrefs } from './app/prefs';
 import { SafeModeBand } from './shell/SafeModeBand';
 import { AbsentExtensionsNotice } from './shell/AbsentExtensionsNotice';
+import { BackToSheetNotice } from './shell/BackToSheetNotice';
+import { MissingPlantsNotice } from './shell/MissingPlantsNotice';
 import { CursorCoords } from './shell/CursorCoords';
 import { NavStyleMenu } from './shell/NavStyleMenu';
+import { SelectFilterMenu } from './shell/SelectFilterMenu';
 import { CdeServerStatus } from './shell/CdeStart';
 import { ReferencesStatus } from './shell/ReferencesStatus';
 import { RenderLinksStatus } from './shell/RenderLinksStatus';
 import { watchLocation } from './app/location';
 import { useShortcuts } from './app/keys';
 import { useXrayPeekKeys } from './app/xrayPeek';
-import { activeStorey, useSession } from './engine/session';
+import { activeStorey, engine, useSession } from './engine/session';
+import { usePending, UPDATING_AFTER_MS } from './engine/pending';
+import { installWidgetMenu } from './shell/widgetMenu';
+import { fitChips } from './shell/statusFit';
+import { humanizeError } from './engine/humanizeError';
+import { userText } from './engine/engineError';
+import { showElements } from './app/showElements';
+import { watchImageAverages } from './viewport/imageAverage';
 import { useWalk } from './viewport/walk';
 import { toggleQuickWalk } from './app/quickWalk';
 import { SectionIcon } from './icons';
@@ -47,14 +58,19 @@ import { ScopeNote } from './shell/ScopeNote';
 import { isDesktop, projectTitle } from './engine/files';
 import { activate, backgrounds, dialog, findTool, moduleView, modules, overlays, productInfo, statusItems } from './platform/modules';
 import { ProjectBrowser } from './shell/ProjectBrowser';
+import { ProjectMap } from './shell/ProjectMap';
 import { LeftRail, RightRail } from './shell/SideRails';
 import { useScope } from './platform/scope';
 import { PropertiesPanel } from './shell/PropertiesPanel';
 import { ToolPropertiesPanel } from './shell/ToolPropertiesPanel';
+import { PinnedPanel } from './shell/PinnedPanel';
+import { PINNED_NAME, usePinned } from './app/pinned';
 import { Ribbon } from './shell/Ribbon';
 import { ToolTipHost } from './shell/ToolTipHost';
 import { StartScreen } from './shell/StartScreen';
 import { useHudFacts, ViewportHud } from './shell/ViewportHud';
+import { Docked, OverlayDocks } from './shell/OverlayDock';
+import { AdjustLastPanel } from './shell/AdjustLastPanel';
 import { TabHoldList } from './viewport/TabHoldList';
 import { CadPrompt } from './viewport/cad/CommandLine';
 import { StatusQuick } from './shell/StatusQuick';
@@ -75,6 +91,7 @@ import { ScheduleView } from './viewport/ScheduleView';
 import { GuestBar, JoinDialog, JoinGate, PresenceReporter, ShareDialog } from './shell/Sharing';
 import { isGuest } from './engine/share';
 import { connect } from './engine/session';
+import { dropPackage, packageOf } from './platform/extensions/sideload';
 import { AskBox } from './shell/AskBox';
 import { setBrowserFindHooks, useBrowserFind, viewIdOfTab, viewSheetItems } from './shell/browserFind';
 import { NameEdit, commitRename, useRenameReadOnly } from './shell/NameEdit';
@@ -82,6 +99,11 @@ import { canRenameViewId } from './shell/viewRename';
 import { openPlaceOnSheet, PlaceOnSheetDialog } from './shell/PlaceOnSheetDialog';
 import { PartBoundary } from './shell/PartBoundary';
 import { MethodPalette } from './shell/MethodPalette';
+import { LayoutSlot } from './shell/layoutParts';
+import { ToolColumn } from './shell/ToolColumn';
+import { useUiTextSize } from './app/uiTextSize';
+import { useMenusInsteadOfRibbon } from './app/classicMenus';
+import { viewTabLabel } from './shell/viewTabLabel';
 import { EdgePalette } from './shell/EdgePalette';
 import { OnboardingMissions } from './shell/OnboardingMissions';
 import { useOnboarding } from './app/onboarding';
@@ -124,15 +146,17 @@ function RightPanel() {
   const hasToolProps = !!(tool && (tool.typed || tool.options || tool.properties));
   useEffect(() => { syncToolPropsTab(hasToolProps); }, [hasToolProps]);
   const hasAssistant = !!(AssistantPanel && assistantAvailable());
-  if (!hasAssistant && !hasToolProps && tab !== 'tool') return <PropertiesPanel />;
+  const pinned = usePinned((s) => s.id);
+  if (!hasAssistant && !hasToolProps && tab !== 'tool' && !pinned) return <PropertiesPanel />;
   return (
     <div className="side-tabbed">
       <div className="side-tabs" role="tablist">
         <button type="button" role="tab" className={`browser-tab${tab === 'properties' ? ' on' : ''}`} aria-selected={tab === 'properties'} onClick={() => showPropsTab('properties')}>Properties</button>
         {(hasToolProps || tab === 'tool') && <button type="button" role="tab" className={`browser-tab${tab === 'tool' ? ' on' : ''}`} aria-selected={tab === 'tool'} onClick={() => showPropsTab('tool')}>Tool Properties</button>}
+        {pinned && <button type="button" role="tab" className={`browser-tab${tab === 'pinned' ? ' on' : ''}`} aria-selected={tab === 'pinned'} data-tab="pinned" onClick={() => showPropsTab('pinned')}>{PINNED_NAME[pinned]}</button>}
         {hasAssistant && <button type="button" role="tab" className={`browser-tab${tab === 'assistant' ? ' on' : ''}`} aria-selected={tab === 'assistant'} onClick={() => showPropsTab('assistant')}>Assistant</button>}
       </div>
-      {tab === 'assistant' && AssistantPanel ? <Suspense fallback={null}><AssistantPanel /></Suspense> : tab === 'tool' ? <ToolPropertiesPanel /> : <PropertiesPanel />}
+      {tab === 'assistant' && AssistantPanel ? <Suspense fallback={null}><AssistantPanel /></Suspense> : tab === 'pinned' && pinned ? <PinnedPanel /> : tab === 'tool' ? <ToolPropertiesPanel /> : <PropertiesPanel />}
     </div>
   );
 }
@@ -144,6 +168,7 @@ function RightPanel() {
  * the level and view (the HUD's), then the project.
  */
 function StatusBar() {
+  useEffect(() => installWidgetMenu(), []);
   const units = useStandards((s) => s.units);
   const connected = useSession((s) => s.connected);
   const elements = useSession((s) => s.render.size);
@@ -153,15 +178,30 @@ function StatusBar() {
   const healthOn = usePrefs((p) => p.healthRadar);
   const facts = useHudFacts();
   const merged = parts.commandLine === 'status';
+  // Whole chips only (audit P29): what does not fit is left out from the end, never cut mid-word.
+  const bar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const el = bar.current;
+    if (!el) return;
+    const run = () => fitChips(el);
+    run();
+    const ro = new ResizeObserver(run);
+    ro.observe(el);
+    const mo = new MutationObserver(run);
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => { ro.disconnect(); mo.disconnect(); };
+  }, []);
   return (
-    <footer className={`status${merged ? ' line' : ''}`} data-testid={merged ? 'command-line' : undefined}>
+    <footer ref={bar} className={`status${merged ? ' line' : ''}`} data-testid={merged ? 'command-line' : undefined}>
       {merged
         ? <span className={`status-mode ${connected ? 'ok' : 'off'}`} title={connected ? 'Engine connected' : 'Engine offline'}>{facts.mode}</span>
         : <span className={connected ? 'ok' : 'off'}>{connected ? 'Engine connected' : 'Engine offline'}</span>}
+      <UpdatingChip />
       {merged && <CadPrompt inline />}
       {parts.hud === 'status' && <span className="status-hud">{facts.level} <span className="accent">{facts.elevation}</span> · {facts.view}</span>}
       <CursorCoords />
       <NavStyleMenu />
+      <SelectFilterMenu />
       {healthOn && <HealthRadar />}
       {/* Shown only while the sounds are on (Preferences → General → Flow extras): a click mutes them. */}
       {soundsOn && <button type="button" className="status-link sound-toggle" data-testid="sound-toggle"
@@ -180,7 +220,38 @@ function StatusBar() {
   );
 }
 
+/** "Updating…" in the status bar once an edit has been on its way for a moment (audit P19): the input was taken. */
+function UpdatingChip() {
+  const n = usePending((s) => s.n);
+  const [late, setLate] = useState(false);
+  useEffect(() => {
+    if (n === 0) { setLate(false); return; }
+    const id = setTimeout(() => setLate(true), UPDATING_AFTER_MS);
+    return () => clearTimeout(id);
+  }, [n > 0]);
+  if (n === 0 || !late) return null;
+  return <span className="status-updating" role="status" data-keep data-testid="status-updating"><span className="spinner" aria-hidden="true" />{tr('Updating…')}</span>;
+}
+
 /** The engine has been unreachable for a while, or could not be restarted: said until it is back. */
+/** A .lapinext or .zip dropped on the window opens Install from file… (decision 3512); anything else is left to the view under it. */
+function useSideloadDrop() {
+  useEffect(() => {
+    const has = (e: DragEvent) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+    const over = (e: DragEvent) => { if (has(e)) e.preventDefault(); };
+    const drop = (e: DragEvent) => {
+      const f = packageOf(e.dataTransfer?.files);
+      // A file dropped where no view takes it would make the browser open it in place of the app: said, not followed.
+      if (!f) { if (has(e) && !e.defaultPrevented) { e.preventDefault(); notify('Use File → Open to open a file.'); } return; }
+      e.preventDefault();
+      void dropPackage(f);
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('drop', drop);
+    return () => { window.removeEventListener('dragover', over); window.removeEventListener('drop', drop); };
+  }, []);
+}
+
 function EngineNotice() {
   const problem = useSession((s) => s.engineProblem);
   return problem ? <div className="notice" role="alert" style={{ position: 'fixed', zIndex: 500 }}>{problem}</div> : null;
@@ -196,7 +267,7 @@ function Notice() {
   }, [notice, stays]);
   if (!notice) return null;
   // A failure stays until closed (report #156).
-  if (stays) return <div className="notice notice-status notice-problem" role="alert">{notice}<button type="button" className="icon" title="Close" onClick={() => notify(null)}><X size={13} /></button></div>;
+  if (stays) return <div className="notice notice-status notice-problem" role="alert">{notice}<button type="button" className="icon" title="Close" aria-label="Close" onClick={() => notify(null)}><X size={13} /></button></div>;
   return <div className="notice notice-status" role="status">{notice}</div>;
 }
 
@@ -205,6 +276,7 @@ function PaneTabs({ i }: { i: number }) {
   const pane = useUi((s) => s.panes[i]);
   const count = useUi((s) => s.panes.length);
   const split = useUi((s) => s.split);
+  useSideloadDrop();
   const role = useUi((s) => s.windowRole);
   const tabs = useUi((s) => s.viewTabs);
   const storeyId = useUi((s) => s.storeyId);
@@ -214,18 +286,7 @@ function PaneTabs({ i }: { i: number }) {
   // The tab whose view's name is being typed in place (double-click, or Rename in its menu).
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
   if (!pane) return null;
-  const label = (t: ViewTab): string => {
-    switch (t.view) {
-      case 'plan': return t.planViewId ? nodes.get(t.planViewId)?.name ?? 'Plan' : t.storeyId ? nodes.get(t.storeyId)?.name ?? 'Plan' : 'Plan';
-      case '3d': return t.view3dId ? nodes.get(t.view3dId)?.name ?? '3D' : '3D';
-      case 'drawing': return (t.drawingViewId && nodes.get(t.drawingViewId)?.name) || 'Drawing';
-      case 'sheet': return (t.sheetId && nodes.get(t.sheetId)?.name) || 'Sheet';
-      case 'gantt': return moduleView('gantt')?.label ?? 'Gantt';
-      case 'estimate': return moduleView('estimate')?.label ?? 'Estimate';
-      case 'costTime': return moduleView('costTime')?.label ?? 'Cost over time';
-      default: return (t.view !== 'schedule' ? moduleView(t.view)?.label : null) ?? ((t.scheduleId && nodes.get(t.scheduleId)?.name) || 'Schedule');
-    }
-  };
+  const label = (t: ViewTab): string => viewTabLabel(t, nodes);
   const renamable = (t: ViewTab) => canRenameViewId(viewIdOfTab(t, nodes), nodes, readOnly);
   const mine = tabKey({ ...pane, storeyId: pane.view === 'plan' ? storeyId : null });
   // A tab's own menu (decision 445): a window of its own, the other pane or a split, closing.
@@ -272,17 +333,17 @@ function PaneTabs({ i }: { i: number }) {
       <span className="grow" />
       {role === 'main' && count < 2 && (
         <>
-          <button type="button" className="icon mini" title="Split: two views side by side" onClick={() => splitPane('row')}><Columns2 size={13} /></button>
-          <button type="button" className="icon mini" title="Split: one view above the other" onClick={() => splitPane('column')}><Rows2 size={13} /></button>
+          <button type="button" className="icon mini" title="Split: two views side by side" aria-label="Split: two views side by side" onClick={() => splitPane('row')}><Columns2 size={13} /></button>
+          <button type="button" className="icon mini" title="Split: one view above the other" aria-label="Split: one view above the other" onClick={() => splitPane('column')}><Rows2 size={13} /></button>
         </>
       )}
       {role === 'main' && count >= 2 && (
         <>
-          <button type="button" className="icon mini" title={split === 'row' ? 'One above the other' : 'Side by side'} onClick={() => splitPane(split === 'row' ? 'column' : 'row')}>{split === 'row' ? <Rows2 size={13} /> : <Columns2 size={13} />}</button>
-          <button type="button" className="icon mini" title="Close this pane" onClick={() => closePane(i)}><X size={13} /></button>
+          <button type="button" className="icon mini" title={split === 'row' ? 'One above the other' : 'Side by side'} aria-label={split === 'row' ? 'One above the other' : 'Side by side'} onClick={() => splitPane(split === 'row' ? 'column' : 'row')}>{split === 'row' ? <Rows2 size={13} /> : <Columns2 size={13} />}</button>
+          <button type="button" className="icon mini" title="Close this pane" aria-label="Close this pane" onClick={() => closePane(i)}><X size={13} /></button>
         </>
       )}
-      {role === 'main' && isDesktop() && !isGuest() && <button type="button" className="icon mini" title="Open this view in a window of its own (for a second screen)" onClick={() => void openViewWindow(pane, current ? label(current) : 'View')}><AppWindow size={13} /></button>}
+      {role === 'main' && isDesktop() && !isGuest() && <button type="button" className="icon mini" title="Open this view in a window of its own (for a second screen)" aria-label="Open this view in a window of its own (for a second screen)" onClick={() => void openViewWindow(pane, current ? label(current) : 'View')}><AppWindow size={13} /></button>}
     </div>
   );
 }
@@ -354,6 +415,29 @@ function TabDragOverlay() {
   );
 }
 
+/**
+ * The error over a view: with the engine's error contract (audit P16b) its user message, a Show that selects and frames the
+ * elements it is about, and the engine's text under Details; without it, the engine's message with names for ids (P16a). A
+ * click dismisses it.
+ */
+function ErrorBox({ error }: { error: string }) {
+  const nodes = useSession((s) => s.nodes);
+  const info = useSession((s) => s.errorInfo);
+  useLang((s) => s.lang);
+  const contract = info && info.error === error ? userText(info, nodes, tr) : null;
+  const shown = contract ?? humanizeError(tr(error), nodes, tr);
+  const focus = contract?.focus ?? [];
+  return (
+    <Docked at="bl" order={10}>
+      <div data-overlay="error" className="error" role="alert" data-no-i18n data-code={info && info.error === error ? info.code : undefined} onClick={() => useSession.setState({ error: null })}>
+        {shown.text}
+        {focus.length > 0 && <button type="button" className="error-show" data-testid="error-show" onClick={(e) => { e.stopPropagation(); showElements(focus); }}>{tr('Show')}</button>}
+        {shown.details && <details className="error-details" onClick={(e) => e.stopPropagation()}><summary>{tr('Details')}</summary><span>{shown.details}</span></details>}
+      </div>
+    </Docked>
+  );
+}
+
 /** One pane: its tabs, its view, and over the active one the HUD, errors and notices. */
 function PaneBody({ i }: { i: number }) {
   const view = useUi((s) => s.panes[i]?.view);
@@ -364,6 +448,7 @@ function PaneBody({ i }: { i: number }) {
   const canvas = view === 'plan' || view === 'drawing' || view === 'sheet' || !view || view === '3d';
   return (
     <PaneContext.Provider value={i}>
+      <InPaneContext.Provider value={true}>
       <div className={`pane${active ? ' on' : ''}`} onPointerDownCapture={() => focusPane(i)} data-testid={`pane-${i}`}>
         <PaneTabs i={i} />
         <div className="view-area" data-theme={canvas ? viewTheme : undefined}>
@@ -371,13 +456,18 @@ function PaneBody({ i }: { i: number }) {
           {/* The Gantt and the estimate are tables with their own toolbar: no HUD, quick tools or selection card over them. */}
           {active && !isTableView(view) && <ViewportHud />}
           {active && !isTableView(view) && <SelectionCard />}
+          {active && !isTableView(view) && <AdjustLastPanel />}
           {active && !isTableView(view) && <TabHoldList />}
           {active && !isTableView(view) && overlays().map((Overlay, k) => <PartBoundary key={k} part={Overlay.displayName ?? Overlay.name ?? 'Overlay'} overlay><Overlay /></PartBoundary>)}
-          {active && error && <div className="error" role="alert" onClick={() => useSession.setState({ error: null })}>{error}</div>}
+          {active && error && <ErrorBox error={error} />}
           {active && <Notice />}
           {active && <AbsentExtensionsNotice />}
+          {active && <MissingPlantsNotice />}
+          {active && <BackToSheetNotice />}
+          <OverlayDocks />
         </div>
       </div>
+      </InPaneContext.Provider>
     </PaneContext.Provider>
   );
 }
@@ -424,7 +514,7 @@ function SideSep({ side }: { side: Side }) {
     const st = usePanels.getState();
     const first = panelsOn(st, side).find((p) => (p === 'browser' ? st.browserOpen : st.propsOpen)) ?? 'browser';
     const width = first === 'browser' ? st.browserWidth : st.propsWidth;
-    const move = (ev: PointerEvent) => setPanelWidth(first, width + (side === 'left' ? ev.clientX - start : start - ev.clientX));
+    const move = (ev: PointerEvent) => setPanelWidth(first, width + ((side === 'left') !== isRtl(useLang.getState().lang) ? ev.clientX - start : start - ev.clientX) / (usePrefs.getState().uiTextSize / 100));
     const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up); };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -497,14 +587,14 @@ function Rail({ panel: side, side: at, label }: { panel: PanelId; side: Side; la
   const on = (tab?: string) => (overlay?.side === side && overlay.tab === tab ? ' on' : '');
   return (
     <aside className={`panel rail ${side}`} aria-label={label} data-rail={side}>
-      <button type="button" className="icon mini" title={`Unfold the ${label.toLowerCase()}${keys ? ` (${keys})` : ''}`} onClick={() => togglePanel(side)}>{at === 'left' ? <PanelLeftOpen size={15} /> : <PanelRightOpen size={15} />}</button>
+      <button type="button" className="icon mini" title={`Unfold the ${label.toLowerCase()}${keys ? ` (${keys})` : ''}`} aria-label={`Unfold the ${label.toLowerCase()}${keys ? ` (${keys})` : ''}`} onClick={() => togglePanel(side)}>{at === 'left' ? <PanelLeftOpen size={15} /> : <PanelRightOpen size={15} />}</button>
       {side === 'browser' ? <>
-        <button type="button" className={`icon rail-icon${on('project')}`} title="Project: views, sheets and schedules" onClick={pick('project')}><FolderTree size={16} /></button>
-        <button type="button" className={`icon rail-icon${on('levels')}`} title="Levels" onClick={pick('levels')}><Layers size={16} /></button>
-        <button type="button" className={`icon rail-icon${on('ifc')}`} title="IFC tree" onClick={pick('ifc')}><ListTree size={16} /></button>
+        <button type="button" className={`icon rail-icon${on('project')}`} title="Project: views, sheets and schedules" aria-label="Project: views, sheets and schedules" onClick={pick('project')}><FolderTree size={16} /></button>
+        <button type="button" className={`icon rail-icon${on('levels')}`} title="Levels" aria-label="Levels" onClick={pick('levels')}><Layers size={16} /></button>
+        <button type="button" className={`icon rail-icon${on('ifc')}`} title="IFC tree" aria-label="IFC tree" onClick={pick('ifc')}><ListTree size={16} /></button>
       </> : <>
-        <button type="button" className={`icon rail-icon${on(undefined)}`} title="Properties" onClick={pick()}><SlidersHorizontal size={16} /></button>
-        {AssistantPanel && assistantAvailable() && <button type="button" className="icon rail-icon" title="Assistant" onClick={(e) => { e.stopPropagation(); showPropsTab('assistant'); }}><Bot size={16} /></button>}
+        <button type="button" className={`icon rail-icon${on(undefined)}`} title="Properties" aria-label="Properties" onClick={pick()}><SlidersHorizontal size={16} /></button>
+        {AssistantPanel && assistantAvailable() && <button type="button" className="icon rail-icon" title="Assistant" aria-label="Assistant" onClick={(e) => { e.stopPropagation(); showPropsTab('assistant'); }}><Bot size={16} /></button>}
       </>}
       <span className="rail-label">{label}</span>
     </aside>
@@ -553,15 +643,17 @@ const ProjectSettingsDialog = lazyPart(() => import('./shell/ProjectSettingsDial
 const PreferencesDialog = lazyPart(() => import('./shell/PreferencesDialog').then((m) => m.PreferencesDialog), { title: 'Preferences' });
 const RibbonToolsDialog = lazyPart(() => import('./shell/RibbonToolsDialog').then((m) => m.RibbonToolsDialog), { title: 'Ribbon tools' });
 const QuickToolsDialog = lazyPart(() => import('./shell/QuickToolsDialog').then((m) => m.QuickToolsDialog), { title: 'Quick tools' });
+const QuadEditorDialog = lazyPart(() => import('./shell/QuadEditorDialog').then((m) => m.QuadEditorDialog), { title: 'Quad editor' });
 const ShortcutsDialog = lazyPart(() => import('./shell/ShortcutsDialog').then((m) => m.ShortcutsDialog), { title: 'Keyboard shortcuts' });
 const OptimizeIfcDialog = lazyPart(() => import('./shell/OptimizeIfcDialog').then((m) => m.OptimizeIfcDialog), { title: 'Optimize IFC' });
 const ProjectTemplatesDialog = lazyPart(() => import('./shell/ProjectTemplatesDialog').then((m) => m.ProjectTemplatesDialog), { title: 'Project templates' });
 const SaveTemplateDialog = lazyPart(() => import('./shell/ProjectTemplatesDialog').then((m) => m.SaveTemplateDialog), { title: 'Save as template' });
 
 // Lapin Extensions (docs/plan-extensions.md): File → Extensions….
+const SideloadDialog = lazyPart(() => import('./shell/SideloadDialog').then((m) => m.SideloadDialog), { title: 'Install from file' });
 const ExtensionsDialog = lazyPart(() => import('./shell/ExtensionsDialog').then((m) => m.ExtensionsDialog), { title: 'Extensions' });
 const MyToolsDialog = lazyPart(() => import('./shell/MyToolsDialog').then((m) => m.MyToolsDialog), { title: 'Customize My tools' });
-const shareDialogs: Record<string, React.ComponentType> = { myTools: MyToolsDialog, share: ShareDialog, join: JoinDialog, interface: InterfaceDialog, interfaceStyle: InterfaceStyleDialog, preferences: PreferencesDialog, projectSettings: ProjectSettingsDialog, quickTools: QuickToolsDialog, ribbonTools: RibbonToolsDialog, shortcuts: ShortcutsDialog, palette: CommandPalette, optimizeIfc: OptimizeIfcDialog, projectTemplates: ProjectTemplatesDialog, saveTemplate: SaveTemplateDialog, extensions: ExtensionsDialog, placeOnSheet: PlaceOnSheetDialog };
+const shareDialogs: Record<string, React.ComponentType> = { myTools: MyToolsDialog, share: ShareDialog, join: JoinDialog, interface: InterfaceDialog, interfaceStyle: InterfaceStyleDialog, preferences: PreferencesDialog, projectSettings: ProjectSettingsDialog, quickTools: QuickToolsDialog, quadEditor: QuadEditorDialog, ribbonTools: RibbonToolsDialog, shortcuts: ShortcutsDialog, palette: CommandPalette, optimizeIfc: OptimizeIfcDialog, projectTemplates: ProjectTemplatesDialog, saveTemplate: SaveTemplateDialog, extensions: ExtensionsDialog, sideload: SideloadDialog, placeOnSheet: PlaceOnSheetDialog };
 
 /** Properties unfolded on a selection or a tool started, as Preferences says (report 185, decision 1272). */
 function useOpenPropsOnSelect(): void {
@@ -581,7 +673,9 @@ function useOpenPropsOnSelect(): void {
 function RibbonSide({ children }: { children: React.ReactNode }) {
   const workspace = useInterface((s) => s.workspace);
   const place = useRibbonDock((d) => placeOf(d, workspace));
-  if (place === 'top') return <>{children}</>;
+  // The Classic menus instead of the ribbon (app/classicMenus.ts): no rail either.
+  const menus = useMenusInsteadOfRibbon();
+  if (place === 'top' || menus) return <>{children}</>;
   return <div className={`rail-row rail-row-${place}`}>{place === 'left' && <RibbonRail />}{children}{place === 'right' && <RibbonRail />}</div>;
 }
 
@@ -591,16 +685,23 @@ function Workspace() {
   const Dialog = open ? dialog(open, shareDialogs) : null;
   const panels = usePanels();
   const ui = useInterface();
+  const uiScale = usePrefs((p) => p.uiTextSize) / 100;
   useKeepFloatsInWindow();
   return (
     <div className={`workspace ui-${ui.preset} rows-${ui.parts.rows}`}>
+      {/* The optional layout's parts (app/layoutStyle.ts): nothing is drawn while it is off. */}
+      <LayoutSlot at="aboveRibbon" />
       <Ribbon />
       <ToolTipHost />
+      <LayoutSlot at="underRibbon" />
       {/* The tool rails at the window's edges (decision 2430): the quick tools at the far left, the general tools at the far right. */}
       <div className="side-rails">
       <PartBoundary part="Quick tools rail" overlay><LeftRail /></PartBoundary>
+      <PartBoundary part="General tools rail (left)" overlay><RightRail at="left" /></PartBoundary>
+      <LayoutSlot at="leftEdge" />
+      <PartBoundary part="Tool column" overlay><ToolColumn /></PartBoundary>
       <RibbonSide>
-      <div className="body" style={{ gridTemplateColumns: columns(panels) }}>
+      <div className="body" style={{ gridTemplateColumns: columns(panels, uiScale) }}>
         <SideColumn side="left" />
         {panelsOn(panels, 'left').some((p) => (p === 'browser' ? panels.browserOpen : panels.propsOpen)) ? <SideSep side="left" /> : <span />}
         <main className="views"><Panes /></main>
@@ -609,14 +710,16 @@ function Workspace() {
         <PanelOverlay />
       </div>
       </RibbonSide>
-      <PartBoundary part="General tools rail" overlay><RightRail /></PartBoundary>
+      <PartBoundary part="General tools rail" overlay><RightRail at="right" /></PartBoundary>
       </div>
       <PartBoundary part="Floating toolbar" overlay><FloatingToolbar /></PartBoundary>
       <PartBoundary part="Suggested tools" overlay><SuggestNearCursor /></PartBoundary>
       <FloatingPanel panel="browser"><BrowserPanel /></FloatingPanel>
       <FloatingPanel panel="props"><RightPanel /></FloatingPanel>
+      <PartBoundary part="Project map" overlay><ProjectMap /></PartBoundary>
       <DockOverlay />
       <StatusBar />
+      <UndoHistoryMenu />
       <TabDragOverlay />
       {Dialog && <PartBoundary part={`Dialog ${open}`} overlay onClose={() => useUi.setState({ dialog: null })} resetKey={open}><Dialog /></PartBoundary>}
       <ScopeNote dialog={open} />
@@ -655,10 +758,11 @@ export function App() {
   const screen = useUi((s) => s.screen);
   const theme = useUi((s) => s.theme);
   useShortcuts();
+  useUiTextSize();
   useXrayPeekKeys();
   usePiePointer();
   useDialogLayer();
-  useEffect(() => { watchLocation(); installTruncationTitles(); }, []);
+  useEffect(() => { watchLocation(); installTruncationTitles(); startImageAverages(); }, []);
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   // The cursor styles (File → Preferences → Grid and snaps → Cursor): theme.css reads them off the page's root.
   const objectCursor = usePrefs((p) => p.objectCursor);
@@ -694,4 +798,20 @@ export function App() {
   if (screen === 'join') return <JoinGate onJoin={() => void connect()} />;
   // The start screen asks in Lapin's own box too (New project over unsaved changes, decision 1820).
   return <>{screen === 'start' ? <><StartScreen /><AskBox /></> : role === 'view' ? <ViewWindow /> : <Workspace />}<SafeModeBand /><EngineNotice /><BusyOverlay /><ContextMenuHost /><QuadPanel /></>;
+}
+
+/**
+ * The textures' average colours a project lacks (GitHub issue #236), filled by the main window as the project opens or an image
+ * arrives (viewport/imageAverage.ts), so a photo-textured material prints its photo's colour on sheets, not grey.
+ */
+let imageAveragesStarted = false;
+function startImageAverages(): void {
+  if (imageAveragesStarted || useUi.getState().windowRole !== 'main') return;
+  imageAveragesStarted = true;
+  watchImageAverages((fn) => {
+    let last: unknown = null;
+    const go = (nodes: Map<string, import('./engine/protocol').NodeDto>) => { if (nodes !== last) { last = nodes; fn(nodes); } };
+    useSession.subscribe((s) => go(s.nodes));
+    go(useSession.getState().nodes);
+  }, (averages) => engine.call('doc.execute', { command: 'image.average', args: { averages } }));
 }

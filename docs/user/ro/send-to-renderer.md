@@ -8,6 +8,7 @@ summary: O scenă Twinmotion sau D5 Render ține pasul cu modelul: Lapin rescrie
 
 - **Twinmotion** citește un fișier GLB. Merge cu Lapin așa cum e.
 - **D5 Render** citește un fișier FBX, pe care Lapin îl scrie prin **extensia FBX**, gratuită. Fără ea, D5 e gri în dialog; **Instalează din store** deschide extensia în Fișier → Extensii…, apoi trimiți din nou la D5.
+- **Godot** scrie același GLB și, lângă el, viewer-ul propriu al Lapin pentru motorul gratuit Godot, care reîncarcă modelul singur după fiecare salvare (vezi [Trimite în Godot](#trimite-în-godot) mai jos).
 - **Altul (GLB)** scrie același GLB pentru orice alt program care reîncarcă un fișier (Blender, un vizualizator web).
 
 Trimite la randare merge doar în aplicația desktop: browserul nu are un fișier pe care să-l țină la zi. În browser folosește **Exportă 3D…** (vezi [Import și export](import-export.md)).
@@ -63,7 +64,43 @@ Clic pe ea pentru meniul ei:
 - **Editează…** deschide dialogul pe această legătură.
 - **Redenumește materialele în randare…** dă fișierului numele de acum ale materialelor (vezi mai sus).
 - **Arată în dosar** deschide dosarul fișierului.
-- **Deschide în Twinmotion** sau **Deschide în D5 Render** deschide fișierul cu programul cu care calculatorul tău deschide acel fel de fișier.
+- **Deschide în Twinmotion** sau **Deschide în D5 Render** deschide fișierul cu programul cu care calculatorul tău deschide acel fel de fișier. Pentru o legătură la Godot, **Deschide în Godot** deschide în Godot proiectul viewer-ului Lapin.
 - **Oprește** scoate legătura. Fișierul rămâne unde e; programul de randare își păstrează scena.
 
 O legătură face parte din proiect: se salvează cu el, revine când proiectul se deschide și se anulează ca orice schimbare.
+
+## Trimite în Godot
+
+[Godot](https://godotengine.org) e un motor de jocuri gratuit și open-source (MIT). Cu **Godot** ales ca program de randare, Lapin scrie GLB-ul și, lângă el, un mic proiect Godot al său: pentru *Casa.render.glb*, dosarul *Casa.render-godot*. Îți trebuie Godot 4.4 sau mai nou, de pe godotengine.org (Lapin nu îl instalează).
+
+1. Trimite modelul la **Godot** ca mai sus, cu **Ține la zi** bifat.
+2. Deschide *project.godot* din dosar în Godot (sau **Deschide în Godot** din starea legăturii) și apasă **Run** (<kbd>F5</kbd>).
+3. Lucrează în Lapin ca de obicei. Cât timp proiectul e deschis în Lapin, viewer-ul urmează fiecare schimbare pe măsură ce o faci (un zid mutat, un material schimbat, o ușă ștearsă), fără salvare: găsește singur Lapin și scrie *Live with Lapin* sub fișier, în panou. Fără Lapin arată fișierul și îl reîncarcă după fiecare salvare. În ambele cazuri camera rămâne unde era.
+
+Panoul viewer-ului, în stânga (<kbd>H</kbd> îl ascunde; e în engleză):
+
+- **File**: fișierul, când a fost încărcat ultima dată, câte obiecte și triunghiuri are; **Reload**, **Open…** (alt GLB), **Screenshot** (un PNG lângă fișier) și **Reload when Lapin saves**.
+- **View**: vederile din colțuri, nivelul ochilor, de sus și **Frame**; camerele vederilor 3D salvate, când fișierul le are; unghiul de vedere și viteza pentru <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> (mers) și <kbd>Q</kbd> <kbd>E</kbd> (jos, sus).
+- **Walk**: **Walk in first person** (sau <kbd>V</kbd>) te pune pe picioare: din afară, pe sol, în fața a ce arată mijlocul vederii; înăuntru, pe podeaua la care te uiți. Mouse-ul rotește privirea, <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> pentru mers, <kbd>Shift</kbd> pentru alergat, <kbd>Space</kbd> pentru săritură, un clic numește elementul de sub cruce, iar <kbd>V</kbd> sau <kbd>Esc</kbd> te scoate. Podelele te țin și zidurile te opresc; treptele de până la 40 cm le urci. Reglezi înălțimea ochilor și viteza de mers; **Pass through doors and plants** te lasă să treci prin uși (bifat implicit); cu **Floors and walls** debifat zbori prin orice (<kbd>E</kbd> <kbd>Q</kbd> sus și jos). **Carry a lantern** luminează încăperile din jurul tău cât mergi, pentru un model fără lumini; luminile modelului (trimise cu **luminile modelului**) îl luminează așa cum sunt.
+- **Sun**: **Lapin's sun** ia soarele din fișier (bifează **soarele** când trimiți); sau îi dai tu direcția, înălțimea, puterea și temperatura de culoare, plus umbrele.
+- **Sky and light**: expunerea, lumina cerului, ceața, iluminarea globală, ocluzia ambientală, lumina indirectă și strălucirea.
+- **Ground**: un sol sub model (la nivelul terenului modelului, când are unul) și culoarea lui.
+- **Storeys**: ascunde sau arată fiecare etaj (nu și cu **Plat (fără etaje)**).
+- **Element**: clic pe un element ca să-i vezi numele, GlobalId-ul, clasa, tipul și etajul; **Hide**, **Isolate** și **Show all**.
+- **Quality**: Fast, Balanced sau Best, pentru calculatoare mai lente sau mai rapide.
+
+În vedere tragi cu butonul stâng ca să rotești, cu cel drept sau din mijloc ca să muți, și dai din rotiță pentru zoom. Ce pui în panou rămâne și data viitoare. Lapin rescrie scripturile viewer-ului când un Lapin mai nou aduce un viewer mai nou, doar dacă nu le-ai schimbat tu; fișierul proiectului și scena le poți schimba în Godot cum vrei.
+
+## Trimite la Blender
+
+**Fișier → Export → Trimite la Blender…** ține o scenă Blender în pas cu modelul. Lapin scrie modelul într-un dosar ales de tine ca `lapin-live.glb` (formele repetate scrise o singură dată), cu un `manifest.json` alături, iar extensia **Lapin LiveSync** din Blender îl reîncarcă, păstrând ce ai făcut în Blender: materialele tale cu același nume, camerele, luminile și lumea. E în aplicația desktop; browserul n-are un dosar în care să scrie.
+
+![Trimite la Blender: dosarul și sincronizarea continuă](shots/send-to-blender.webp)
+
+- **Dosar.** Unde merg cele două fișiere; **Alege…** îl alege. Lapin ține minte dosarul pentru fiecare proiect pe acest calculator și, prima oară, propune un dosar `blender-sync` lângă un proiect salvat.
+- **Sincronizează continuu.** Scrie din nou modelul după fiecare modificare, la puțin timp după ce te oprești din editat. Fără el, **Trimite** scrie o singură dată. Cât rulează, în bara de stare stă un chip **Blender** cu ora ultimei scrieri: un clic pe el dă **Rescrie acum**, **Editează…**, **Arată în dosar** și **Oprește**. Deschiderea altui proiect îl oprește.
+- **Cum instalezi extensia în Blender** deschide acest ghid. Extensia e fișierul `scripts/blender-livesync/lapin_livesync.py` din sursa Lapin (github.com/Ciuntuc-BIM-Studio/lapin-pro): în Blender alege **Edit → Preferences → Add-ons → Install…**, indică fișierul, apoi bifeaz-o. Panoul ei e în bara laterală a vederii 3D (<kbd>N</kbd>), la fila **Lapin**: alege același dosar, apoi **Sync Now**, sau **Auto Sync** ca să se reîncarce ori de câte ori scrie Lapin.
+
+![Chipul Blender și meniul lui](shots/send-to-blender-status.webp)
+
+Nimic din scena Blender nu se întoarce în Lapin: legătura merge într-o singură direcție, de la model la Blender.

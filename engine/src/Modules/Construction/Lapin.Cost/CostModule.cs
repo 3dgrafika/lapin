@@ -191,6 +191,7 @@ public sealed class CostModule : ILapinModule
         r.Service<IScheduleCosts>(new ScheduleCostsOf());
         r.Service<ISheetContent>(new CostCurveSheet());
         r.Service<IVersionCompare>(new CostCompare());
+        r.Service<IElementsEstimate>(new ElementsEstimate());
         // The estimate in the page exported for the browser (decision 482).
         r.Service<IPageTables>(new CostPageTable());
         r.Catalog("forms", new JsonArray(CostForms.All.Select(f => (JsonNode)new JsonObject { ["id"] = f.Id, ["label"] = f.Label }).ToArray()));
@@ -413,6 +414,7 @@ public sealed class CostModule : ILapinModule
             return null;
         });
 
+        // catalogue description: The project's estimates: [{id, name}]. Nothing changes.
         r.Query("estimates", (q, _) => new JsonArray(q.Model.OfClass(Costing.Class).Select(e => (JsonNode)new JsonObject { ["id"] = e.Id, ["name"] = e.Name }).ToArray()));
 
         r.Query("estimate", (q, a) => Costing.EstimateOf(q.Model, (string?)a["id"]) is { } e ? EstimateJson(q, Costing.Compute(q, e)) : null);
@@ -499,5 +501,24 @@ public sealed class CostModule : ILapinModule
             if (price == 0 && list.Resources[row.Code].ToList() is { Count: > 0 } res) price = res.Sum(x => (x.Consumption ?? 1) * x.ResourcePrice);
             return new ArticlePrice(row.Code, row.Name, row.Unit, price, list.Currency, list.Name, list.Indicative, row.Source, row.Url, row.Checked);
         }
+    }
+}
+
+/// <summary>
+/// The estimate of some of the model's elements (docs/plan-design-options.md, Compare options): the project's first estimate's
+/// settings and price lists, its derived lines only, worked out for the elements asked for. Null: the project has no estimate.
+/// </summary>
+sealed class ElementsEstimate : IElementsEstimate
+{
+    public JsonObject? Estimate(IQueryContext q, Func<Entity, bool> takes)
+    {
+        if (Costing.EstimateOf(q.Model) is not { } estimate) return null;
+        var r = Costing.Compute(q, estimate, null, takes);
+        return new JsonObject
+        {
+            ["estimate"] = estimate.Name, ["currency"] = r.Settings.Currency,
+            ["direct"] = r.Totals.DirectTotal, ["net"] = r.Totals.Net, ["total"] = r.Totals.Total,
+            ["unpriced"] = r.Unpriced.Sum(u => u.Count),
+        };
     }
 }

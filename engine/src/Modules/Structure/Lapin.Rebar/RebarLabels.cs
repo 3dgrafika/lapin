@@ -15,7 +15,7 @@ namespace Lapin.Rebar;
 /// </summary>
 public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, string Direction, string Side, double Offset, string Leader, string Line)
 {
-    public static readonly string[] Kinds = ["bars", "stirrups", "columnBars", "runs", "sets"];
+    public static readonly string[] Kinds = ["bars", "stirrups", "columnBars", "runs", "sets", "freeSets"];
     public static readonly string[] Tokens = ["count", "diameter", "step", "length", "mark", "steel", "layer"];
     public static readonly string[] Directions = ["horizontal", "along"];
     /// <summary>In the view's coordinates; <c>auto</c>: to the right of dots, above lines, under a distribution's string.</summary>
@@ -29,12 +29,36 @@ public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, strin
     /// <summary>The kind the style was made for: what an old <c>leader: true</c> means when it is applied.</summary>
     public string Kind { get; init; } = "bars";
 
+    /// <summary>
+    /// What marks a string's ends (decision 3483): Lapin's 2 mm tick (the default, drawn as before), an oblique slash, an open or a
+    /// closed arrowhead, a dot, nothing, or a symbol of the user's (<c>symbol:&lt;id&gt;</c>, a <c>LapinSymbol</c>, decision 3484).
+    /// </summary>
+    public static readonly string[] EndSymbols = ["tick", "slash", "arrow", "closedArrow", "dot", "none"];
+    public const string SymbolPrefix = "symbol:";
+    public string StartSymbol { get; init; } = "tick";
+    public string EndSymbol { get; init; } = "tick";
+    /// <summary>The end symbols' size (paper mm; null: each one's own, a tick's 2) and pen (mm; null: the leader's), and colour (null: the label's).</summary>
+    public double? SymbolSize { get; init; }
+    public double? SymbolWeight { get; init; }
+    public string? SymbolColor { get; init; }
+
+    /// <summary>Whether the string's ends are Lapin's own ticks as they always were (drawn by the same code, so the drawing is the same).</summary>
+    public bool PlainEnds => StartSymbol == "tick" && EndSymbol == "tick" && SymbolSize == null && SymbolWeight == null && SymbolColor == null;
+
+    /// <summary>Whether a name is an end symbol: a built-in one, or a symbol of the user's.</summary>
+    public static bool IsEndSymbol(string s) => EndSymbols.Contains(s) || (s.StartsWith(SymbolPrefix, StringComparison.Ordinal) && s.Length > SymbolPrefix.Length);
+
+    /// <summary>A built-in end symbol's own size (paper mm) when the style gives none.</summary>
+    public static double DefaultSize(string symbol) => symbol switch { "slash" => 3, "arrow" or "closedArrow" => 2.5, "dot" => 1.2, _ => RebarLabels.TickMm };
+
     public static LabelStyle Default(string kind) => kind switch
     {
         "stirrups" or "runs" => new LabelStyle(["count", "diameter", "step"], true, "along", "auto", 4, "one", "string") { Kind = kind },
         "columnBars" => new LabelStyle(["count", "diameter"], true, "horizontal", "auto", 4, "each", "none") { Kind = kind },
         // A rebar set's tag (decision 730, Revit's multi-rebar annotation): the distribution line on the bars, „12Ø12/150 B1”.
         "sets" => new LabelStyle(["count", "diameter", "step", "layer"], true, "along", "auto", 0, "one", "string") { Kind = kind },
+        // A set of free bars (decision 3482): as a rebar set's, its string across the bars' middle, „4Ø16/120”.
+        "freeSets" => new LabelStyle(["count", "diameter", "step"], true, "along", "auto", 0, "one", "string") { Kind = kind },
         _ => new LabelStyle(["count", "diameter", "length"], true, "horizontal", "auto", 4, "each", "none") { Kind = kind },
     };
 
@@ -45,10 +69,17 @@ public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, strin
         var parts = o["parts"] is JsonArray pa ? pa.Select(x => (string?)x).OfType<string>().ToList() : null;
         var leader = o["leader"] is JsonValue lv && lv.TryGetValue<bool>(out var lb) ? (lb ? Default(Kind).Leader : "none")
             : (string?)o["leader"] is { } ls && Leaders.Contains(ls) ? ls : Leader;
-        return new LabelStyle(parts is { Count: > 0 } ? parts : Parts,
-            o["balloon"] is JsonValue bv && bv.TryGetValue<bool>(out var b) ? b : Balloon,
-            (string?)o["direction"] ?? Direction, (string?)o["side"] ?? Side, Json.Number(o["offset"]) ?? Offset,
-            leader, (string?)o["line"] is { } ln && Lines.Contains(ln) ? ln : Line) { Kind = Kind };
+        return this with
+        {
+            Parts = parts is { Count: > 0 } ? parts : Parts,
+            Balloon = o["balloon"] is JsonValue bv && bv.TryGetValue<bool>(out var b) ? b : Balloon,
+            Direction = (string?)o["direction"] ?? Direction, Side = (string?)o["side"] ?? Side, Offset = Json.Number(o["offset"]) ?? Offset,
+            Leader = leader, Line = (string?)o["line"] is { } ln && Lines.Contains(ln) ? ln : Line,
+            StartSymbol = (string?)o["startSymbol"] is { } ss && IsEndSymbol(ss) ? ss : StartSymbol,
+            EndSymbol = (string?)o["endSymbol"] is { } es && IsEndSymbol(es) ? es : EndSymbol,
+            SymbolSize = Json.Number(o["symbolSize"]) ?? SymbolSize, SymbolWeight = Json.Number(o["symbolWeight"]) ?? SymbolWeight,
+            SymbolColor = (string?)o["symbolColor"] ?? SymbolColor,
+        };
     }
 
     /// <summary>The style of a group of <paramref name="kind"/>: the defaults, the project's, the type's, then the element's.</summary>
@@ -58,6 +89,7 @@ public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, strin
     public JsonObject ToJson() => new()
     {
         ["parts"] = new JsonArray(Parts.Select(p => (JsonNode)p).ToArray()), ["balloon"] = Balloon, ["direction"] = Direction, ["side"] = Side, ["offset"] = Offset, ["leader"] = Leader, ["line"] = Line,
+        ["startSymbol"] = StartSymbol, ["endSymbol"] = EndSymbol, ["symbolSize"] = SymbolSize, ["symbolWeight"] = SymbolWeight, ["symbolColor"] = SymbolColor,
     };
 
     /// <summary>The direction's angle (degrees, the view's x axis at 0) when it is one; null for horizontal and along.</summary>
@@ -71,7 +103,7 @@ public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, strin
     public static JsonObject? Patch(JsonObject? now, JsonNode? patch)
     {
         if (patch == null) return null;
-        if (patch is not JsonObject po) throw new CommandException("A label style is an object: parts, balloon, direction, side, offset, leader, line.");
+        if (patch is not JsonObject po) throw new CommandException("A label style is an object: parts, balloon, direction, side, offset, leader, line, startSymbol, endSymbol, symbolSize, symbolWeight, symbolColor.");
         var o = now?.DeepClone() as JsonObject ?? new JsonObject();
         foreach (var (k, v) in po)
         {
@@ -126,6 +158,34 @@ public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, strin
                     o[k] = off;
                     break;
                 }
+                case "startSymbol" or "endSymbol":
+                {
+                    var sym = (string?)v ?? "";
+                    if (!IsEndSymbol(sym)) throw new CommandException("A string's end is a tick, slash, arrow, closedArrow, dot, none, or symbol:<id> (a symbol of the project).");
+                    o[k] = sym;
+                    break;
+                }
+                case "symbolSize":
+                {
+                    var size = Json.Number(v) ?? throw new CommandException("The end symbols' size is in mm on paper.");
+                    if (!(size >= 0.5 && size <= 20)) throw new CommandException("The end symbols are 0.5 to 20 mm.");
+                    o[k] = size;
+                    break;
+                }
+                case "symbolWeight":
+                {
+                    var w = Json.Number(v) ?? throw new CommandException("The end symbols' pen is in mm.");
+                    if (!(w >= 0.05 && w <= 2)) throw new CommandException("The end symbols' pen is 0.05 to 2 mm.");
+                    o[k] = w;
+                    break;
+                }
+                case "symbolColor":
+                {
+                    var col = ((string?)v ?? "").Trim();
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(col, "^#[0-9a-fA-F]{6}$")) throw new CommandException("A colour is #rrggbb.");
+                    o[k] = col.ToLowerInvariant();
+                    break;
+                }
                 default: throw new CommandException($"„{k}” is not a field of a label style.");
             }
         }
@@ -146,8 +206,10 @@ public sealed record LabelStyle(IReadOnlyList<string> Parts, bool Balloon, strin
             string? s = part switch
             {
                 "count" => f.Count.Length > 0 ? n.Format("count", k => k == "count" ? f.Count : null) : null,
-                // A steel with its own symbol (RB, DB) writes it in the notation's diameter template instead of the notation's symbol.
-                "diameter" => f.Symbol is { } sym ? n.Format("diameter", k => k == "d" ? Lapin.Model.Numbers.Mm(f.Diameter) : k == "symbol" ? sym : null) : RebarShapes.Dia(f.Diameter, n),
+                // A steel with its own symbol (RB, DB) writes it in the notation's diameter template instead of the notation's symbol;
+                // the template reads the bar's steel too ({steel}, or a formula choosing the symbol by grade).
+                "diameter" => f.Symbol == null && ReferenceEquals(n, RebarNotation.Default) ? RebarShapes.Dia(f.Diameter)
+                    : n.Format("diameter", k => k == "d" ? Lapin.Model.Numbers.Mm(f.Diameter) : k == "symbol" ? f.Symbol : k == "steel" ? f.Steel : null),
                 "step" => f.Step != null ? n.Format("step", k => k == "step" ? f.Step : null) : null,
                 "length" => f.Length is { } len ? n.Format("length", k => k == "length" ? RebarShapes.Mm(len) : null) : null,
                 "mark" => f.Mark.Length > 0 ? f.Mark : null,
@@ -177,15 +239,31 @@ public sealed record LabelFacts(string Count, double Diameter, string? Step, dou
 /// the leader's elbow, and a distribution's string offset (paper mm, signed, from the bars' edge on the string's side). Kept as
 /// <c>{at, elbow, offset}</c> on a bar's or a distribution's <c>label</c>, and on the view for generated labels; an old <c>[x, y]</c> is the point alone.
 /// </summary>
+/// <remarks>
+/// Kept where the place is, so per view (GitHub #334, #337; decisions 4750, 4751): the text's own <see cref="Direction"/> in this view
+/// (over the style's), and on a string, the text slid along it (<see cref="Slide"/>, paper mm from its middle) or put beside it
+/// (<see cref="Text"/>, a point of the view, joined to the string by a leader with a shoulder under the text).
+/// </remarks>
 public sealed record LabelPlace(Vec2? At, Vec2? Elbow, double? Offset)
 {
     public static readonly LabelPlace None = new(null, null, null);
-    public bool IsEmpty => At == null && Elbow == null && Offset == null;
+    /// <summary>How the text runs in this view: horizontal, along, or angle:&lt;degrees&gt;; null: the style's.</summary>
+    public string? Direction { get; init; }
+    /// <summary>A string's text slid along the string, paper mm from its middle (signed, as the text reads); null: centred.</summary>
+    public double? Slide { get; init; }
+    /// <summary>A string's text put beside it: where it starts; null: on the string.</summary>
+    public Vec2? Text { get; init; }
+    public bool IsEmpty => At == null && Elbow == null && Offset == null && Direction == null && Slide == null && Text == null;
 
     public static LabelPlace? From(JsonNode? n) => n switch
     {
         JsonArray a => new LabelPlace(Rebars.P(a), null, null),
-        JsonObject o => new LabelPlace(o["at"] is JsonArray at ? Rebars.P(at) : null, o["elbow"] is JsonArray el ? Rebars.P(el) : null, Json.Number(o["offset"])),
+        JsonObject o => new LabelPlace(o["at"] is JsonArray at ? Rebars.P(at) : null, o["elbow"] is JsonArray el ? Rebars.P(el) : null, Json.Number(o["offset"]))
+        {
+            Direction = (string?)o["direction"] is { } d && (LabelStyle.Directions.Contains(d) || LabelStyle.AngleOf(d) != null) ? d : null,
+            Slide = Json.Number(o["slide"]),
+            Text = o["text"] is JsonArray tx ? Rebars.P(tx) : null,
+        },
         _ => null,
     };
 
@@ -195,14 +273,17 @@ public sealed record LabelPlace(Vec2? At, Vec2? Elbow, double? Offset)
         if (At is { } at) o["at"] = Rebars.J(at);
         if (Elbow is { } elbow) o["elbow"] = Rebars.J(elbow);
         if (Offset is { } off) o["offset"] = off;
+        if (Direction is { } d) o["direction"] = d;
+        if (Slide is { } sl) o["slide"] = sl;
+        if (Text is { } tx) o["text"] = Rebars.J(tx);
         return o;
     }
 
     /// <summary>A command's fields written over what is kept (an old array first made an object): a point or a number sets, null takes away.</summary>
     public static void Write(JsonObject into, JsonObject a)
     {
-        foreach (var k in new[] { "at", "elbow" })
-            if (a.ContainsKey(k)) { if (a[k] is JsonArray) into[k] = Rebars.J(Args.Point(a[k], k == "at" ? "the label's point" : "the leader's elbow")); else into.Remove(k); }
+        foreach (var k in new[] { "at", "elbow", "text" })
+            if (a.ContainsKey(k)) { if (a[k] is JsonArray) into[k] = Rebars.J(Args.Point(a[k], k == "at" ? "the label's point" : k == "elbow" ? "the leader's elbow" : "the text's point")); else into.Remove(k); }
         if (a.ContainsKey("offset"))
         {
             if (Json.Number(a["offset"]) is { } off)
@@ -211,6 +292,32 @@ public sealed record LabelPlace(Vec2? At, Vec2? Elbow, double? Offset)
                 into["offset"] = Math.Round(off, 2);
             }
             else into.Remove("offset");
+        }
+        if (a.ContainsKey("slide"))
+        {
+            if (Json.Number(a["slide"]) is { } sl)
+            {
+                if (!(sl >= -1000 && sl <= 1000)) throw new CommandException("The text slides at most 1000 mm along its string.");
+                into["slide"] = Math.Round(sl, 2);
+            }
+            else into.Remove("slide");
+        }
+        if (a.ContainsKey("direction"))
+        {
+            if ((string?)a["direction"] is { } d)
+            {
+                if (LabelStyle.AngleOf(d) is { } deg)
+                {
+                    if (!double.IsFinite(deg)) throw new CommandException("The text runs horizontal, along the bars, or at an angle (angle:30).");
+                    // Kept as it reads, between -90° and 90°.
+                    var r = ((deg % 180) + 180) % 180;
+                    if (r > 90 + 1e-9) r -= 180;
+                    d = "angle:" + Math.Round(r, 2).ToString(CultureInfo.InvariantCulture);
+                }
+                else if (!LabelStyle.Directions.Contains(d)) throw new CommandException("The text runs horizontal, along the bars, or at an angle (angle:30).");
+                into["direction"] = d;
+            }
+            else into.Remove("direction");
         }
     }
 }
@@ -335,7 +442,27 @@ public static class RebarLabels
             mk.Text(new PenText(at, r.Text, st.TextHeight, angle, anchor, "middle"), r.Color);
         }
         mk.Snaps.Add(at);
+        Turn(c, st, r, data, at, u, angle, balloon ? r0 + 1.0 * c.Mm : 0);
         return data;
+    }
+
+    /// <summary>
+    /// What the interface is told to turn a label in this view (GitHub #334, decision 4750): the text's angle as it reads, the bars'
+    /// direction as seen (to snap to along), and a handle past the text's end, turned about <paramref name="at"/>.
+    /// </summary>
+    static void Turn(ViewContext c, RebarSettings st, LabelRequest r, JsonObject data, Vec2 at, Vec2 u, double angle, double lead)
+    {
+        var reach = lead + (r.Text.Length * st.TextHeight * 0.6 + 2) * c.Mm;
+        data["angle"] = Math.Round(angle, 4);
+        if (r.Along is { } along)
+        {
+            var a = along;
+            if (a.X < -1e-9 || (Math.Abs(a.X) < 1e-9 && a.Y < 0)) a = -a;
+            data["along"] = Math.Round(Math.Atan2(a.Y, a.X) * 180 / Math.PI, 4);
+        }
+        data["turn"] = Rebars.J(at + u * reach);
+        data["pivot"] = Rebars.J(at);
+        if (r.Placed?.Direction is { } d) data["direction"] = d;
     }
 
     /// <summary>
@@ -362,20 +489,57 @@ public static class RebarLabels
         var line = sp.Path.Line(0, length, y);
         mk.Polyline(line, false, RebarShapes.AnnotationLayer, LeaderWidth, r.Color);
         var ticks = new List<double>();
-        foreach (var s in sp.Stations.Concat([0, length]).OrderBy(s => s))
+        // Its ends Lapin's own ticks: drawn with the bars' ticks, as they always were; else the bars' ticks, then each end's symbol (decision 3483).
+        var plain = r.Style.PlainEnds;
+        foreach (var s in (plain ? sp.Stations.Concat([0, length]) : sp.Stations.Where(s => s > 1e-6 && s < length - 1e-6)).OrderBy(s => s))
             if (ticks.Count == 0 || s - ticks[^1] > 1e-6) ticks.Add(s);
         foreach (var s in ticks)
         {
             var (p, n) = (sp.Path.At(s, y), sp.Path.TangentAt(s).Perp);
             mk.Line(p - n * (TickMm / 2 * c.Mm), p + n * (TickMm / 2 * c.Mm), RebarShapes.AnnotationLayer, LeaderWidth, r.Color);
         }
-        // The text above the line as it reads (left to right), a millimetre off it, centred on its middle.
+        if (!plain)
+        {
+            EndMark(c, mk, r, r.Style.StartSymbol, sp.Path.At(0, y), -sp.Path.TangentAt(0), sp.Path.TangentAt(0));
+            EndMark(c, mk, r, r.Style.EndSymbol, sp.Path.At(length, y), sp.Path.TangentAt(length), sp.Path.TangentAt(length));
+        }
+        // The text above the line as it reads (left to right), a millimetre off it, centred on its middle, or slid along the string
+        // (GitHub #337, decision 4751: the string drawn on under it when it runs past an end), or put beside it.
         var u = tangent;
         if (u.X < -1e-9 || (Math.Abs(u.X) < 1e-9 && u.Y < 0)) u = -u;
         var angle = Math.Atan2(u.Y, u.X) * 180 / Math.PI;
         var lineMid = sp.Path.At(mid, y);
-        var textAt = lineMid + u.Perp * (1.0 * c.Mm);
+        var halfText = r.Text.Length * st.TextHeight * 0.3 * c.Mm;
+        var slide = place.Slide ?? 0;
+        var textAt = lineMid + u * (slide * c.Mm) + u.Perp * (1.0 * c.Mm);
         var data = new JsonObject();
+        PenText text;
+        if (place.Text is { } free)
+        {
+            // Beside the string: the text from its point, as it reads in this view (horizontal unless turned), on a shoulder, the
+            // leader from the string's nearest point to the shoulder's nearer end.
+            var (fu, fangle, _) = Reading(r, place.Direction ?? "horizontal");
+            var shoulderEnd = free + fu * (2 * halfText);
+            mk.Line(free, shoulderEnd, RebarShapes.AnnotationLayer, LeaderWidth, r.Color);
+            var onLine = RebarModule.Nearest(line, free, line[0]);
+            var near = (onLine - free).Length <= (onLine - shoulderEnd).Length ? free : shoulderEnd;
+            if ((near - onLine).Length > 1e-9) mk.Line(onLine, near, RebarShapes.AnnotationLayer, LeaderWidth, r.Color);
+            text = new PenText(free + fu.Perp * (1.0 * c.Mm), r.Text, st.TextHeight, fangle, "start", "bottom");
+            data["text"] = Rebars.J(free);
+            Turn(c, st, r, data, free, fu, fangle, 0);
+        }
+        else
+        {
+            text = new PenText(textAt, r.Text, st.TextHeight, angle, "middle", "bottom");
+            if (Math.Abs(slide) > 1e-9)
+            {
+                var sign = Math.Sign(slide);
+                var reach = lineMid + u * (slide * c.Mm + sign * halfText);
+                var end = Vec2.Dot(line[^1] - lineMid, u) * sign >= Vec2.Dot(line[0] - lineMid, u) * sign ? line[^1] : line[0];
+                if (Vec2.Dot(reach - end, u) * sign > 1e-9) mk.Line(end, reach, RebarShapes.AnnotationLayer, LeaderWidth, r.Color);
+            }
+            data["text"] = Rebars.J(textAt);
+        }
         Vec2 at;
         if (balloon)
         {
@@ -383,25 +547,99 @@ public static class RebarLabels
             Balloon(mk, st, at, r0, r.Balloon, r.Color);
             var target = RebarModule.Nearest(line, place.Elbow ?? at, line[0]);
             Leader(mk, c, r, at, r0, place.Elbow, [target], data);
-            mk.Text(new PenText(textAt, r.Text, st.TextHeight, angle, "middle", "bottom"), r.Color);
+            mk.Text(text, r.Color);
+        }
+        else if (place.Text != null)
+        {
+            at = place.Text.Value;
+            mk.Text(text, r.Color);
         }
         else
         {
             at = place.At ?? textAt;
-            mk.Text(new PenText(at, r.Text, st.TextHeight, angle, "middle", "bottom"), r.Color);
+            mk.Text(place.At != null ? text with { At = at } : text, r.Color);
         }
         data["at"] = Rebars.J(at);
-        data["string"] = new JsonObject { ["mid"] = Rebars.J(lineMid), ["dir"] = Rebars.J(perp * up), ["offset"] = Math.Round(offset, 2), ["mm"] = c.Mm };
+        data["string"] = new JsonObject { ["mid"] = Rebars.J(lineMid), ["dir"] = Rebars.J(perp * up), ["offset"] = Math.Round(offset, 2), ["mm"] = c.Mm, ["along"] = Rebars.J(u), ["slide"] = Math.Round(slide, 2) };
         mk.Snaps.Add(at);
         mk.Snaps.AddRange(line);
         return data;
     }
 
-    /// <summary>The text's direction as seen: along the bars when they have one, else horizontal; readable left to right.</summary>
-    static (Vec2 U, double Angle, bool Horizontal) Reading(LabelRequest r)
+    /// <summary>
+    /// One end of a string marked by its symbol (decision 3483) at <paramref name="p"/>, <paramref name="outward"/> the way the string
+    /// leaves it (a unit vector in the view): a tick across the line, a slash at 45°, an arrowhead with its point on the end (open: two
+    /// strokes; closed: filled), a filled dot, nothing; a symbol of the user's laid with its +y outward (decision 3484). Sized, weighted
+    /// and coloured by the style. A tick and a slash lie by the string's own direction (<paramref name="tangent"/>), the same way at both
+    /// ends, as the ticks always were drawn.
+    /// </summary>
+    static void EndMark(ViewContext c, ViewMark mk, LabelRequest r, string symbol, Vec2 p, Vec2 outward, Vec2 tangent)
     {
-        var u = LabelStyle.AngleOf(r.Style.Direction) is { } deg ? new Vec2(Math.Cos(deg * Math.PI / 180), Math.Sin(deg * Math.PI / 180))
-            : r.Style.Direction == "along" && r.Along is { } along ? along : new Vec2(1, 0);
+        if (symbol == "none") return;
+        var st = r.Style;
+        var size = (st.SymbolSize ?? LabelStyle.DefaultSize(symbol)) * c.Mm;
+        var pen = st.SymbolWeight ?? LeaderWidth;
+        var color = st.SymbolColor ?? r.Color;
+        var o = outward.Length > 1e-12 ? outward.Normalized() : new Vec2(1, 0);
+        var t = tangent.Length > 1e-12 ? tangent.Normalized() : o;
+        var n = o.Perp;
+        var layer = RebarShapes.AnnotationLayer;
+        switch (symbol)
+        {
+            case "tick":
+                mk.Line(p - t.Perp * (size / 2), p + t.Perp * (size / 2), layer, pen, color);
+                break;
+            case "slash":
+            {
+                var d = (t.Perp + t).Normalized() * (size / 2);
+                mk.Line(p - d, p + d, layer, pen, color);
+                break;
+            }
+            case "arrow" or "closedArrow":
+            {
+                var back = p - o * size;
+                var (a, b) = (back + n * (size / 3), back - n * (size / 3));
+                if (symbol == "arrow") { mk.Line(a, p, layer, pen, color); mk.Line(b, p, layer, pen, color); }
+                else
+                {
+                    Vec2[] tri = [p, a, b];
+                    mk.Fills.Add(([tri], color));
+                    mk.Polyline(tri, true, layer, pen, color);
+                }
+                break;
+            }
+            case "dot":
+            {
+                var circle = ViewMark.Circle(p, size / 2, 24);
+                mk.Fills.Add(([circle], color));
+                mk.Polyline(circle, true, layer, pen, color);
+                break;
+            }
+            default:
+                if (symbol.StartsWith(LabelStyle.SymbolPrefix, StringComparison.Ordinal))
+                {
+                    var id = symbol[LabelStyle.SymbolPrefix.Length..];
+                    // A symbol gone (deleted, or of another project) falls back to the tick, so the end is never left unmarked.
+                    if (Symbols.DefOf(c.Model, id) == null) { EndMark(c, mk, r, "tick", p, outward, tangent); return; }
+                    var tokens = (Func<string, (bool Known, string? Value)>)(k => k switch
+                    {
+                        "rebar.mark" => (true, r.Balloon),
+                        "rebar.text" => (true, r.Text),
+                        _ => (false, null),
+                    });
+                    SymbolSlots.Draw(c, mk, id, p, o, false, (st.SymbolSize ?? RebarLabels.TickMm) / RebarLabels.TickMm, layer, color, tokens);
+                }
+                break;
+        }
+    }
+
+    /// <summary>The text's direction as seen: along the bars when they have one, else horizontal; readable left to right.</summary>
+    /// <remarks>The direction is the view's own when the user turned the label there (GitHub #334), else the style's.</remarks>
+    static (Vec2 U, double Angle, bool Horizontal) Reading(LabelRequest r, string? direction = null)
+    {
+        direction ??= r.Placed?.Direction ?? r.Style.Direction;
+        var u = LabelStyle.AngleOf(direction) is { } deg ? new Vec2(Math.Cos(deg * Math.PI / 180), Math.Sin(deg * Math.PI / 180))
+            : direction == "along" && r.Along is { } along ? along : new Vec2(1, 0);
         if (u.X < -1e-9 || (Math.Abs(u.X) < 1e-9 && u.Y < 0)) u = -u;
         var angle = Math.Atan2(u.Y, u.X) * 180 / Math.PI;
         return (u, angle, Math.Abs(angle) < 1e-9);

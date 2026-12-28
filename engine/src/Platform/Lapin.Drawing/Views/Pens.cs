@@ -66,8 +66,8 @@ public sealed class Pen(string layer, string? stroke, double width, string? fill
 /// </summary>
 public sealed record PenSource(string? Element, string Class)
 {
-    /// <summary>The Visibility / Graphics category of the class (walls, doors…); null when it has none.</summary>
-    public string? Category => LineStyles.CategoryOf(Class);
+    /// <summary>The category of the class for a DXF layer map (walls, doors…; <see cref="LineStyles.ExportCategoryOf"/>); null when it has none.</summary>
+    public string? Category => LineStyles.ExportCategoryOf(Class);
     /// <summary>The element's insertion frame in the pen's coordinates (a door's, a piece of furniture's: decision 1515), for a DXF block; null: none.</summary>
     public PenFrame? Frame { get; init; }
     /// <summary>A layered element's band the pen draws (its part key, <c>layer:&lt;n&gt;</c>) and its material (an IfcMaterial id), for component layers (decision 1516); null: the element as a whole.</summary>
@@ -174,6 +174,9 @@ public sealed record PenPath(IReadOnlyList<Vec2> Pts, IReadOnlyList<double> Bulg
 /// </summary>
 public sealed record PenDimension(string Id, Vec2 P1, Vec2 P2, Vec2 OnLine, Vec2 Dir, Vec2 TextAt, string Text, IReadOnlyList<(Vec2 A, Vec2 B)> Strokes)
 {
+    /// <summary>Whether its value's superscript digits are raised millimetres (forum topic 625): DXF writes them with MTEXT's superscript stack.</summary>
+    public bool Raised { get; init; }
+
     /// <summary>Through an affine map (a sheet's placing, a turn, the page's flip).</summary>
     public PenDimension Map(Func<Vec2, Vec2> f)
     {
@@ -220,6 +223,15 @@ public sealed record PenHatch(string Pattern, IReadOnlyList<PenPath> Boundary, I
         return new PenHatch(p.Name, boundary, lines, strokes, [], o.AngleDeg, s);
     }
 
+    /// <summary>The name a wipeout's fill goes by (in-app report #310): drawn as a solid fill of the paper, written by DXF as a WIPEOUT.</summary>
+    public const string WipeoutPattern = "WIPEOUT";
+
+    /// <summary>Whether it is a wipeout's fill (<see cref="Wipeout"/>), which DXF writes as a WIPEOUT, not a HATCH.</summary>
+    public bool IsWipeout => Pattern == WipeoutPattern && Lines.Count == 0;
+
+    /// <summary>A wipeout's fill of <paramref name="loops"/> (in-app report #310): a solid fill, its boundary the loops' straight sides.</summary>
+    public static PenHatch Wipeout(IReadOnlyList<IReadOnlyList<Vec2>> loops) => new(WipeoutPattern, Straight(loops), [], [], loops);
+
     /// <summary>A solid fill of <paramref name="loops"/> (as the pen's fill holds them).</summary>
     public static PenHatch Filled(IReadOnlyList<PenPath> boundary, IReadOnlyList<IReadOnlyList<Vec2>> loops) => new("SOLID", boundary, [], [], loops);
 
@@ -263,6 +275,8 @@ public sealed record PenImage(string ImageId, Vec2[] Corners, double Opacity = 1
     {
         var o = new JsonObject { ["id"] = ImageId, ["corners"] = new JsonArray(Corners.SelectMany(p => new[] { p.X, p.Y }).Select(v => (JsonNode)Math.Round(v, 5)).ToArray()), ["opacity"] = Opacity };
         if (Data != null) { o["data"] = Convert.ToBase64String(Data); o["mime"] = Mime ?? "image/png"; }
+        // A JPEG on a sheet printing grey (forum topic 611): the screen greys it as it draws it, as the PDF does.
+        if (Export.PrintColours.GreyAsDrawn(this)) o["grey"] = true;
         return o;
     }
 }
@@ -413,6 +427,19 @@ public sealed record CategoryGraphics(string? LineColor = null, string? LineWeig
         ? new((string?)o["lineColor"], Weight(o["lineWeight"]), (string?)o["fillColor"], (string?)o["cutHatch"], o["hidden"] is JsonValue h && h.TryGetValue<bool>(out var b) && b)
         : null;
 
+    /// <summary>This row field by field over its parent category's (forum topic 546: a platform's own over Topography's).</summary>
+    public CategoryGraphics Over(CategoryGraphics parent) =>
+        new(LineColor ?? parent.LineColor, LineWeight ?? parent.LineWeight, FillColor ?? parent.FillColor, CutHatch ?? parent.CutHatch, Hidden || parent.Hidden);
+
+    /// <summary>A view's category rows with each child's own over its parent's (<see cref="LineStyles.ParentOf"/>).</summary>
+    public static Dictionary<string, CategoryGraphics>? WithParents(Dictionary<string, CategoryGraphics>? rows)
+    {
+        if (rows == null) return null;
+        foreach (var (c, row) in rows.ToList())
+            if (LineStyles.ParentOf(c) is { } p && rows.TryGetValue(p, out var parent)) rows[c] = row.Over(parent);
+        return rows;
+    }
+
     /// <summary>The weight as written: a name or a number (as text or as a JSON number).</summary>
     static string? Weight(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s
         : Json.Number(n) is { } mm ? mm.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
@@ -463,6 +490,11 @@ public static class Pens
         public bool NativeHatches { get; init; }
         /// <summary>Each element's insertion frame in the view's coordinates (decision 1515), for DXF blocks; kept on its pens' source when pens are kept apart by element.</summary>
         public Func<string, PenFrame?>? Frames { get; init; }
+        /// <summary>
+        /// The IFC class an element's pens are kept apart by and carry, when the user chose one for it or its type (an MEP box
+        /// written as an outlet: IfcReclass.ChosenClass, as the IFC export writes it); null, or none chosen: the class the view drew.
+        /// </summary>
+        public Func<string, string?>? ClassOf { get; init; }
     }
 
     /// <summary>How far pens are kept apart by what they draw (<see cref="Options.Sources"/>).</summary>
@@ -506,12 +538,13 @@ public static class Pens
         Pen Of(string key, string? element, string? cls, Func<Pen> make, string? component = null, string? material = null)
         {
             if (o.Sources == SourceLevel.None || cls == null) return Get(key, make);
+            if (element != null && o.ClassOf?.Invoke(element) is { } chosen) cls = chosen;
             var el = o.Sources == SourceLevel.Element ? element : null;
             var pen = Get($"{key}|src:{cls}|{el}|{component}|{material}", make);
             pen.Source ??= new PenSource(el, cls) { Frame = el != null ? o.Frames?.Invoke(el) : null, Component = component, Material = material };
             return pen;
         }
-        CategoryGraphics? Cat(string cls) => LineStyles.CategoryOf(cls) is { } c && o.Categories != null && o.Categories.TryGetValue(c, out var g) ? g : null;
+        CategoryGraphics? Cat(string cls) => LineStyles.RowOf(o.Categories, LineStyles.CategoryOf(cls));
         string DashKey(double[]? dash) => dash == null ? "" : string.Join(" ", dash);
 
         // Fills: the material's (or the category's), none when neither gives one.
@@ -581,10 +614,12 @@ public static class Pens
             }
             if (pattern.Solid)
             {
-                // A solid pattern is the band's fill: in its fill colour (the category's, else the material's), else in ink (forum topic 88);
-                // a hatch colour the material gives over all of them (decision 678).
-                var solid = look?.HatchColor != null || bg?.HatchColor != null ? color : ((look?.KeepsFill == true ? null : Cat(h.Class)?.FillColor) ?? h.Fill ?? category);
-                if (look != null && look.HatchColor == null && bg?.HatchColor == null) solid = ResolvedMaterial.Ink(solid, look.Halftone, look.HatchOpacity);
+                // A solid pattern is the band's fill: in its fill colour, else in ink (forum topic 88). A fill the view gives (the
+                // category's in Visibility / Graphics, else a subcategory's, a filter's or an element override's, which keep theirs)
+                // over a hatch colour the material gives (forum topic 581, decision 4304), and that over the material's fill
+                // (decision 678); a hatch colour the view gives over all of them (ResolvedMaterial.SolidInk).
+                var viewFill = look?.KeepsFill == true ? (look.ViewFill ? h.Fill : null) : Cat(h.Class)?.FillColor;
+                var solid = ResolvedMaterial.SolidInk(look, viewFill, h.Fill, category, h.Background);
                 var sp = Of($"{(h.Background ? "solidbg" : "solid")}:" + solid, h.Element, h.Class, () => new Pen(PenLayer.Hatch, null, 0, solid, null), h.Component, h.Material);
                 sp.Loops.AddRange(h.Loops);
                 if (o.NativeHatches) Native(sp, null, h.Loops);
@@ -781,15 +816,24 @@ public static class Pens
     sealed class EdgeGrid
     {
         const double Size = 0.5;
+        /// <summary>
+        /// An edge sampled at more points than this is kept aside and tested by every query: a wall thousands of km long
+        /// (in-app report #316) put a million samples per face in the cells, and the plan took seconds per wall (as
+        /// MaterialDrawing's SegIndex, decision 3485).
+        /// </summary>
+        const int MaxSamples = 4096;
         readonly List<(int Poly, Vec2 A, Vec2 B)> _edges = [];
         readonly Dictionary<(long, long), List<int>> _cells = [];
+        readonly List<int> _long = [];
         static (long, long) Key(Vec2 p) => ((long)Math.Floor(p.X / Size), (long)Math.Floor(p.Y / Size));
 
         public void Add(int poly, Vec2 a, Vec2 b)
         {
             var at = _edges.Count;
             _edges.Add((poly, a, b));
-            var n = (int)Math.Min(1e6, Math.Ceiling((b - a).Length / (Size / 2)));
+            var samples = Math.Ceiling((b - a).Length / (Size / 2));
+            if (!(samples <= MaxSamples)) { _long.Add(at); return; }
+            var n = (int)samples;
             (long, long)? last = null;
             for (var i = 0; i <= n; i++)
             {
@@ -804,6 +848,8 @@ public static class Pens
         /// <summary>The polygons with an edge holding the segment pq: its middle lies on such an edge, so one of the edge's points is in that cell or next to it.</summary>
         public void Holding(Vec2 p, Vec2 q, HashSet<int> polys)
         {
+            foreach (var e in _long)
+                if (!polys.Contains(_edges[e].Poly) && OnEdge(p, q, _edges[e].A, _edges[e].B)) polys.Add(_edges[e].Poly);
             var (cx, cy) = Key((p + q) * 0.5);
             for (var dx = -1L; dx <= 1; dx++)
                 for (var dy = -1L; dy <= 1; dy++)

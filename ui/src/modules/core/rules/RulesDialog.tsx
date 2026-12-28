@@ -11,7 +11,8 @@ import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import { ArrowDown, ArrowUp, Check, Copy, FileDown, FileUp, Layers, ListChecks, Plus, Stamp, Trash2, X } from 'lucide-react';
 import { notify, useUi } from '../../../app/store';
 import { pickFile, safeFileName, saveFile } from '../../../engine/files';
-import { execute, useSession } from '../../../engine/session';
+import { execute, query, useSession } from '../../../engine/session';
+import type { NotationDomain } from '../../../shell/notation';
 import { LengthField, NumberField } from '../../../shell/cells';
 import { ask, runOk as run } from '../LibraryChoices';
 import { FirmFolderFiles } from '../FirmFolderFiles';
@@ -20,7 +21,7 @@ import { importLibraryText } from '../../../platform/ImportPreview';
 import {
   BUILTIN_LOAD_SETS, LOAD_SET_FIELDS, addLoadSet, addSnowZone, languageFrom, loadSetProblem, removeLoadSet, removeSafetyClass, removeSnowZone, setLoadSet, setPsi,
   setSafetyClass, setSnowZone, sourcesFrom, type LoadSet, type LoadsSection,
-  formatCombinations, moveInStack, notationRows, onTopOfStack, originRows, parseCombinations, type EffectiveRules, type RulesList as RulesListT,
+  formatCombinations, moveInStack, notationRows, setPackNotation, unreadTokens, type PackNotationChange, onTopOfStack, originRows, parseCombinations, type EffectiveRules, type RulesList as RulesListT,
 } from './rulesModel';
 import { AccessibilityEditor, ClimateEditor } from './ClimateAccessEditors';
 import { EgressEditor } from './EgressEditor';
@@ -146,7 +147,7 @@ export function RulesDialog() {
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog wide templates rules-dialog" role="dialog" aria-label="Rules" data-dialog="rules" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">Rules</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">Rules</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body tpl-body">
           <aside className="tpl-list">
             <div className="row">
@@ -210,7 +211,7 @@ export function RulesDialog() {
             {section === 'egress' && pack.sections.egress && <EgressEditor values={pack.sections.egress as unknown as EgressSection} readOnly={readOnly} onChange={(v) => void update('egress', v as unknown as Section)} setProblem={setProblem} />}
             {section === 'bestPractices' && <BestPracticesEditor values={pack.sections.bestPractices ?? NO_PRACTICES} readOnly={readOnly} onChange={(v) => update('bestPractices', v)} setProblem={setProblem} readFailures={readFailures} />}
             {section === 'concreteNdps' && <NdpsEditor values={pack.sections.concreteNdps ?? NO_NDPS} readOnly={readOnly} onChange={(v) => update('concreteNdps', v)} setProblem={setProblem} readFailures={readFailures} />}
-            {section === 'notation' && <NotationPackEditor values={pack.sections.notation} readOnly={readOnly} packId={item.id} />}
+            {section === 'notation' && <NotationPackEditor values={pack.sections.notation} readOnly={readOnly} packId={item.id} onChange={(v) => void update('notation', v)} />}
             {PACK_LISTS.filter((l) => l.spec.section === section).map((l) => (
               <PackListEditor key={l.spec.section} spec={l.spec} intro={l.intro} none={l.none} add={l.add} values={pack.sections[l.spec.section] ?? l.empty} readOnly={readOnly}
                 onChange={(v) => update(l.spec.section, v)} setProblem={setProblem} readFailures={readFailures} />
@@ -322,7 +323,7 @@ function NdpsEditor({ values, readOnly, onChange, setProblem, readFailures }: { 
                 <td><Draft numeric className="num" disabled={held} style={{ width: 84 }} placeholder="none" testid={`rule-ndp-cap-${i}`}
                   value={cap(p) == null ? '' : String(cap(p))}
                   onCommit={(t) => put(i, { values: { ...p.values, leverArmMax: t.trim() === '' ? null : Number(t) } })} /></td>
-                <td>{!readOnly && <button type="button" className="btn" title="Remove it" disabled={busy} data-field={`rule-ndp-remove-${i}`} onClick={() => { const next = removeNdpProfile(values, i); setProblem(ndpProblem(next)); send(next); }}><Trash2 size={13} /></button>}</td>
+                <td>{!readOnly && <button type="button" className="btn" title="Remove it" aria-label="Remove it" disabled={busy} data-field={`rule-ndp-remove-${i}`} onClick={() => { const next = removeNdpProfile(values, i); setProblem(ndpProblem(next)); send(next); }}><Trash2 size={13} /></button>}</td>
               </tr>
             ))}
           </tbody>
@@ -380,7 +381,7 @@ function PackListEditor({ spec, intro, none, add, values, readOnly, onChange, se
                     </td>
                   );
                 })}
-                <td>{!readOnly && <button type="button" className="btn" title="Remove it" disabled={busy} data-field={`rule-${spec.section}-remove-${i}`} onClick={() => send(removePackItem(values, spec, i))}><Trash2 size={13} /></button>}</td>
+                <td>{!readOnly && <button type="button" className="btn" title="Remove it" aria-label="Remove it" disabled={busy} data-field={`rule-${spec.section}-remove-${i}`} onClick={() => send(removePackItem(values, spec, i))}><Trash2 size={13} /></button>}</td>
               </tr>
             ))}
           </tbody>
@@ -433,7 +434,7 @@ export function BestPracticesEditor({ values, readOnly, onChange, setProblem, re
                     testid={`rule-best-practice-limit-${i.key}`} onCommit={(t) => put(i.key, { limit: Number(t) })} /></td>
                   <td><Draft value={i.source ?? ''} disabled={readOnly || busy} style={{ width: 180 }}
                     testid={`rule-best-practice-source-${i.key}`} onCommit={(t) => put(i.key, { source: t })} /></td>
-                  <td>{!readOnly && <button type="button" className="btn" title="Remove it" disabled={busy} data-field={`rule-best-practice-remove-${i.key}`} onClick={() => remove(i.key)}><Trash2 size={13} /></button>}</td>
+                  <td>{!readOnly && <button type="button" className="btn" title="Remove it" aria-label="Remove it" disabled={busy} data-field={`rule-best-practice-remove-${i.key}`} onClick={() => remove(i.key)}><Trash2 size={13} /></button>}</td>
                 </tr>
               );
             })}
@@ -460,7 +461,7 @@ function StairsEditor({ values, readOnly, onChange, setProblem }: { values: Sect
   return (
     <div data-testid="rules-stairs">
       <table className="layer-table rules-table">
-        <thead><tr><th>Stair set</th>{sets.map((s) => <th key={s}><span data-no-i18n>{s}</span>{!readOnly && !BUILTIN_SETS.includes(s) && <button type="button" className="icon mini" title="Remove this set" onClick={() => onChange(removeStairSet(values, s))}><X size={10} /></button>}</th>)}</tr></thead>
+        <thead><tr><th>Stair set</th>{sets.map((s) => <th key={s}><span data-no-i18n>{s}</span>{!readOnly && !BUILTIN_SETS.includes(s) && <button type="button" className="icon mini" title="Remove this set" aria-label="Remove this set" onClick={() => onChange(removeStairSet(values, s))}><X size={10} /></button>}</th>)}</tr></thead>
         <tbody>
           {STAIR_FIELDS.map((f) => (
             <tr key={f.key}>
@@ -501,7 +502,7 @@ function StepsTable({ steps, what, upLabel, unit, by, readOnly, onChange }: { st
           <tr key={i}>
             <td>{i < steps.length - 1 ? <NumberField value={s.upTo} suffix={unit} readOnly={readOnly} min={1} onCommit={(n) => { if (n != null) onChange(setStep(steps, i, { upTo: n })); }} /> : <span className="muted small">beyond</span>}</td>
             <td><NumberField value={s.factor} readOnly={readOnly} min={0.5} max={50} onCommit={(n) => { if (n != null) onChange(setStep(steps, i, { factor: n })); }} /></td>
-            <td>{!readOnly && steps.length > 1 && <button type="button" className="icon mini" title="Remove this step" onClick={() => onChange(removeStep(steps, i))}><X size={11} /></button>}</td>
+            <td>{!readOnly && steps.length > 1 && <button type="button" className="icon mini" title="Remove this step" aria-label="Remove this step" onClick={() => onChange(removeStep(steps, i))}><X size={11} /></button>}</td>
           </tr>
         ))}
       </tbody>
@@ -524,10 +525,10 @@ function RebarEditor({ values, readOnly, onChange, setProblem }: { values: Secti
     <div data-testid="rules-rebar">
       <h4 className="eyebrow">Steels offered</h4>
       <div className="row wrap">
-        {steels.map((s) => <span key={s} className="chip"><span data-no-i18n>{s}</span>{!readOnly && steels.length > 1 && <button type="button" className="icon mini" title="Take this steel off the list" onClick={() => onChange(removeSteel(values, s))}><X size={10} /></button>}</span>)}
+        {steels.map((s) => <span key={s} className="chip"><span data-no-i18n>{s}</span>{!readOnly && steels.length > 1 && <button type="button" className="icon mini" title="Take this steel off the list" aria-label="Take this steel off the list" onClick={() => onChange(removeSteel(values, s))}><X size={10} /></button>}</span>)}
         {!readOnly && <>
           <input placeholder="New steel" value={steel} data-field="rules-new-steel" onChange={(e) => setSteel(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && steel.trim()) { onChange({ ...values, steels: addSteel(steels, steel) }); setSteel(''); } }} />
-          <button type="button" className="icon" title="Add the steel" disabled={!steel.trim()} onClick={() => { onChange({ ...values, steels: addSteel(steels, steel) }); setSteel(''); }}><Plus size={13} /></button>
+          <button type="button" className="icon" title="Add the steel" aria-label="Add the steel" disabled={!steel.trim()} onClick={() => { onChange({ ...values, steels: addSteel(steels, steel) }); setSteel(''); }}><Plus size={13} /></button>
         </>}
       </div>
       <table className="layer-table rules-table" data-testid="rules-steel-info">
@@ -610,13 +611,13 @@ function BoltsEditor({ values, readOnly, onChange, setProblem }: { values: Secti
                 if (next === grades) { e.target.value = g; setProblem('A grade is 1 to 20 characters and not already in the list.'); return; }
                 onChange({ ...values, grades: next });
               }} />
-            {!readOnly && grades.length > 1 && <button type="button" className="icon mini" title="Take this grade off the list" onClick={() => onChange({ ...values, grades: removeGrade(grades, i) })}><X size={10} /></button>}
+            {!readOnly && grades.length > 1 && <button type="button" className="icon mini" title="Take this grade off the list" aria-label="Take this grade off the list" onClick={() => onChange({ ...values, grades: removeGrade(grades, i) })}><X size={10} /></button>}
           </li>
         ))}
       </ul>
       {!readOnly && <div className="row">
         <input placeholder="New grade" value={grade} data-field="rules-new-grade" onChange={(e) => setGrade(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && grade.trim()) add(); }} />
-        <button type="button" className="icon" title="Add the grade" disabled={!grade.trim()} onClick={add}><Plus size={13} /></button>
+        <button type="button" className="icon" title="Add the grade" aria-label="Add the grade" disabled={!grade.trim()} onClick={add}><Plus size={13} /></button>
       </div>}
       <p className="muted small">These are the grades a steel connection can be given, in its properties and in the hall's connections.</p>
     </div>
@@ -688,7 +689,7 @@ function LoadsEditor({ values, readOnly, onChange, setProblem }: { values: Loads
         {names.map((n) => (
           <span key={n} className={`chip${n === name ? ' on' : ''}`}>
             <button type="button" className="link-button" data-load-set={n} onClick={() => setChosen(n)} data-no-i18n>{n}</button>
-            {!readOnly && !BUILTIN_LOAD_SETS.includes(n) && <button type="button" className="icon mini" title="Remove this set" onClick={() => onChange(removeLoadSet(values, n))}><X size={10} /></button>}
+            {!readOnly && !BUILTIN_LOAD_SETS.includes(n) && <button type="button" className="icon mini" title="Remove this set" aria-label="Remove this set" onClick={() => onChange(removeLoadSet(values, n))}><X size={10} /></button>}
           </span>
         ))}
         {!readOnly && <>
@@ -731,7 +732,7 @@ function LoadsEditor({ values, readOnly, onChange, setProblem }: { values: Loads
           {Object.entries(set.safetyClasses).map(([c, g]) => (
             <tr key={c}><td data-no-i18n>{c}</td>
               <td data-rule={`loads.${name}.class.${c}`}><NumberField value={g} readOnly={readOnly} min={0.5} max={1.5} onCommit={(n) => { if (n != null) put(setSafetyClass(set, c, n)); }} /></td>
-              <td>{!readOnly && <button type="button" className="icon mini" title="Remove this class" onClick={() => put(removeSafetyClass(set, c))}><X size={11} /></button>}</td></tr>
+              <td>{!readOnly && <button type="button" className="icon mini" title="Remove this class" aria-label="Remove this class" onClick={() => put(removeSafetyClass(set, c))}><X size={11} /></button>}</td></tr>
           ))}
         </tbody>
         {!readOnly && <tfoot><tr><td colSpan={3}><span className="row">
@@ -749,7 +750,7 @@ function LoadsEditor({ values, readOnly, onChange, setProblem }: { values: Loads
             <tr key={i}>
               <td><NumberField value={z.from} suffix="kN/m²" readOnly={readOnly} min={0} max={20} onCommit={(n) => { if (n != null) put(setSnowZone(set, i, { from: n })); }} /></td>
               <td><PsiFields psi={z.psi} readOnly={readOnly} test={`loads.${name}.snow.${i}`} onChange={(k, v) => put(setSnowZone(set, i, { psi: { ...z.psi, [String(k)]: v } }))} /></td>
-              <td>{!readOnly && <button type="button" className="icon mini" title="Remove this zone" onClick={() => put(removeSnowZone(set, i))}><X size={11} /></button>}</td>
+              <td>{!readOnly && <button type="button" className="icon mini" title="Remove this zone" aria-label="Remove this zone" onClick={() => put(removeSnowZone(set, i))}><X size={11} /></button>}</td>
             </tr>
           ))}
         </tbody>
@@ -795,9 +796,9 @@ function StackPanel({ list, item }: { list: RulesListT; item: RulesListT['items'
           <li key={id} data-stack-pack={id} className="row">
             <span data-no-i18n>{name(id)}</span>{i === 0 && <span className="chip">On top</span>}
             <span className="grow" />
-            <button type="button" className="icon mini" title="Up: its values over the ones above it now" disabled={i === 0} onClick={() => set(moveInStack(stack, id, 1))}><ArrowUp size={11} /></button>
-            <button type="button" className="icon mini" title="Down" disabled={i === top.length - 1} onClick={() => set(moveInStack(stack, id, -1))}><ArrowDown size={11} /></button>
-            <button type="button" className="icon mini" title="Take it out of the stack (the pack stays in the project)" onClick={() => set(stack.filter((x) => x !== id))}><X size={11} /></button>
+            <button type="button" className="icon mini" title="Up: its values over the ones above it now" aria-label="Up: its values over the ones above it now" disabled={i === 0} onClick={() => set(moveInStack(stack, id, 1))}><ArrowUp size={11} /></button>
+            <button type="button" className="icon mini" title="Down" aria-label="Down" disabled={i === top.length - 1} onClick={() => set(moveInStack(stack, id, -1))}><ArrowDown size={11} /></button>
+            <button type="button" className="icon mini" title="Take it out of the stack (the pack stays in the project)" aria-label="Take it out of the stack (the pack stays in the project)" onClick={() => set(stack.filter((x) => x !== id))}><X size={11} /></button>
           </li>
         ))}
         <li className="muted small">Lapin's values, under every pack</li>
@@ -823,21 +824,71 @@ function OriginsTable({ eff, section }: { eff: EffectiveRules; section: string }
   );
 }
 
-/** A pack's notation (P1): what it gives each domain, and the project's own notation taken into it. */
-function NotationPackEditor({ values, readOnly, packId }: { values: Section | undefined; readOnly: boolean; packId: string }) {
-  const rows = notationRows(values);
+/** The steel token's use, as the Notation section shows it under its texts. */
+const STEEL_FORMULA_HINT = "A formula works in a text: {= if(steel == 'SR24', 'RB', 'DB')}{d} writes RB before a plain bar's diameter and DB before the others.";
+
+/**
+ * A pack's notation (P1, N6): for each domain the edition has (Reinforcement, Levels…), the preset the pack names and its own texts,
+ * typed here as in the project's Notation blocks (empty: the preset's or Lapin's); the project's own notation copied in with one
+ * button. A domain of another edition is listed as the file holds it.
+ */
+function NotationPackEditor({ values, readOnly, packId, onChange }: { values: Section | undefined; readOnly: boolean; packId: string; onChange: (v: Section) => void }) {
+  const nodes = useSession((s) => s.nodes);
+  const [domains, setDomains] = useState<NotationDomain[]>([]);
+  useEffect(() => {
+    let live = true;
+    void query<NotationDomain[]>('notation.describe', {}).then((r) => { if (live && r) setDomains(r); });
+    return () => { live = false; };
+  }, [nodes]);
+  const section = values ?? {};
+  const others = notationRows(section).filter((r) => !domains.some((d) => d.id === r.domain));
+  const change = (domain: string, c: PackNotationChange) => onChange(setPackNotation(section, domain, c));
   const take = async () => {
     const r = await run<{ domains: string[] }>('rules.notationFromProject', { id: packId });
     if (r) notify(r.domains.length ? 'The project\'s notation is now the pack\'s.' : 'The project has no notation of its own: the pack now holds none.');
   };
   return (
     <div data-testid="rules-notation">
-      {rows.length === 0
-        ? <p className="muted small">This pack gives no notation: the project writes Lapin's, or its own.</p>
-        : <table className="layer-table rules-table"><thead><tr><th>Notation</th><th>Text</th><th /></tr></thead>
-          <tbody>{rows.map((r) => <tr key={r.domain + r.key}><td data-no-i18n>{r.domain}</td><td data-no-i18n>{r.key}</td><td data-no-i18n>{r.value}</td></tr>)}</tbody></table>}
+      <p className="muted small">A country's or an office's symbols, prefixes and headings, carried by the pack: a preset, and texts of its own over it. Empty, a text is the preset's or Lapin's. The project's own Notation settings go over the pack.</p>
+      {domains.map((d) => {
+        const own = (section[d.id] ?? {}) as { preset?: string; values?: Record<string, string> };
+        const symbols = d.keys.filter((k) => k.kind === 'symbol').map((k) => k.key);
+        return (
+          <fieldset key={d.id} className="rules-notation-domain" data-notation-domain={d.id}>
+            <legend className="eyebrow">{d.label}</legend>
+            <label className="field-line"><span className="eyebrow">Preset</span>
+              <select value={own.preset ?? ''} disabled={readOnly} data-field={`rules-notation-${d.id}-preset`} onChange={(e) => change(d.id, { preset: e.target.value || null })}>
+                <option value="">None</option>
+                {d.presets.map((p) => <option key={p.id} value={p.id} title={p.source}>{p.label}</option>)}
+              </select>
+            </label>
+            <table className="layer-table rules-table"><thead><tr><th>Text</th><th>Pack's text</th><th>Tokens</th></tr></thead>
+              <tbody>{d.keys.map((k) => {
+                const text = own.values?.[k.key] ?? '';
+                const unread = unreadTokens(text, k.tokens, symbols);
+                return (
+                  <tr key={k.key}>
+                    <td>{k.label}</td>
+                    <td>
+                      <Draft value={text} placeholder={k.default} disabled={readOnly} testid={`rules-notation-${d.id}-${k.key}`} style={{ width: 220 }} onCommit={(t) => change(d.id, { key: k.key, text: t })} />
+                      {unread.length > 0 && <span className="error-text small" data-no-i18n> {unread.map((t) => `{${t}}`).join(' ')} ?</span>}
+                    </td>
+                    <td className="muted small" data-no-i18n>{k.tokens.map((t) => `{${t}}`).join(' ')}</td>
+                  </tr>
+                );
+              })}</tbody></table>
+            {!readOnly && (own.preset || own.values) && <button type="button" className="btn small" data-field={`rules-notation-${d.id}-clear`} onClick={() => change(d.id, { reset: true })}><X size={12} />Clear this notation</button>}
+          </fieldset>
+        );
+      })}
+      {others.length > 0 && <>
+        <p className="muted small">Notation for modules this edition does not have, kept as the file holds it:</p>
+        <table className="layer-table rules-table"><thead><tr><th>Notation</th><th>Text</th><th /></tr></thead>
+          <tbody>{others.map((r) => <tr key={r.domain + r.key}><td data-no-i18n>{r.domain}</td><td data-no-i18n>{r.key}</td><td data-no-i18n>{r.value}</td></tr>)}</tbody></table>
+      </>}
+      {domains.length === 0 && notationRows(section).length === 0 && <p className="muted small">This pack gives no notation: the project writes Lapin's, or its own.</p>}
       {!readOnly && <button type="button" className="btn small" data-field="rules-notation-take" title="Copies the project's notation (the Notation blocks of Rebar settings and Levels) into this pack" onClick={() => void take()}><Copy size={12} />Take the project's notation</button>}
-      <p className="muted small">A pack's notation sits under the project's: a preset or text chosen in the project's Notation settings goes over it.</p>
+      <p className="muted small">{STEEL_FORMULA_HINT}</p>
     </div>
   );
 }

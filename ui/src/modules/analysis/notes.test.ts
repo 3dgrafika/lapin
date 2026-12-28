@@ -7,6 +7,20 @@ import { loadAllLanguages, translate, type Lang } from '../../i18n';
 
 await loadAllLanguages();
 
+/** A ribbed slab's notes (Lapin.Analysis/Design: DesignRun.RibsOf and the surface's notes), one of each as the engine writes it. */
+export const RIB_NOTES = [
+  'The slab states some of its ribs but not all three of spacing, width and flange, so it is checked as a solid slab (analysis.setDesign: ribSpacing, ribWidth, ribFlange).',
+  'The slab\'s ribs do not make a section (the width 600 mm must be under the spacing 500 mm and the flange 50 mm under the overall depth 200 mm), so it is checked as a solid slab.',
+  'The slab is too shallow for its ribs\' bars: the 200 mm slab\'s bars lie 106 mm from a face (cover, stirrup and half a bar), so a rib has no lever arm between them (6.1), and it is checked as a solid slab.',
+  'The slab slopes (a roof\'s deck): its shell\'s axes follow the slope, not the plan\'s x and y, so its ribs\' forces, spans and bars are read for level slabs only, and it is checked as a solid slab.',
+  'The slab\'s ribs run at 30° and its bars are reported along x and along y: only ribs along x or along y (0°, 90° or 180°) are checked as ribs, so it is checked as a solid slab.',
+  'A one-way ribbed floor (EN 1992-1-1 5.3.1(6)): its weight and stiffness in the analysis are the solid slab\'s of its overall depth, so its moments a metre are read along the ribs and taken a rib; the crack width (7.3.4) of the ribs, their shear between web and flange (6.2.4) and the solid zones at the supports are not checked here, nor the punching (6.4) of its columns.',
+  'A beam-and-block floor\'s joists are designed as plain reinforced-concrete ribs: this does not suit prestressed joists (EN 15037).',
+  // A two-way (waffle) floor's (issue #120).
+  'A two-way (waffle) ribbed floor (EN 1992-1-1 5.3.1(6)): its weight and stiffness in the analysis are the solid slab\'s of its overall depth, so each way\'s moments a metre are Wood–Armer\'s design moments of the slab\'s (the twisting moment added) and taken a rib, the bars of the ribs along y a layer above those along x; the crack width (7.3.4) of the ribs, their shear between web and flange (6.2.4) and the solid zones at the supports are not checked here, nor the punching (6.4) of its columns.',
+  'The slab is too shallow for its two ways of ribs: the 200 mm slab\'s second layer of bars lies 110 mm from a face (cover, stirrup, a bar and half a bar), so the ribs that carry it have no lever arm between their bars (6.1), and it is checked as a solid slab.',
+];
+
 /** One of each note as the engine writes it (Lapin.Analysis: DerivedLoads, Combinations, ClimateLoads, LoadMapping, AnalysisRun). */
 export const ENGINE_NOTES = [
   '3 members have no density or section, their self weight left out: Beam 1, Beam 2, Beam 3.',
@@ -47,7 +61,9 @@ export const ENGINE_NOTES = [
   'Walls that say nothing of their load taken as load-bearing (masonry or concrete, a core of 10 cm or more): Wall 1, Brick 25. Clear Structural in a partition\'s properties to leave it out.',
   'Walls that say nothing of their load, thinner than 10 cm, taken as partitions (their weight on the floors): Brick 7.5. Tick Structural in the properties of one that carries.',
   'Floors, roofs and members marked not load-bearing, left out of the analysis: Floor 20, B1. Tick Structural in the properties of one that carries.',
-  'No E for Floor 20: not shells (as in S1).',
+  'No E for Floor 20: not shells (as in S1); put its class in the material\'s name (C25/30) or add Compressive strength or Young\'s modulus E in Manage → Materials → Data (Add a usual one…).',
+  'Slabs and walls of „Reinforced concrete” (no class named): shells with the indicative Ecm of C25/30 = 31 GPa, ν = 0.2; name its class or give its fck in Manage → Materials → Data.',
+  'Shell walls on a slab that nothing modelled holds (Wall 1, Wall 2): their foot held as a line support (translations), as the foundations under them would (not modelled; a footing or Winkler\'s bed under the slab replaces it).',
   '2 shell pieces with no area, not plane or not convex: left out of the mesh (3kQ#2, 3kQ#5).',
   'The shells could not be meshed (A piece turning against its normal.): the slabs and walls are taken as in S1.',
   '3 mesh elements with no area left out.',
@@ -134,8 +150,17 @@ export const ENGINE_NOTES = [
   'Give the seismic parameters first (analysis.setSeismic).',
   'The seismic results are asked through the analysis queries.',
   'The seismic analysis did not run: analysis.modal says why.',
-  'An envelope is „uls”, „sls” or „seismic”.',
+  'An envelope is „uls”, „sls”, „equ” or „seismic”.',
+  // The equilibrium (EQU) combinations and the zone arrangements of an accompanying case (issue #120).
+  'Equilibrium (EQU), CR 0-2012 Table 7.3 (ECH): γG,sup 1.1 or γG,inf 0.9 on each permanent case and zone as an action of its own, γQ 1.5 on the variable actions where they destabilise (ψ0 on the accompanying ones) and none where they stabilise: 16 combinations, in the EQU envelope only; the design checks take the ULS ones.',
+  'ASCE/SEI 7-22 §2.3.1 (LRFD) has no equilibrium (EQU) factors: no equilibrium combinations are made.',
+  'The equilibrium (EQU) combinations are not made: the permanent parts and variable arrangements give more than 2048. Give fewer zones or permanent cases.',
+  'The accompanying arrangements would make more than 1024 ultimate combinations: each accompanying case loads all its zones.',
+  '„Q-A” is pattern-loaded over its zones West, East where it leads an ultimate combination (EN 1992-1-1 5.1.3: all zones, alternate zones, each two adjacent zones): 3 combinations. Where it accompanies one, or in 6.10a, those arrangements or none (EN 1990 6.4.3.2). Elsewhere all its zones are loaded (serviceability).',
+  '„Q-A” is pattern-loaded over its zones A, B, C, D, E, F, G, H where it leads an ultimate combination (every arrangement): 255 combinations. Elsewhere all its zones are loaded (accompanying, 6.10a, serviceability).',
   'Indicative checks (docs/plan-fem.md §12): the Eurocodes\' recommended values (kept by the Romanian annexes where Lapin could read them) and CR 6-2013; the signed design remains the engineer\'s.',
+  'Indicative checks (docs/plan-fem.md §12): the concrete by the Código Estructural, Anejo 19 (Spain), the rest by the Eurocodes\' recommended values and CR 6-2013; the signed design remains the engineer\'s.',
+  'Indicative: Código Estructural, Anejo 19 (Spain), its values as the Ministry\'s application guide (2025) prints them, and XA3\'s wmax 0.1 mm Lapin\'s own (the guide\'s Table 7.1.1.a stops at XA2); yours to check against the edition in force.',
   'There are no ULS combinations: nothing to check.',
   'The analysis did not run: analysis.run says why.',
   'Laterally restrained by the slab it carries: no lateral torsional buckling.',
@@ -205,6 +230,7 @@ export const ENGINE_NOTES = [
   'A mechanism once 1 member went slack: nothing holds node N3 (ux).',
   'One-way members slack in 1 combination: Brace 1.',
   'Supports lifted in 1 combination: 1 node.',
+  ...RIB_NOTES,
 ];
 
 /** The cases' default names (Lapin.Analysis: LoadCases, Climate). */
@@ -213,6 +239,38 @@ export const CASE_NAMES = ['Self weight', 'Finishes and partitions', 'Imposed, c
 
 const LANGS: Lang[] = ['ro', 'es', 'de', 'fr', 'da', 'it', 'pl', 'pt', 'lo', 'zh'];
 
+/** The numbers and axis signs (+X, -Y) a note carries. A translation may move them about but must keep every one. */
+const TOKENS = /[+-][XY]\b|\d+(?:\.\d+)?(?:e-?\d+)?/g;
+
+/**
+ * The tokens of the English note that its translation has fewer of. Counted as whole tokens: "500" is not a "50", so a translation that
+ * drops a flange of 50 mm beside a spacing of 500 mm is caught.
+ */
+export function missingTokens(source: string, out: string): string[] {
+  const have = new Map<string, number>();
+  for (const x of out.match(TOKENS) ?? []) have.set(x, (have.get(x) ?? 0) + 1);
+  const missing: string[] = [];
+  for (const x of source.match(TOKENS) ?? []) {
+    const left = have.get(x) ?? 0;
+    if (left > 0) have.set(x, left - 1); else missing.push(x);
+  }
+  return missing;
+}
+
+describe('missingTokens', () => {
+  it('finds a number a translation dropped even where a longer one holds it as a substring', () => {
+    expect(missingTokens('The flange 50 mm and the spacing 500 mm.', 'Der Abstand 500 mm.')).toEqual(['50']);
+  });
+  it('finds a number said fewer times, and lets the order and the words change', () => {
+    expect(missingTokens('Beam 1 of 3 and Beam 1 of 3.', 'Grinda 3 din 1 și 3 din 1.')).toEqual([]);
+    expect(missingTokens('Beam 1 of 3 and Beam 1 of 3.', 'Grinda 1 din 3 și 3.')).toEqual(['1']);
+  });
+  it('reads a decimal and an axis sign as one token each', () => {
+    expect(missingTokens('Wind towards +X, 12.35 kN.', 'Vânt spre +X, 12.35 kN.')).toEqual([]);
+    expect(missingTokens('Wind towards +X, 12.35 kN.', 'Vânt, 12 kN.')).toEqual(['+X', '12.35']);
+  });
+});
+
 describe('the analysis\' notes and cases in every language', () => {
   for (const lang of LANGS) {
     it(`are in ${lang}, keeping their numbers and codes`, () => {
@@ -220,7 +278,20 @@ describe('the analysis\' notes and cases in every language', () => {
         const out = translate(s, lang);
         expect(out, `${lang}: ${s}`).not.toBeNull();
         // A word may read the same (German Wind): it is still there.
-        for (const x of s.match(/[+-][XY]\b|\d+(?:\.\d+)?(?:e-?\d+)?/g) ?? []) expect(out, `${lang}: ${s} → ${out}`).toContain(x);
+        expect(missingTokens(s, out!), `${lang}: ${s} → ${out}`).toEqual([]);
+      }
+    });
+  }
+
+  // The pattern of each note has to read the engine's numbers back out in every language the interface has, not the ten above only.
+  const ALL_LANGS: Lang[] = ['ro', 'es', 'de', 'fr', 'da', 'it', 'pl', 'pt', 'pt-PT', 'lo', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt', 'ja', 'he', 'vi'];
+  for (const lang of ALL_LANGS) {
+    it(`has the ribbed slab's notes in ${lang}, with the engine's numbers in them`, () => {
+      for (const s of RIB_NOTES) {
+        const out = translate(s, lang);
+        expect(out, `${lang}: ${s}`).not.toBeNull();
+        expect(out, `${lang}: ${s}`).not.toBe(s);
+        expect(missingTokens(s, out!), `${lang}: ${s} → ${out}`).toEqual([]);
       }
     });
   }
@@ -237,7 +308,12 @@ describe('the analysis\' notes and cases in every language', () => {
     expect(translate('1 mode by subspace iteration on the sparse Cholesky (5 steps); effective masses 61.2 % along X, 0.4 % along Y of the mass on the free nodes (12.5 t).', 'ro'))
       .toBe('1 mod prin iterație în subspațiu pe Cholesky rar (5 pași); mase efective 61.2 % pe X, 0.4 % pe Y din masa nodurilor libere (12.5 t).');
     expect(translate('3 levels have a shell floor: no diaphragm imposed there (the slab gives it).', 'ro')).toBe('3 niveluri au planșeu-placă: nu se impune diafragmă acolo (o dă placa).');
-    expect(translate('An envelope is „uls”, „sls” or „seismic”.', 'ro')).toBe('O înfășurătoare este „uls”, „sls” sau „seismic”.');
+    expect(translate('An envelope is „uls”, „sls”, „equ” or „seismic”.', 'ro')).toBe('O înfășurătoare este „uls”, „sls”, „equ” sau „seismic”.');
+  });
+
+  it('in Romanian, the equilibrium note keeps the factors and counts its combinations', () => {
+    expect(translate('Equilibrium (EQU), CR 0-2012 Table 7.3 (ECH): γG,sup 1.1 or γG,inf 0.9 on each permanent case and zone as an action of its own, γQ 1.5 on the variable actions where they destabilise (ψ0 on the accompanying ones) and none where they stabilise: 32 combinations, in the EQU envelope only; the design checks take the ULS ones.', 'ro'))
+      .toBe('Echilibru (EQU), CR 0-2012 Tabelul 7.3 (ECH): γG,sup 1.1 sau γG,inf 0.9 pe fiecare caz permanent și zonă ca acțiune separată, γQ 1.5 pe acțiunile variabile unde destabilizează (ψ0 pe cele însoțitoare) și niciuna unde stabilizează: 32 de combinații, numai în înfășurătoarea EQU; verificările iau combinațiile ultime.');
   });
 
   it('in Romanian, the combination notes keep the names and the counts', () => {

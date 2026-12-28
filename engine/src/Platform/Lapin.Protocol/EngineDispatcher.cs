@@ -540,7 +540,36 @@ public sealed record Caller(string Author, string Role)
 }
 
 /// <summary>A reply to one call: its id, and its result or why it failed; Warnings: what went wrong beside a call that went through (a save that could not carry everything over, the recovery journal not written).</summary>
-public sealed record Reply(JsonNode? Id, object? Result, string? Error = null, IReadOnlyList<string>? Warnings = null);
+public sealed record Reply(JsonNode? Id, object? Result, string? Error = null, IReadOnlyList<string>? Warnings = null)
+{
+    /// <summary>
+    /// The error contract (audit P16b), beside <see cref="Error"/>, which stays the engine's text for every reader that knows only it
+    /// (scripts, the MCP bridge, older windows): the refusal's stable code, what the user reads (no ids, no IFC class names;
+    /// <c>{name}</c> the first focus element's name and <c>{class}</c> <see cref="Class"/>, filled in by the window), the elements it
+    /// is about, and the technical detail. All absent for a refusal Lapin does not know the kind of.
+    /// </summary>
+    public string? Code { get; init; }
+    public string? UserMessage { get; init; }
+    public IReadOnlyList<string>? FocusIds { get; init; }
+    public string? Detail { get; init; }
+    public string? Class { get; init; }
+
+    /// <summary>A failed call's reply: <paramref name="text"/> as its error, with the contract's fields when the refusal carries them.</summary>
+    public static Reply Failed(JsonNode? id, Exception ex, string? text = null)
+    {
+        var error = text ?? ex.Message;
+        return ex is CommandException { Code: { } code } c
+            ? new Reply(id, null, error)
+            {
+                Code = code,
+                UserMessage = c.UserMessage ?? c.Message,
+                FocusIds = c.FocusIds.Count > 0 ? c.FocusIds : null,
+                Detail = c.Message,
+                Class = c.Class,
+            }
+            : new Reply(id, null, error);
+    }
+}
 
 /// <summary>What the engine pushes after anything that changed the document.</summary>
 public sealed record DiffEvent(string Event, Diff Data);
@@ -588,6 +617,8 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
     public Action<JsonObject>? Progress { get; set; }
 
     readonly object _progressLock = new();
+    // The reader of linked projects held apart (docs/plan-federation-chunks.md, S2), in this session's catalogue and product.
+    readonly bool _linkedReady = HotLinks.Install(session);
     string? _progressStage;
     long _progressAt;
 
@@ -691,8 +722,11 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
 
     readonly List<byte[]> _callerFrames = [];
 
+    /// <summary>The most bytes of meshes and render one frame carries (<see cref="Session.Parts(Diff, int, long)"/>, decision 3472).</summary>
+    public long PartBytes { get; init; } = Session.PartBytes;
+
     /// <summary>A diff as the parts the host pushes, one frame each.</summary>
-    public IReadOnlyList<Diff> Parts(Diff diff) => session.Parts(diff, PartSize);
+    public IReadOnlyList<Diff> Parts(Diff diff) => session.Parts(diff, PartSize, PartBytes);
 
     /// <summary>The frames due to the caller alone before the reply just handled (a big snapshot's parts but its last, which the reply carries); taken once.</summary>
     public IReadOnlyList<byte[]> TakeCallerFrames()
@@ -776,7 +810,7 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
         // null Value throws, an engine bug, logged below.
         catch (Exception ex) when (ex is ModelException or JsonException or IOException or UnauthorizedAccessException or FormatException or InvalidDataException)
         {
-            return (BinaryFrame.Encode(new Reply(id, null, ex.Message), ContractsOnly), null);
+            return (BinaryFrame.Encode(Reply.Failed(id, ex), ContractsOnly), null);
         }
         // A server out of reach (no network, a name that does not resolve, the browser's fetch refused) or a call that timed out.
         catch (Exception ex) when (ex is TaskCanceledException || Unreachable(ex))
@@ -799,6 +833,17 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
     public byte[] DiffFrame(Diff diff, string author) => author == History.Me ? DiffFrame(diff) : DiffFrame(diff with { State = session.StateFor(author) });
 
     /// <summary>
+    /// A diff's part as <paramref name="author"/> gets it, or null when it is too big for one frame (one element's render over what a
+    /// frame carries: the parts are <see cref="Session.PartBytes"/>, decision 3472), said on stderr rather than thrown, so the call
+    /// that made it is still answered.
+    /// </summary>
+    public byte[]? TryDiffFrame(Diff part, string author)
+    {
+        try { return DiffFrame(part, author); }
+        catch (InvalidDataException ex) { Console.Error.WriteLine($"[engine] a diff's part not sent: {ex.Message}"); return null; }
+    }
+
+    /// <summary>
     /// The largest file a reply carries as base64 (report #156): JSON takes a string of at most 166 666 666 characters, the
     /// base64 of 125 MB. A larger one is written to a path, or sent as binary in the frame (<see cref="FrameBytes"/>).
     /// </summary>
@@ -806,6 +851,9 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
 
     /// <summary>The most elements quantities.many answers in one call (the assistant asks in parts of 2000).</summary>
     public const int MaxQuantityIds = 5000;
+
+    /// <summary>The most steps one doc.undo or doc.redo takes (its count).</summary>
+    public const int MaxStepCount = 10_000;
 
     /// <summary>The library files a firm's folder may hold (docs/plan-user-extensibility.md §4.2), by extension.</summary>
     public static readonly string[] LibraryKinds = ["lapinsymbols", "lapintypes", "lapinstandards", "lapinrules", "lapinbarshapes", "lapinparams", "lapinmapping", "lapinfamily", "lapinpart", "lapinlib", "lapintitleblock", "lapinprofiles", "lapinprices", "lapinschedule", "lapinaliases", "lapinpanels", "pat", "lin"];
@@ -822,6 +870,9 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
         AtomicFile.Write(path, bytes);
         return new JsonObject { ["path"] = path, ["bytes"] = bytes.Length };
     }
+
+    /// <summary>The most memory <c>doc.undoLimit</c> lets the undo history hold, in MB (a terabyte: past it, no limit is meant).</summary>
+    public const double MaxUndoBudgetMb = 1 << 20;
 
     /// <summary>
     /// What a guest may call (null), else why not. A list of what is let
@@ -844,7 +895,8 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
         {
             // mesh.formats: which 3D formats this engine writes (docs/plan-render-bridge.md R4), a list of names and options, nothing of the host's.
             // project.exportSelection (WBLOCK, decision 1212): as the IFC export, its bytes only (a `path` is refused above); its suggested name is the host's (it names a folder).
-            case "session.info" or "session.memory" or "session.catalogue" or "mesh.formats" or "doc.snapshot" or "doc.query" or "quantities.of" or "quantities.many" or "view.caps" or "view.fine" or "pointcloud.tiles" or "pointcloud.splats"
+            // doc.history: the guest's own undo and redo steps by name (decision 3872); doc.undoLimit stays the host's.
+            case "session.info" or "session.memory" or "session.catalogue" or "mesh.formats" or "doc.snapshot" or "doc.nodes" or "doc.history" or "doc.query" or "quantities.of" or "quantities.many" or "view.caps" or "view.fine" or "pointcloud.tiles" or "pointcloud.splats"
                 or "project.versions" or "project.compareVersions"
                 or "export.pdf" or "export.dxf" or "export.publish" or "project.exportIfc" or "project.exportSelection" or "project.exportStep" or "project.exportMesh" or "project.exportSurvey" or "project.exportHtml" or "project.htmlPlan":
                 return null;
@@ -855,7 +907,8 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                 // Not a reader's: a site let in to read (docs/plan-web-connect.md) changes nothing.
                 if (!editor && role != ReaderRole && (string?)p["command"] is { } command && SiteCommands.Contains(command)) return null;
                 return editor ? null : "You joined to look: ask the host to let you edit.";
-            case "doc.undo" or "doc.redo" or "project.convertToNative":
+            // Adjust last operation (docs/plan-adjust-last.md): only the caller's own last step, which the session checks.
+            case "doc.undo" or "doc.redo" or "doc.amendLast" or "project.convertToNative":
                 return editor ? null : "You joined to look: ask the host to let you edit.";
             // A command tried on a copy (decision 1792): what the guest could run, for the halftone before the click; read only,
             // with its impact too (forum topic 404), under the same rule.
@@ -1044,6 +1097,20 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
         string FurnitureId() => (string?)p["id"] ?? throw new CommandException("Which furniture?");
         string PathParam() => HostFiles.Check((string?)p["path"] ?? throw new CommandException("The file's path is missing."));
         int Number() => p["number"] is JsonValue nv && nv.TryGetValue<int>(out var n) ? n : throw new CommandException("Which version?");
+        int StepCount() => p["count"] is JsonValue cv && cv.TryGetValue<int>(out var c) && c > 1 ? Math.Min(c, MaxStepCount) : 1;
+        JsonObject UndoHistory()
+        {
+            var max = p["max"] is JsonValue mv && mv.TryGetValue<int>(out var m) && m > 0 ? m : 100;
+            var undo = session.History.UndoStepsOf(session.Author);
+            var redo = session.History.RedoStepsOf(session.Author);
+            static JsonArray Steps(IReadOnlyList<Transaction> steps, int max) =>
+                [.. steps.Take(max).Select(t => (JsonNode)new JsonObject { ["label"] = t.Label, ["at"] = t.At.ToString("O") })];
+            return new JsonObject
+            {
+                ["undo"] = Steps(undo, max), ["redo"] = Steps(redo, max),
+                ["undoCount"] = undo.Count, ["redoCount"] = redo.Count, ["limit"] = session.History.Limit,
+            };
+        }
 
         switch (method)
         {
@@ -1058,10 +1125,20 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
             // textures it draws; the host's only (a guest is refused; not one of the host's own render.* calls, which are answered past the queue), never in the model or undo.
             case "mesh.realistic": return ((_render ?? throw new CommandException(Lapin.Platform.RenderLinks.BrowserRefused)).Realistic(p), null);
             case "doc.snapshot": return (session.Snapshot(), null);
+            // The entities and relationships alone, nothing built (lapinbim's model reads; docs/plan-boolean-cache.md).
+            case "doc.nodes": return (session.Nodes(), null);
             case "doc.execute":
             {
                 var command = (string?)p["command"] ?? throw new CommandException("The command is missing.");
-                var diff = session.Execute(command, p["args"] as JsonObject ?? [], out var result);
+                // A Lapin link held apart made native (docs/plan-federation-chunks.md, S2): its source imported under its seed, one step.
+                if (command == "link.convert" && session.Model.Get((string?)p["args"]?["id"] ?? "") is { Class: Links.Class } held && LinkedModels.IsSeparate(held))
+                {
+                    var source = LinkedModels.Of(held, session.Path) ?? throw new CommandException("This link's project cannot be found: choose it again before converting it.");
+                    var bytes = LinkedModels.BytesOf(held, session.Path) ?? throw new CommandException("This link's project cannot be read here: choose it again before converting it.");
+                    var converted = HotLinks.ConvertSeparate(session, held, bytes, out var convertedDiff);
+                    return (new JsonObject { ["converted"] = converted.Elements, ["hash"] = source.Hash }, convertedDiff);
+                }
+                var diff = session.Execute(command, CommandCatalogue.Coerce(session, command, p["args"] as JsonObject ?? []), out var result);
                 return (result?.DeepClone(), diff);
             }
             // A command tried before it is made (forum topic 421, decision 1792): what it would change, the model left as it is.
@@ -1069,19 +1146,54 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
             case "doc.preview":
             {
                 var command = (string?)p["command"] ?? throw new CommandException("The command is missing.");
-                var args = p["args"] as JsonObject ?? [];
+                var args = CommandCatalogue.Coerce(session, command, p["args"] as JsonObject ?? []);
                 return (p["impact"] is JsonValue iv && iv.TryGetValue<bool>(out var impact) && impact ? session.PreviewImpact(command, args) : session.Preview(command, args), null);
             }
             // A step held open by a script's run (docs/plan-python-scripting.md §8): its commands one undo step, the connection's own;
             // the host's alone (a guest is refused by AllowedRemote), rolled back by the host when the connection is lost.
             // A begin inside the connection's own open step joins it ({joined: true}): only the outermost commit or rollback ends it.
+            // A notebook cell's run (docs/plan-python-notebook-2.md §1.3): {label, outputs: {source, cell | cells, mode?, keep?}} also
+            // replaces what the cells' last runs made, inside the step (its diff: what was deleted and put back); doc.cell {cell}
+            // marks where the next cell of a Run all begins.
+            case "doc.begin" when p["outputs"] is JsonObject outputs:
+            {
+                var begun = session.BeginCells((string?)p["label"] ?? "Script", outputs, out var cleared);
+                return (begun, cleared);
+            }
             case "doc.begin": return (new JsonObject { ["joined"] = session.Begin((string?)p["label"] ?? "Script") }, null);
+            case "doc.cell": session.MarkCell((string?)p["cell"]); return (new JsonObject { ["cell"] = (string?)p["cell"] }, null);
             case "doc.commit": return (null, session.Commit());
             case "doc.rollback": return (null, session.Rollback());
-            case "doc.undo": return (null, session.Undo(session.Author));
-            case "doc.redo": return (null, session.Redo(session.Author));
+            // Adjust last operation (docs/plan-adjust-last.md, decision 4801): {args: {name: value}} the caller's last step done again with
+            // those of its values (the state's `adjust` names them) in its place, one undo step still, its new elements keeping their ids.
+            case "doc.amendLast":
+            {
+                var diff = session.AmendLast(p["args"] as JsonObject ?? throw new CommandException("Which values: {args: {name: value}}."), out var result);
+                return (result?.DeepClone(), diff);
+            }
+            // {count}: that many steps in one go (the Undo and Redo lists, forum topic 555, decision 3872); none, one, as always.
+            case "doc.undo": return (null, session.Undo(session.Author, StepCount()));
+            case "doc.redo": return (null, session.Redo(session.Author, StepCount()));
+            // The caller's own undo and redo steps by name, most recent first ({max}, default 100): {undo: [{label, at}], redo, undoCount, redoCount, limit}.
+            case "doc.history": return (UndoHistory(), null);
+            // How many steps undo keeps (Preferences → General → Undo; 0: every one, the default): {limit} sets it; and the memory
+            // they may hold, {budgetMb} (decision 4347: 64 MB by default, 0 for no limit); the host's alone. Both are answered.
+            case "doc.undoLimit":
+            {
+                var limit = 0;
+                if (p["limit"] is JsonValue lv && !(lv.TryGetValue<int>(out limit) && limit >= 0)) throw new CommandException("The limit is a whole number of steps, 0 for none.");
+                var budget = Json.Number(p["budgetMb"]);
+                if (p["budgetMb"] != null && !(budget is { } b && b >= 0 && b <= MaxUndoBudgetMb && !double.IsNaN(b)))
+                    throw new CommandException($"The undo history's memory is a number of megabytes up to {MaxUndoBudgetMb}, 0 for no limit.");
+                if (p["limit"] is JsonValue) session.History.Limit = limit;
+                if (budget is { } megabytes) session.History.ByteBudget = (long)Math.Round(megabytes * (1 << 20));
+                return (new JsonObject { ["limit"] = session.History.Limit, ["budgetMb"] = session.History.ByteBudget / (double)(1 << 20) }, null);
+            }
             case "doc.query":
-                return (session.Query((string?)p["name"] ?? throw new CommandException("The query is missing."), p["args"] as JsonObject ?? [])?.DeepClone(), null);
+            {
+                var name = (string?)p["name"] ?? throw new CommandException("The query is missing.");
+                return (session.Query(name, CommandCatalogue.Coerce(session, name, p["args"] as JsonObject ?? [], query: true))?.DeepClone(), null);
+            }
             case "view.caps": return (session.Caps(ClipPlanes(p["planes"]), drawing: (string?)p["style"] == "drawing", scale: Json.Number(p["scale"]) is { } sc && sc > 0 ? sc : 50, layers: ViewStyles.LayersOf(p["layers"]), fine: p["fine"] is JsonValue fv && fv.TryGetValue<bool>(out var fb) && fb,
                 maquette: p["maquette"] is JsonValue mv && mv.TryGetValue<bool>(out var mb) && mb), null);
             // What a 3D view at LOD 400 draws finer than the render (decision 415): {id, ids}; no ids, every such element.
@@ -1378,8 +1490,11 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                 var options = IfcExportOptions.From(session, p);
                 if ((string?)p["path"] is { Length: > 0 } ifcPath) return (IfcExport.Write(session, RefuseOverRead(HostFiles.Check(ifcPath)), options).ToJson(), null);
                 // The file made once, of its size: a hall of 33 bays is 150 MB of IFC (report #156).
-                var (ifc, _) = IfcExport.Bytes(session, "project.ifc", options);
-                return (Deliver(ifc, "project.ifc"), null);
+                var (ifc, result) = IfcExport.Bytes(session, "project.ifc", options);
+                var delivered = Deliver(ifc, "project.ifc");
+                // What the person exporting must see before handing the file on, as the desktop's reply says it (a browser has no log to read the notes in).
+                if (result.ToJson()["warnings"] is { } warnings) delivered["warnings"] = warnings.DeepClone();
+                return (delivered, null);
             }
             case "project.exportSelection":
             {
@@ -1493,6 +1608,7 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                 return (delivered, null);
             }
             case "project.exportMesh": return ExportMesh(p, Deliver);
+            case "project.blenderSync": return BlenderSyncExport(p);
             // IDS 1.0 (docs/ids.md): the project's .ids files added, read, run over the model, the results, remarks and the report (EngineDispatcher.Ids.cs).
             case "ids.add" or "ids.read" or "ids.run" or "ids.results" or "ids.makeRemarks" or "ids.report": return IdsCall(method, p, Deliver);
             // Lapin for the browser (decision 482): the project as one .html, a viewer and the package; what its dialog shows first.
@@ -1653,8 +1769,15 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                 ReportProgress("Reading the project", 0, 0);
                 var (bytes, name, path, _) = IfcBytes(p);
                 // Its height (forum topic 394, decision 1221): its altitude kept unless asked otherwise (`elevation: "fixed"` with `z`).
-                var r = HotLinks.Link(session, bytes, name, path, new HotLinks.Placing(Json.Number(p["x"]) ?? 0, Json.Number(p["y"]) ?? 0, Json.Number(p["rotation"]) ?? 0, (bool?)p["mirror"] ?? false,
-                    Json.Number(p["z"]) ?? 0, HotLinks.Placing.ModeOf((string?)p["elevation"]) ?? (p["z"] != null ? HotLinks.Placing.Fixed : HotLinks.Placing.Absolute)), out var linked);
+                var placing = new HotLinks.Placing(Json.Number(p["x"]) ?? 0, Json.Number(p["y"]) ?? 0, Json.Number(p["rotation"]) ?? 0, (bool?)p["mirror"] ?? false,
+                    Json.Number(p["z"]) ?? 0, HotLinks.Placing.ModeOf((string?)p["elevation"]) ?? (p["z"] != null ? HotLinks.Placing.Fixed : HotLinks.Placing.Absolute));
+                // Held apart, never in the project's entities or undo (docs/plan-federation-chunks.md, S2; decision 4376): asked for until S2c.
+                if ((bool?)p["separate"] == true)
+                {
+                    var held = HotLinks.LinkSeparate(session, bytes, name, path, placing, out var heldDiff);
+                    return (held, heldDiff);
+                }
+                var r = HotLinks.Link(session, bytes, name, path, placing, out var linked);
                 return (r.ToJson(), linked);
             }
             case "library.projectTypes":
@@ -1685,6 +1808,11 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                     var from = (string?)p["data"] is { } data ? Convert.FromBase64String(data)
                         : link.Str("path") is { } known && File.Exists(HostFiles.Check(known)) ? File.ReadAllBytes(known)
                         : throw new CommandException("This link's file cannot be read here: choose it again.");
+                    if (LinkedModels.IsSeparate(link))
+                    {
+                        var heldAgain = HotLinks.LinkSeparate(session, from, link.Str("file") ?? link.Name, link.Str("path"), place, out var heldDiff, link.Id);
+                        return (heldAgain, heldDiff);
+                    }
                     var moved = HotLinks.Link(session, from, link.Str("file") ?? link.Name, link.Str("path"), place, out var movedDiff, link.Id);
                     return (moved.ToJson(), movedDiff);
                 }
@@ -1697,6 +1825,11 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                     if (link.Str("viewId") is { } v) args["viewId"] = v;
                     var d = session.Execute("drafting.importDxf", args, out var dr);
                     return (dr, d);
+                }
+                if (link.Str("kind") == HotLinks.Kind && LinkedModels.IsSeparate(link))
+                {
+                    var heldAgain = HotLinks.LinkSeparate(session, File.ReadAllBytes(path), Path.GetFileName(path), path, HotLinks.Placing.Of(link.Attrs["options"] as JsonObject), out var heldDiff, link.Id);
+                    return (heldAgain, heldDiff);
                 }
                 if (link.Str("kind") == HotLinks.Kind)
                 {
@@ -1712,14 +1845,15 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
                 var ids = p["sheets"] is JsonArray arr ? arr.Select(x => (string?)x).OfType<string>().ToList() : null;
                 var sheets = session.Model.OfClass(Sheets.Class).Where(s => ids == null || ids.Contains(s.Id)).ToList();
                 if (sheets.Count == 0) throw new CommandException("There is no sheet to print.");
-                return (Deliver(Sheets.Pdf(session.Reader, sheets), "sheets.pdf"), null);
+                // {colorMode}: the print colours over each sheet's own (forum topic 611); none: as each sheet says.
+                return (Deliver(Sheets.Pdf(session.Reader, sheets, colour: Sheets.ColourArg(p[Sheets.ColourKey])), "sheets.pdf"), null);
             }
             case "export.dxf":
             {
                 var id = (string?)p["id"] ?? throw new CommandException("Which sheet or view?");
                 // A profile (forum topic 361, decision 1512): its layer map, colours, hatches and metadata; none: the classic DXF.
                 var profile = (string?)p["profile"];
-                var bytes = session.Model.Get(id) is { Class: Sheets.Class } sheet ? Sheets.Dxf(session.Reader, sheet, profile: profile)
+                var bytes = session.Model.Get(id) is { Class: Sheets.Class } sheet ? Sheets.Dxf(session.Reader, sheet, profile: profile, colour: Sheets.ColourArg(p[Sheets.ColourKey]))
                     : Views.Find(session.Model, id) is { } view ? Views.Dxf(session.Reader, view, (string?)p["coords"] ?? "internal", profile)
                     : throw new CommandException("There is no such sheet or view.");
                 return (Deliver(bytes, "drawing.dxf"), null);
@@ -1828,6 +1962,12 @@ public sealed partial class EngineDispatcher(Session session, ProjectFiles files
             // The project's history and its remote (docs/spec-lapin-remote.md, decision 793): EngineDispatcher.Remote.cs.
             // Awaited by HandleAsync before it gets here; a caller of the synchronous Handle (the desktop's tests, a script) waits for it.
             case var _ when IsRemoteCall(method): return RemoteCall(method, p).GetAwaiter().GetResult();
+            // Extensions are the desktop host's own calls (EngineHub), answered before they reach a dispatcher: one that gets here runs
+            // where there are none, the browser's engine (decision 3512: nothing installed from a file there, nor from the store).
+            case var _ when method.StartsWith("extensions.", StringComparison.Ordinal):
+                throw new CommandException(method is "extensions.installLocal" or "extensions.inspectLocal"
+                    ? "Extensions are installed from a file in the desktop app only."
+                    : "Extension modules are installed in the desktop app only.");
             default: throw new CommandException($"Unknown method „{method}”.");
         }
     }

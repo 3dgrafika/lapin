@@ -114,6 +114,7 @@ public sealed class RenderLinkWriter(Session session) : IRenderLinkWriter
     public string? FormatProblem(string target, string format)
     {
         if (target == "d5" && format != "fbx") return "D5 Render reads FBX: a link to D5 writes .fbx.";
+        if (target == "godot" && format is not ("glb" or "gltf")) return "Godot reads glTF: a link to Godot writes .glb.";
         if (format is "glb" or "gltf") return null;
         var registered = MeshFormats.IsBuiltIn(format) ? null : MeshFormats.Registered(session.Catalog, format);
         if (registered == null)
@@ -302,6 +303,9 @@ public sealed class RenderLinkWriter(Session session) : IRenderLinkWriter
         next.Quick = quick;
         try
         {
+            // A link admitted before a format id became built in (stl, 3mf) is refused, not written with the new built-in
+            // writer in place of the extension's the link was made for.
+            if (FormatProblem(link.Target, link.Format) is { } refused) throw new CommandException(refused);
             var (bytes, result) = MeshExport.Write(session, options, scene => Shape(scene, link, before, next));
             return new Prepared(link, bytes, before.Copy(), next, result.Notes);
         }
@@ -404,6 +408,13 @@ public sealed class RenderLinkWriter(Session session) : IRenderLinkWriter
                     next.Ticks = info.LastWriteTimeUtc.Ticks;
                     next.WrittenAt = next.At;
                     next.State = "written";
+                    // A link to Godot: Lapin's viewer project beside the file, said once, when it is made.
+                    if (link.Target == "godot")
+                    {
+                        try { if (GodotViewer.Ensure(link.Path)) next.Notes = [.. next.Notes, GodotViewer.Note(link.Path)]; }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        { next.Notes = [.. next.Notes, $"The file is written, but Lapin's viewer for Godot beside it is not ({ex.Message})."]; }
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
                 {

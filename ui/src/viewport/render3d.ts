@@ -147,6 +147,13 @@ export function nightOf(altitude: number | null): number {
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * How much of the day's sky light is left at a night (0 day, 1 night) under its exposure's gain: all of it by day, at night a
+ * moonless glow (its own radiance falls, the opened exposure brings it up). The sky's light takes it, and so does what stands
+ * for the surroundings outside the rooms (the soft room glossy faces reflect, probes3d.ts): at full strength it would glow.
+ */
+export const skyLightShare = (night: number, gain: number): number => (1 - night) + (night * 0.15) / gain;
+
 /** The automatic exposure's gain over the day's: 1 by day, NIGHT_GAIN at night (about nine and a half stops, a room under lamps instead of the sun), in stops between. */
 export const NIGHT_GAIN = 768;
 export const exposureGain = (night: number): number => Math.pow(NIGHT_GAIN, Math.min(1, Math.max(0, night)));
@@ -194,8 +201,31 @@ function occlusion(scene: THREE.Scene, camera: THREE.Camera, w: number, h: numbe
   const pass = new GTAOPass(scene, camera, w, h);
   const p = pass as unknown as Record<string, unknown> & { _visibilityCache: THREE.Object3D[] };
   const name = typeof p._overrideVisibility === 'function' ? '_overrideVisibility' : 'overrideVisibility';
-  p[name] = () => hideFromOcclusion(scene, p._visibilityCache);
+  const back = typeof p._restoreVisibility === 'function' ? '_restoreVisibility' : 'restoreVisibility';
+  const restore = (p[back] as () => void).bind(pass);
+  const ordered: Ordered = [];
+  p[name] = () => hideFromOcclusion(scene, p._visibilityCache, ordered);
+  p[back] = () => { restore(); restoreOrder(ordered); };
   return pass;
+}
+
+/** The groups of instanced draws given a later order for the occlusion's normals, with the order each had. */
+export type Ordered = [THREE.Object3D, number][];
+
+/**
+ * The order the occlusion's normals draw the instanced draws in: after everything else (orbiting, step 4). The pass draws the
+ * scene with one material in place of each object's, and three sorts what it draws by the objects' own materials: instanced
+ * and plain draws came one after the other, and at each change three looked that one material's program up again (an
+ * instanced and a plain one) and switched to it, hundreds of times a frame on the stress tower. A group of instances
+ * (`userData.instances`, mergedInstances.ts) sorts its draws by its own render order first (three's group order), so given a
+ * later one for this pass only, the plain draws come first and the instanced ones after: two programs, one change.
+ */
+export const INSTANCED_AO_ORDER = 1;
+
+/** The groups' orders as they were before the occlusion's normals. */
+export function restoreOrder(ordered: Ordered): void {
+  for (const [o, order] of ordered) o.renderOrder = order;
+  ordered.length = 0;
 }
 
 /**
@@ -204,9 +234,10 @@ function occlusion(scene: THREE.Scene, camera: THREE.Camera, w: number, h: numbe
  * Only what is drawn is looked at: a hidden object's subtree is passed by. three's own and the wrapper before it went over the
  * whole scene, twice a frame: a tower of 16,000 elements and 60,000 meshes and line sets spent 27 ms of every frame there in
  * the Diagram, Medium and Realistic displays (forum topic 391), though the merged elements are hidden for the frame
- * (MergedLayer.begin) and only their batches are drawn.
+ * (MergedLayer.begin) and only their batches are drawn. `ordered`: the groups of instanced draws met on the way are given
+ * INSTANCED_AO_ORDER (their orders before kept there, put back by restoreOrder).
  */
-export function hideFromOcclusion(scene: THREE.Object3D, hidden: THREE.Object3D[]): void {
+export function hideFromOcclusion(scene: THREE.Object3D, hidden: THREE.Object3D[], ordered?: Ordered): void {
   const through = (x: THREE.Material) => x.transparent || ((x as THREE.MeshPhysicalMaterial).transmission ?? 0) > 0;
   const stack: THREE.Object3D[] = [scene];
   while (stack.length) {
@@ -218,6 +249,8 @@ export function hideFromOcclusion(scene: THREE.Object3D, hidden: THREE.Object3D[
       const m = x.material;
       if (o.userData.noAo || (Array.isArray(m) ? m.every(through) : through(m))) { o.visible = false; hidden.push(o); continue; }
     }
+    // A group of instanced draws: drawn after the plain ones (INSTANCED_AO_ORDER).
+    if (ordered && o.userData.instances && (o as THREE.Group).isGroup && o.renderOrder !== INSTANCED_AO_ORDER) { ordered.push([o, o.renderOrder]); o.renderOrder = INSTANCED_AO_ORDER; }
     const k = o.children;
     for (let i = 0; i < k.length; i++) stack.push(k[i]);
   }
@@ -302,13 +335,21 @@ export class Realism {
   /** What a moving frame leaves out (dynamicResolution.ts MOVING_EFFECTS, decision 2347): none when still. */
   private moving: { ao: boolean; glow: boolean } = { ao: true, glow: true };
 
-  /** The effects of the frames to come while the camera moves; all of them (`{ ao: true, glow: true }`) when it is still. */
-  setMovingEffects(fx: { ao: boolean; glow: boolean }): void {
-    if (fx.ao === this.moving.ao && fx.glow === this.moving.glow) return;
-    this.moving = { ao: fx.ao, glow: fx.glow };
-    this.applyOcclusion();
-    this.applyGlow();
+  /**
+   * The effects of the frames to come while the camera moves; all of them (`{ ao: true, glow: true }`) when it is still. True
+   * when such a frame is not the still one's picture (an effect this display draws is left out): the still frame is then owed.
+   */
+  setMovingEffects(fx: { ao: boolean; glow: boolean }): boolean {
+    if (fx.ao !== this.moving.ao || fx.glow !== this.moving.glow) {
+      this.moving = { ao: fx.ao, glow: fx.glow };
+      this.applyOcclusion();
+      this.applyGlow();
+    }
+    return (!!this.occlusion && this.spec.ao && !fx.ao) || (this.glowWanted() && !fx.glow);
   }
+
+  /** Whether this display draws the glow when still: the medium and realistic views, when the viewer keeps it. */
+  private glowWanted(): boolean { return !!this.glow && (this.profile === 'medium' || this.profile === 'realistic') && useLiveLight.getState().glow; }
 
   private applyOcclusion(): void {
     if (this.occlusion) this.occlusion.enabled = this.spec.ao && this.moving.ao;
@@ -316,7 +357,7 @@ export class Realism {
 
   /** The glow on or off: the medium and realistic views, when the viewer keeps it (View → Display quality). */
   applyGlow(): void {
-    if (this.glow) this.glow.enabled = (this.profile === 'medium' || this.profile === 'realistic') && useLiveLight.getState().glow && this.moving.glow;
+    if (this.glow) this.glow.enabled = this.glowWanted() && this.moving.glow;
   }
 
   /** How far into the night it is (nightOf): the exposure opens, the sky and its light fade, the stars come out. */
@@ -395,7 +436,7 @@ export class Realism {
     }
     this.scene.environment = this.env.texture;
     // At night the sky's light fades with it to a moonless glow (its own radiance falls too, the exposure brings it up).
-    this.scene.environmentIntensity = spec.skyLight * ((1 - this.night) + (this.night * 0.15) / this.gain);
+    this.scene.environmentIntensity = spec.skyLight * skyLightShare(this.night, this.gain);
   }
 
   private build(): void {
@@ -423,6 +464,10 @@ export class Realism {
     this.balance.enabled = false;
     composer.addPass(this.balance);
     composer.addPass(new OutputPass());
+    // The scene is drawn (with its 4 samples) into one of the composer's two targets only: the other is written by full-screen passes,
+    // so it keeps no samples and no depth (a third of the composer's memory: decision 3977). See render().
+    composer.renderTarget1.samples = 0;
+    composer.renderTarget1.depthBuffer = false;
     this.composer = composer;
     this.applyGlow();
     this.resize(w, h);
@@ -469,6 +514,10 @@ export class Realism {
     const scene = this.scene, auto = scene.matrixWorldAutoUpdate;
     if (auto) scene.updateMatrixWorld();
     scene.matrixWorldAutoUpdate = false;
+    // The scene always goes into the target that has the samples (renderTarget2, the composer's first read buffer): the passes
+    // swap the two each frame, an odd number of times when the white balance is on, so they are put back before each.
+    this.composer.readBuffer = this.composer.renderTarget2;
+    this.composer.writeBuffer = this.composer.renderTarget1;
     try { this.composer.render(); } finally { scene.matrixWorldAutoUpdate = auto; }
   }
 

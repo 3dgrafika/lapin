@@ -12,8 +12,7 @@ namespace Lapin.Drafting.Cad;
 ///
 /// <para><c>drafting.editTitleBlock {id}</c> opens a project title block's board (Lapin's own stay as they are; opened again, the
 /// same board); <c>drafting.setTitleBlockBoard</c> changes the fields beside it (name, the box's width and height, its corner, the
-/// frame, where the revision table goes); <c>drafting.titleBlockBoard</c> answers the template as Finish would write it;
-/// <c>drafting.finishTitleBlock</c> writes it through <c>titleBlock.update</c> (one undo step; unchanged, the title block stays as
+/// frame, where the revision table goes); <c>drafting.finishTitleBlock</c> writes it through <c>titleBlock.update</c> (one undo step; unchanged, the title block stays as
 /// it was, byte for byte); <c>drafting.cancelTitleBlock</c> drops the board.</para>
 /// </summary>
 public static class TitleBlockBoards
@@ -38,7 +37,7 @@ public static class TitleBlockBoards
         if (ItemBoards.Find(m, Key, o => (string?)o["id"] == id) is { } open) return new JsonObject { ["viewId"] = open.Id };
         var of = new JsonObject { ["id"] = id, ["name"] = e.Name, ["template"] = t.ToJson() };
         var view = ItemBoards.NewView(ctx, $"Title block: {e.Name}", Key, of, Guides(t));
-        ItemBoards.Lay(ctx, view, t.Items);
+        ItemBoards.Lay(ctx, view, t.Items, boxes: true);
         return new JsonObject { ["viewId"] = view.Id };
     }
 
@@ -46,7 +45,7 @@ public static class TitleBlockBoards
     public static (TitleBlockTemplate Template, string Name) Read(IModelView m, Entity view, JsonObject of)
     {
         var was = TitleBlockTemplate.From(of["template"]) ?? new TitleBlockTemplate(180, 50, "bottomRight", new TitleBlockFrame(), "above", []);
-        var c = ItemBoards.Collect(m, view, was.Items, curves: false, "A title block");
+        var c = ItemBoards.Collect(m, view, was.Items, curves: false, "A title block", boxes: true);
         var items = c.Items;
         if (c.Fresh.Count > 0) foreach (var it in ItemBoards.Fresh(m, view, c.Fresh, curves: false).Items) items.Add(it?.DeepClone());
         foreach (var it in ItemBoards.FreshImages(c.Images)) items.Add((JsonNode)it);
@@ -101,12 +100,5 @@ public static class TitleBlockBoards
         r.Command("drafting.finishTitleBlock", "Finish title block", Finish);
         r.Command("drafting.cancelTitleBlock", "Cancel title block", (ctx, a) => { ItemBoards.Drop(ctx, ItemBoards.Board(ctx.Model, a, Key, What).View); return null; });
         r.Command("drafting.setTitleBlockBoard", "Title block fields", Set);
-        // {viewId} → {id, name, template}: the board's title block as Finish would write it (an error when it would refuse).
-        r.Query("drafting.titleBlockBoard", (q, a) =>
-        {
-            var (view, of) = ItemBoards.Board(q.Model, a, Key, What);
-            var (t, name) = Read(q.Model, view, of);
-            return new JsonObject { ["id"] = (string?)of["id"], ["name"] = name, ["template"] = t.ToJson() };
-        });
     }
 }

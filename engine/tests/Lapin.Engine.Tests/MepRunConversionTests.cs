@@ -129,6 +129,14 @@ public class MepRunConversionTests : IDisposable
             return Gid("system/" + name);
         }
 
+        /// <summary>An IfcDistributionCircuit of the members given (decision 3700), its system aggregating it.</summary>
+        public string Circuit(string name, string predefined, string system, params string[] members)
+        {
+            var c = Add($"IFCDISTRIBUTIONCIRCUIT('{Gid("circuit/" + name)}',$,'{name}',$,$,$,.{predefined}.)");
+            Add($"IFCRELASSIGNSTOGROUP('{Gid("assign-circuit/" + name)}',$,$,$,({string.Join(",", members.Select(m => "#" + _entity[m]))}),$,#{c})");
+            return Gid("circuit/" + name);
+        }
+
         public void Pset(string element, string set, string prop, string value)
         {
             var v = Add($"IFCPROPERTYSINGLEVALUE('{prop}',$,IFCLABEL('{value}'),$)");
@@ -289,6 +297,14 @@ public class MepRunConversionTests : IDisposable
         Assert.Equal(0.2, main.Num("size"), 6);
         Assert.Equal("SN-42", (string)main.Attrs["properties"]!["Pset_ManufacturerOccurrence"]!["SerialNumber"]!);
         Assert.Equal(f.Storey, Spatial.StoreyOf(f.Model, main.Id)!.Id);
+        // Bare as its file's body (decision 3710): no insulation of its own, whatever its system's; a project converted before
+        // runs had insulation gets the same 0 as it opens.
+        Assert.Equal(0, main.Num("insulation"), 6);
+        Assert.Equal(0, Runs.SettingOf(f.Model, main).Insulation, 6);
+        var older = main.CloneAttrs();
+        older.Remove("insulation");
+        var (upgraded, _) = new ConvertedRunsInsulationUpgrade().Upgrade([main.With(attrs: older)], []);
+        Assert.Equal(0, upgraded.Single().Num("insulation"), 6);
         // Its system: a native one with the file's GlobalId and name, supply air; the drain's the waste system, drainage.
         var system = f.Model.Get(ids["system"])!;
         Assert.Equal(Systems.Class, system.Class);
@@ -383,5 +399,36 @@ public class MepRunConversionTests : IDisposable
     {
         public bool Equals(double a, double b) => Math.Abs(a - b) <= eps;
         public int GetHashCode(double v) => 0;
+    }
+
+    [Fact]
+    public void A_cable_converted_keeps_the_circuits_its_file_assigns_it_to_with_their_globalids()
+    {
+        // Decision 3700: two cables in one electrical system, the first carrying a lighting and a power circuit, the second the power one.
+        var x = new Ductwork();
+        var a = x.Round("IFCCABLESEGMENT", "W1", new(0, 0, 4.0), new(4, 0, 4.0), 0.02);
+        var b = x.Round("IFCCABLESEGMENT", "W2", new(4, 0, 4.0), new(8, 0, 4.0), 0.02);
+        var system = x.System("Kitchen", "ELECTRICAL", "W1", "W2");
+        var lights = x.Circuit("Kitchen lights", "LIGHTING", "Kitchen", "W1");
+        var oven = x.Circuit("Oven", "ELECTRICAL", "Kitchen", "W1", "W2");
+        var path = x.Bytes(_dir);
+        var f = new MepFixture();
+        IfcImport.Run(f.Session, path, new IfcImportOptions(), out _);
+        var r = f.Run("mep.convertToRuns", new JsonObject())!;
+        Assert.Equal(2, (int)r["count"]!);
+        var rec = f.Model.Get(lights)!;
+        Assert.Equal(Circuits.Class, rec.Class);
+        Assert.Equal("Kitchen lights", rec.Name);
+        Assert.Equal(ElectricalCalc.Lighting, rec.Str("use"));
+        Assert.Equal(system, rec.Str("systemId"));
+        Assert.Equal("Oven", f.Model.Get(oven)!.Name);
+        Assert.Equal(new[] { lights, oven }.Order(StringComparer.Ordinal), Circuits.Listed(f.Model.Get(a)!).Order(StringComparer.Ordinal));
+        Assert.Equal([oven], Circuits.Listed(f.Model.Get(b)!));
+        // Written back: the same GlobalIds.
+        var ms = new MemoryStream();
+        IfcExport.Write(f.Session, ms, "cables.ifc");
+        var ids = StepFile.Read(ms.ToArray()).OfType("IFCDISTRIBUTIONCIRCUIT").Select(c => StepFile.Decode((string)c[0]!)).ToList();
+        Assert.Contains(lights, ids);
+        Assert.Contains(oven, ids);
     }
 }

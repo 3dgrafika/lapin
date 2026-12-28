@@ -44,6 +44,8 @@ public static class IfcPredefinedTypes
         ["IfcBuildingElementPart"] = ["INSULATION", "PRECASTPANEL"],
         ["IfcPipeSegment"] = ["CULVERT", "FLEXIBLESEGMENT", "RIGIDSEGMENT", "GUTTER", "SPOOL"],
         ["IfcDiscreteAccessory"] = ["ANCHORPLATE", "BRACKET", "SHOE"],
+        // Prestressing tendons (decision 3406): IfcTendonTypeEnum, the same in IFC 4.3; written as IfcTendon, not a proxy.
+        ["IfcTendon"] = ["BAR", "COATED", "STRAND", "WIRE"],
         // A steel connection's fasteners (decision 273): bolts and anchors, welds.
         ["IfcMechanicalFastener"] = ["ANCHORBOLT", "BOLT", "DOWEL", "NAIL", "NAILPLATE", "RIVET", "SCREW", "SHEARCONNECTOR", "STAPLE", "STUDSHEARCONNECTOR"],
         ["IfcFastener"] = ["GLUE", "MORTAR", "WELD"],
@@ -85,6 +87,27 @@ public static class IfcPredefinedTypes
         // Room separation lines (forum topic 80): IFC4's IfcVirtualElement has no PredefinedType.
         [RoomDividers.Class] = null,
         ["IfcSwitchingDevice"] = ["CONTACTOR", "DIMMERSWITCH", "EMERGENCYSTOP", "KEYPAD", "MOMENTARYSWITCH", "SELECTORSWITCH", "STARTER", "SWITCHDISCONNECTOR", "TOGGLESWITCH"],
+        // The electrical classes an MEP node may be written as (forum topic 451, Mike's point 1; IfcReclass): IFC4's enumerations, checked
+        // value by value against IFC4 ADD2 TC1 on 18.12.2026 (the …TypeEnum pages under
+        // https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcelectricaldomain/lexical/, e.g. ifcprotectivedevicetypeenum.htm,
+        // and schema/ifcbuildingcontrolsdomain/lexical/ for the actuator, controller and flow instrument; and their EXPRESS,
+        // https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/EXPRESS/IFC4.exp), as every MEP class in this table.
+        ["IfcProtectiveDevice"] = ["CIRCUITBREAKER", "EARTHLEAKAGECIRCUITBREAKER", "EARTHINGSWITCH", "FUSEDISCONNECTOR", "RESIDUALCURRENTCIRCUITBREAKER", "RESIDUALCURRENTSWITCH", "VARISTOR"],
+        ["IfcProtectiveDeviceTrippingUnit"] = ["ELECTRONIC", "ELECTROMAGNETIC", "RESIDUALCURRENT", "THERMAL"],
+        ["IfcElectricAppliance"] = ["DISHWASHER", "ELECTRICCOOKER", "FREESTANDINGELECTRICHEATER", "FREESTANDINGFAN", "FREESTANDINGWATERHEATER", "FREESTANDINGWATERCOOLER", "FREEZER",
+            "FRIDGE_FREEZER", "HANDDRYER", "KITCHENMACHINE", "MICROWAVE", "PHOTOCOPIER", "REFRIGERATOR", "TUMBLEDRYER", "VENDINGMACHINE", "WASHINGMACHINE"],
+        ["IfcCableFitting"] = ["CONNECTOR", "ENTRY", "EXIT", "JUNCTION", "TRANSITION"],
+        ["IfcLamp"] = ["COMPACTFLUORESCENT", "FLUORESCENT", "HALOGEN", "HIGHPRESSUREMERCURY", "HIGHPRESSURESODIUM", "LED", "METALHALIDE", "OLED", "TUNGSTENFILAMENT"],
+        ["IfcCommunicationsAppliance"] = ["ANTENNA", "COMPUTER", "FAX", "GATEWAY", "MODEM", "NETWORKAPPLIANCE", "NETWORKBRIDGE", "NETWORKHUB", "PRINTER", "REPEATER", "ROUTER", "SCANNER"],
+        ["IfcAudioVisualAppliance"] = ["AMPLIFIER", "CAMERA", "DISPLAY", "MICROPHONE", "PLAYER", "PROJECTOR", "RECEIVER", "SPEAKER", "SWITCHER", "TELEPHONE", "TUNER"],
+        ["IfcElectricFlowStorageDevice"] = ["BATTERY", "CAPACITORBANK", "HARMONICFILTER", "INDUCTORBANK", "UPS"],
+        ["IfcElectricTimeControl"] = ["TIMECLOCK", "TIMEDELAY", "RELAY"],
+        ["IfcTransformer"] = ["CURRENT", "FREQUENCY", "INVERTER", "RECTIFIER", "VOLTAGE"],
+        ["IfcElectricMotor"] = ["DC", "INDUCTION", "POLYPHASE", "RELUCTANCESYNCHRONOUS", "SYNCHRONOUS"],
+        ["IfcElectricGenerator"] = ["CHP", "ENGINEGENERATOR", "STANDALONE"],
+        ["IfcActuator"] = ["ELECTRICACTUATOR", "HANDOPERATEDACTUATOR", "HYDRAULICACTUATOR", "PNEUMATICACTUATOR", "THERMOSTATICACTUATOR"],
+        ["IfcController"] = ["FLOATING", "PROGRAMMABLE", "PROPORTIONAL", "MULTIPOSITION", "TWOPOSITION"],
+        ["IfcFlowInstrument"] = ["PRESSUREGAUGE", "THERMOMETER", "AMMETER", "FREQUENCYMETER", "POWERFACTORMETER", "PHASEANGLEMETER", "VOLTMETER_PEAK", "VOLTMETER_RMS"],
     };
 
     /// <summary>What IFC 4.3 adds: the railway's classes, and predefined types IFC4 lacks (a platform slab, a track panel).</summary>
@@ -110,10 +133,18 @@ public static class IfcPredefinedTypes
         [IfcClass.Wall] = ["ELEMENTEDWALL", "MOVABLE", "PARAPET", "PARTITIONING", "PLUMBINGWALL", "POLYGONAL", "RETAININGWALL", "SHEAR", "SOLIDWALL", "STANDARD", "WAVEWALL"],
         ["IfcRailing"] = ["BALUSTRADE", "FENCE", "GUARDRAIL", "HANDRAIL"],
         ["IfcBearing"] = ["CYLINDRICAL", "DISK", "ELASTOMERIC", "GUIDE", "POT", "ROCKER", "ROLLER", "SPHERICAL"],
+        // A bridge's and a railway's accessories (decision 3406): IFC 4.3 ADD2's IfcDiscreteAccessoryTypeEnum (an expansion joint's device,
+        // a rail pad), IFC4's three among them; IFC4 writes the others USERDEFINED, named by the element's object type.
+        ["IfcDiscreteAccessory"] = ["ANCHORPLATE", "BIRDPROTECTION", "BRACKET", "CABLEARRANGER", "ELASTIC_CUSHION", "EXPANSION_JOINT_DEVICE", "FILLER", "FLASHING",
+            "INSULATOR", "LOCK", "PANEL_STRENGTHENING", "POINTMACHINEMOUNTINGDEVICE", "POINT_MACHINE_LOCKING_DEVICE", "RAILBRACE", "RAILPAD", "RAIL_LUBRICATION",
+            "RAIL_MECHANICAL_EQUIPMENT", "SHOE", "SLIDINGCHAIR", "SOUNDABSORPTION", "TENSIONINGEQUIPMENT"],
     };
 
     /// <summary>The element assembly in IFC4: its own enumeration, without the railway's panels.</summary>
     public static readonly string[] Assembly4 = ["ACCESSORY_ASSEMBLY", "ARCH", "BEAM_GRID", "BRACED_FRAME", "GIRDER", "REINFORCEMENT_UNIT", "RIGID_FRAME", "SLAB_FIELD", "TRUSS"];
+
+    /// <summary>IFC 4.3's IfcBridgeTypeEnum (without USERDEFINED and NOTDEFINED): what a bridge is (decision 3406).</summary>
+    public static readonly IReadOnlySet<string> BridgeTypes = new HashSet<string>(["ARCHED", "CABLE_STAYED", "CANTILEVER", "CULVERT", "FRAMEWORK", "GIRDER", "SUSPENSION", "TRUSS"]);
 
     /// <summary>IFC 4.3's IfcBridgePartTypeEnum (without USERDEFINED and NOTDEFINED).</summary>
     public static readonly IReadOnlySet<string> BridgeParts = new HashSet<string>(["ABUTMENT", "DECK", "DECK_SEGMENT", "FOUNDATION", "PIER", "PIER_SEGMENT", "PYLON", "SUBSTRUCTURE", "SUPERSTRUCTURE", "SURFACESTRUCTURE"]);

@@ -21,10 +21,14 @@ public static class ProjectRoofStyles
     public static readonly string[] Fields =
     [
         "shape", "pitch", "overhang", "gableOverhang", "ridgeDirection", "shedFlip", "upperPitch", "mansardInset",
+        // A half-hip's hips (decision 4107).
+        Roof.HipPitchKey, Roof.HipHeightKey,
         "covering", RoofCoverings.Key, RoofCoverings.DeckKey, "deckThickness", "layers", "gutterProfile", "gutterMaterial", "gutterColor", "snowGuards",
         "structure", "rafterSection", "rafterSpacing", "purlins", "purlinSection", "ridgeSection", "plateSection", "collarSection", "plateFlat", "ridgeFlat", "purlinFlat", "collarFlat", "webSection", "timberGrade", "collarHeight", "rafterTail", "rafterSeat",
         // Where the wall plates go and their top (decision 1099).
         "plateOffset", "plateExtend", "plateToVerge", "plateTop",
+        // Parts of the framing left out (forum topic 627).
+        RoofParts.OmitPlatesKey, RoofParts.OmitHipsKey,
         // Purlins over the rafters (forum topic 481).
         "purlinPosition", "purlinSpacing", "purlinOffset",
         // The boards closing the overhangs (forum topic 482).

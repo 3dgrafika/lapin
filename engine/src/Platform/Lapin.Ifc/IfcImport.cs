@@ -157,11 +157,12 @@ public static partial class IfcImport
     }
 
     /// <summary>A read IFC file as a link (the survey read it already).</summary>
-    public static IfcImportResult Link(Session session, StepFile file, string name, string? path, IfcImportOptions? options, out Diff diff, string? existing = null, string kind = "ifc", JsonObject? linkOptions = null)
+    public static IfcImportResult Link(Session session, StepFile file, string name, string? path, IfcImportOptions? options, out Diff diff, string? existing = null, string kind = "ifc", JsonObject? linkOptions = null,
+        Action<IEdit, Entity>? after = null, string? label = null)
     {
         var reader = new Reader(session, file, options ?? new IfcImportOptions()) { ReadProcesses = false, Linking = true };
         string? linkId = null;
-        diff = session.Edit(existing != null ? $"Reload {name}" : $"Link {name}", edit =>
+        diff = session.Edit(label ?? (existing != null ? $"Reload {name}" : $"Link {name}"), edit =>
         {
             Entity link;
             if (existing != null)
@@ -175,6 +176,8 @@ public static partial class IfcImport
             reader.Apply(edit);
             Links.Tag(edit, link.Id, edit.Model.Entities.Select(e => e.Id).Where(id => !before.Contains(id)).ToList());
             linkId = link.Id;
+            // What the caller does with it in the same step (a link held apart made native: its tags and the link gone).
+            after?.Invoke(edit, edit.Model.Get(link.Id)!);
         });
         reader.Measure(session);
         var r = reader.Result();
@@ -227,7 +230,10 @@ public static partial class IfcImport
 
         static readonly Dictionary<string, string> ProperNames = BuildNames();
 
-        public IfcImportResult Result() => new(elements, updated, references, storeys, notes, recognized, recognizedByClass, referencesByClass, recognition?.Skipped, Fidelity: fidelity, SkippedWhy: recognition?.SkippedWhy);
+        public IfcImportResult Result() => new(elements, updated, references, storeys,
+            [.. notes,
+                .. resistancesLeft > 0 ? [$"{resistancesLeft} layer(s) declared a thermal resistance above {LayerSets.MaxDeclaredResistance.ToString(System.Globalization.CultureInfo.InvariantCulture)} m²K/W: left out, their R comes from thickness ÷ λ."] : Array.Empty<string>(),
+                .. sdsLeft > 0 ? [$"{sdsLeft} layer(s) declared an sd outside {LayerSets.MinDeclaredSd.ToString(System.Globalization.CultureInfo.InvariantCulture)}–{LayerSets.MaxDeclaredSd.ToString(System.Globalization.CultureInfo.InvariantCulture)} m: left out, their sd comes from μ × thickness."] : Array.Empty<string>()], recognized, recognizedByClass, referencesByClass, recognition?.Skipped, Fidelity: fidelity, SkippedWhy: recognition?.SkippedWhy);
 
         public void Apply(IEdit edit)
         {
@@ -264,6 +270,7 @@ public static partial class IfcImport
             Enforce(edit);
             MapTypes(edit);
             UnitInstances(edit);
+            if (!Linking && !o.ReferenceOnly) DesignOptionSets(edit);
             if (ReadProcesses && !o.ReferenceOnly) Processes(edit);
             if (ReadProcesses && !o.ReferenceOnly) Controls(edit);
             Classified(edit);
@@ -534,6 +541,8 @@ public static partial class IfcImport
                     case IfcExport.LayerOffsetKey: usageOffset = value is double od ? od : null; break;
                     // A part's id beside its definition (decision 520 P3): the type's GlobalId and tag carry it already.
                     case "LapinPartId": break;
+                    // An element's design option said for other readers (O5): the option itself comes back in its optionId, its set from the file's groups.
+                    case IfcExport.DesignOptionSetKey or IfcExport.DesignOptionSetKey + "Id" or IfcExport.DesignOptionKey or IfcExport.DesignOptionKey + "Id" or IfcExport.DesignOptionPrimaryKey: break;
                     default: attrs[name] = value switch { JsonNode n => n, bool b => b, double d => d, string t => t, _ => null }; break;
                 }
             }
@@ -985,6 +994,54 @@ public static partial class IfcImport
             return null;
         }
 
+        /// <summary>
+        /// A layer's declared thermal resistance (m²K/W), from its Lapin_LayerThermal: read in SI (by the property's own unit, else the
+        /// project's THERMALRESISTANCEUNIT); null without one. One above <see cref="Lapin.Platform.LayerSets.MaxDeclaredResistance"/> is
+        /// left out, never clamped (the layer keeps d/λ and the type stays saveable), and counted for the import's note.
+        /// </summary>
+        double? LayerResistance(int layer)
+        {
+            foreach (var props in Rels.PropertiesOf[layer])
+            {
+                if (Str(props[0]) != IfcExport.LayerThermalSetName) continue;
+                foreach (var p in Items(props[2]))
+                    if (p.Type == "IFCPROPERTYSINGLEVALUE" && Str(p[0]) == "ThermalResistance" && p[2] is StepTyped t && Num(t.Value) * model.UnitOf(p[3], "THERMALRESISTANCEUNIT") is var v && v > 0 && double.IsFinite(v))
+                    {
+                        if (LayerSets.DeclaredResistanceOk(v)) return Math.Round(v, 9);
+                        resistancesLeft++;
+                        return null;
+                    }
+            }
+            return null;
+        }
+
+        /// <summary>The layers whose declared R was above the limit, left out (<see cref="LayerResistance"/>).</summary>
+        int resistancesLeft;
+
+        /// <summary>
+        /// A layer's declared sd (m, issue #262), from its Lapin_LayerThermal.EquivalentAirLayerThickness: read in SI (by the property's own
+        /// unit, else the project's LENGTHUNIT); null without one. One outside <see cref="Lapin.Platform.LayerSets.MinDeclaredSd"/>–<see cref="Lapin.Platform.LayerSets.MaxDeclaredSd"/> is left out,
+        /// never clamped (the layer keeps μ·d and the type stays saveable), and counted for the import's note.
+        /// </summary>
+        double? LayerSd(int layer)
+        {
+            foreach (var props in Rels.PropertiesOf[layer])
+            {
+                if (Str(props[0]) != IfcExport.LayerThermalSetName) continue;
+                foreach (var p in Items(props[2]))
+                    if (p.Type == "IFCPROPERTYSINGLEVALUE" && Str(p[0]) == "EquivalentAirLayerThickness" && p[2] is StepTyped t && Num(t.Value) * model.UnitOf(p[3], "LENGTHUNIT") is var v && v > 0 && double.IsFinite(v))
+                    {
+                        if (LayerSets.DeclaredSdOk(v)) return v;
+                        sdsLeft++;
+                        return null;
+                    }
+            }
+            return null;
+        }
+
+        /// <summary>The layers whose declared sd was above the limit, left out (<see cref="LayerSd"/>).</summary>
+        int sdsLeft;
+
         /// <summary>A layer set as the model's entity, its id derived from its owner's (a type) so a second import finds it.</summary>
         string LayerSet(IEdit edit, int fileSet, string ownerId)
         {
@@ -997,7 +1054,8 @@ public static partial class IfcImport
                 Note: l.Args.Count > 4 && Str(l[4]) is { Length: > 0 } note ? note : null,
                 // Its Category when it is one of the materials' (Finish, Insulation…; the forum's topic #30); Core (LoadBearing) marks the core.
                 Category: Str(l[5]) is { } cat ? Lapin.Platform.Materials.Categories.FirstOrDefault(c => string.Equals(c, cat, StringComparison.OrdinalIgnoreCase)) : null,
-                ExtendDown: LayerJoin(l.Id, "ExtendToFloorBelow"), ExtendUp: LayerJoin(l.Id, "ExtendToFloorAbove"))).ToList();
+                ExtendDown: LayerJoin(l.Id, "ExtendToFloorBelow"), ExtendUp: LayerJoin(l.Id, "ExtendToFloorAbove"),
+                ThermalResistance: LayerResistance(l.Id), DeclaredSd: LayerSd(l.Id), Wraps: LayerJoin(l.Id, "WrapsAtEnds"))).ToList();
             id = Step.Guid(ownerId, "layerset");
             Put(edit, id, IfcClass.MaterialLayerSet, Str(set[1]) ?? "Layers", Layers.Write(layers), null, counts: false);
             return layerSets[fileSet] = id;
@@ -1149,6 +1207,46 @@ public static partial class IfcImport
                     Components.Restore(edit, gid, Str(g[2]) ?? (unit ? "Apartment" : "Component"), typeId, p.GetValueOrDefault("Type") as string ?? (unit ? "Apartment type" : "Component"), members.GetValueOrDefault(g.Id) ?? [],
                         [N("X"), N("Y"), N("Z"), N("Degrees"), p.GetValueOrDefault("Mirrored") is true ? 1 : 0], unit);
                 }
+        }
+
+        /// <summary>
+        /// The design option sets Lapin wrote with every option (docs/plan-design-options.md, O5): each IfcGroup of ObjectType
+        /// Lapin_DesignOption gives one option of a set (their ids, names, order and the primary), and the sets the project has not
+        /// are made again from them, so the elements that came back with their optionId are in their options again. A set the
+        /// project has already is left as it is; a link's file and a file read for reference bring none.
+        /// </summary>
+        void DesignOptionSets(IEdit edit)
+        {
+            var found = new Dictionary<string, (string Name, List<(int Order, string Id, string Name, bool Primary)> Options)>();
+            foreach (var g in f.OfType("IFCGROUP"))
+            {
+                if (Str(g[4]) != IfcExport.DesignOptionSetName) continue;
+                foreach (var sid in definitions.GetValueOrDefault(g.Id) ?? [])
+                {
+                    if (f.Entities.GetValueOrDefault(sid) is not { Type: "IFCPROPERTYSET" } set || Str(set[2]) != IfcExport.DesignOptionSetName) continue;
+                    var p = new Dictionary<string, object?>();
+                    foreach (var x in Items(set[4]))
+                        if (x.Type == "IFCPROPERTYSINGLEVALUE" && Str(x[0]) is { } name) p[name] = Value(x[2]);
+                    if (p.GetValueOrDefault("SetId") is not string setId || p.GetValueOrDefault("OptionId") is not string optionId || setId.Length == 0 || optionId.Length == 0) continue;
+                    if (!found.TryGetValue(setId, out var entry)) found[setId] = entry = (p.GetValueOrDefault("Set") as string ?? "Option set", []);
+                    var order = p.GetValueOrDefault("Order") is double d ? (int)d : entry.Options.Count;
+                    if (entry.Options.All(x => x.Id != optionId)) entry.Options.Add((order, optionId, p.GetValueOrDefault("Option") as string ?? "Option", p.GetValueOrDefault("Primary") is true));
+                }
+            }
+            var made = 0;
+            foreach (var (setId, (name, options)) in found)
+            {
+                if (edit.Model.Get(setId) != null) continue;
+                var ordered = options.OrderBy(x => x.Order).ToList();
+                var attrs = new JsonObject
+                {
+                    ["options"] = new JsonArray([.. ordered.Select(x => (JsonNode)new JsonObject { ["id"] = x.Id, ["name"] = x.Name })]),
+                };
+                if (ordered.FirstOrDefault(x => x.Primary) is { Id: { } primary }) attrs["primary"] = primary;
+                edit.Add(new Entity(setId, DesignOptions.SetClass, name, attrs));
+                made++;
+            }
+            if (made > 0) notes.Add($"{made} design option set(s) from the file's groups, each element in its option again.");
         }
 
         /// <summary>Whether the intent is a Studio solid's: an operation on a sketch (its profile, or the box a bottom or top belongs to).</summary>
@@ -1376,7 +1474,7 @@ public static partial class IfcImport
             var centre = shared is var (_, at) ? at.Apply(body.Centre) : body.Centre;
             if (body.Hash != null && body.Parts.Count > 0) hashUses.AddOrUpdate(body.Hash, 1, (_, n) => n + 1);
             return new Prepared(shared, body, centre, o.Pseudo && IsPseudo(e), plan2d, sections2d, elevations2d, model.Describe(e.Id), PropertiesJson(e.Id),
-                IfcCarry.Capture(f, carryIndex.Value, e, Seed, o.Keeps, o.Numbers), kept);
+                IfcCarry.Capture(f, CarryIndex, e, Seed, o.Keeps, o.Numbers), kept);
         }
 
         /// <summary>The references whose openings no boolean could cut (none at hand, or a body not closed): drawn whole, their openings kept for the export.</summary>
@@ -1415,8 +1513,17 @@ public static partial class IfcImport
             return list;
         }
 
-        /// <summary>The relationships the carried IFC is read through, indexed once (on the first core that asks).</summary>
-        readonly Lazy<IfcCarry.Index> carryIndex = new(() => new IfcCarry.Index(f), LazyThreadSafetyMode.ExecutionAndPublication);
+        /// <summary>The relationships the carried IFC is read through, indexed once (on the first core that asks); what it carries in SI, by the project's units (report #384).</summary>
+        IfcCarry.Index CarryIndex
+        {
+            get
+            {
+                if (carryIndexMade is { } made) return made;
+                lock (carryLock) return carryIndexMade ??= new IfcCarry.Index(f, model.ProjectUnit);
+            }
+        }
+        volatile IfcCarry.Index? carryIndexMade;
+        readonly object carryLock = new();
 
         /// <summary>What the records' ids derive from: the file's project, so importing again finds them.</summary>
         string Seed => seed ??= Str(f.OfType("IFCPROJECT").FirstOrDefault()?[0]) ?? "ifc";
@@ -1525,7 +1632,7 @@ public static partial class IfcImport
         /// </summary>
         Vec3? LayerAxis(StepEntity e)
         {
-            if (!carryIndex.Value.MaterialOf.TryGetValue(e.Id, out var mat) || f.Entities.GetValueOrDefault(mat.Material) is not { } m) return null;
+            if (!CarryIndex.MaterialOf.TryGetValue(e.Id, out var mat) || f.Entities.GetValueOrDefault(mat.Material) is not { } m) return null;
             string? direction = m.Type switch
             {
                 "IFCMATERIALLAYERSETUSAGE" => Enum(m[1]),

@@ -29,14 +29,19 @@ import { typeToEdit } from '../../shell/typeToEdit';
 import { ActionBar, DialogFrame, FrameGroup, FrameTabs, PreviewPane } from '../../shell/DialogFrame';
 import { useDialogFrames, useFrameState, withTab } from '../../shell/dialogFrameState';
 import { STAIR_TABS, stairSummaries } from './typeFrameTabs';
+import { roundSize as roundSizeOf } from './stairRound';
 
-interface Rules { set: string; riserMin: number; riserMax: number; riserTarget: number; treadMin: number; treadMax: number; treadTarget: number; stepMin: number; stepMax: number; minWidth: number; maxRisers: number; headroom: number; maxSlope: number; minRisers?: number }
+interface Rules { set: string; riserMin: number; riserMax: number; riserTarget: number; treadMin: number; treadMax: number; treadTarget: number; stepMin: number; stepMax: number; minWidth: number; maxRisers: number; headroom: number; maxSlope: number; minRisers?: number;
+  /** In-app report #323: a round stair's least tread on its inner side (0: not checked), measured this far in from the inner edge. */
+  innerTreadMin?: number; innerTreadAt?: number }
 interface Spec {
   kind: string; name: string; shape: string; turn: string; winders: number; width: number; gap: number; landingLength: number;
   /** A U turned by winders (report #109): the second corner's winders (null: as the first's) and the straight treads between the corners. */
   windersEnd?: number | null; between?: number;
+  /** A four-flight stair turned by winders (a user's question, 24.12.2026): the second corner's winders (null: as the first's); windersEnd is its third's. */
+  windersMid?: number | null;
   rules: Rules;
-  construction: { kind: string; waist: number; landingThickness: number; concrete: string; landingBeamWidth?: number | null; landingBeamDepth?: number | null; footingDepth?: number | null; footingWidth?: number };
+  construction: { kind: string; waist: number; landingThickness: number; concrete: string; landingBeamWidth?: number | null; landingBeamDepth?: number | null; footingDepth?: number | null; footingWidth?: number; smoothSoffit?: boolean };
   /** topTread (report #220): one more tread at the top, flush with the upper floor; the risers the same. */
   /**
    * Report #213: nosingOnFinish models the nosing on the tread finish; riserThickness and riserMaterial a riser finish; bed (and
@@ -51,16 +56,24 @@ interface Spec {
   maxRun?: number;
   /** A spiral's or curved stair's inner radius, the degrees it turns through (null: as the risers and tread make it), a split stair's side flights' width. */
   innerRadius?: number; sweep?: number | null; sideWidth?: number | null;
+  /** In-app report #323: a spiral with or without its pole; a round stair sized by its inner radius and width, its outer radius and width, or both radii. */
+  pole?: boolean; radiusBy?: 'inner' | 'outer' | 'both'; outerRadius?: number;
   /** What a plan writes on it (report #46), and how it draws the part over the plan's cut and the break line (report #143). */
   symbols?: Symbols | null;
   landingWidth?: number; landingRiser?: number | null;
+  /** How a plan of the storey above draws the flight from the lower storey (forum topic 501); null: continuous (a type saved before). */
+  lowerFlight?: LowerFlight | null;
 }
-/** numbersAboveCut (report #219): false numbers only the steps under the plan's cut. */
-interface Symbols { numbers: boolean; label: boolean; up: boolean; aboveCut?: 'dashed' | 'hidden' | 'whole'; break?: 'zigzag' | 'double'; numbersAboveCut?: boolean }
+type LowerFlight = 'continuous' | 'dashed' | 'halftone';
+/**
+ * numbersAboveCut (report #219): false numbers only the steps under the plan's cut. upText, downText (forum topic 501): the type's
+ * own words by the arrow; empty, the project's drawing language's (UP and DN in English, SUBE and BAJA in Spanish).
+ */
+interface Symbols { numbers: boolean; label: boolean; up: boolean; aboveCut?: 'dashed' | 'hidden' | 'whole'; break?: 'zigzag' | 'double'; numbersAboveCut?: boolean; upText?: string | null; downText?: string | null }
 const SYMBOLS: Symbols = { numbers: false, label: false, up: true, aboveCut: 'dashed', break: 'zigzag', numbersAboveCut: true };
 interface Defaults { spec: Spec; ramp?: Spec; rampShapes?: string[]; rules: Record<string, Rules>; shapes: string[]; turns: string[]; sides: string[]; constructions?: string[]; railingStyles?: string[]; library?: { key: string; spec: Spec }[] }
 
-const SHAPES: Record<string, string> = { straight: 'Straight', 'straight-landing': 'Straight with landing', l: 'L shape', u: 'U shape (dog-leg with no gap)', spiral: 'Spiral', curved: 'Curved', split: 'Split (bifurcated)' };
+const SHAPES: Record<string, string> = { straight: 'Straight', 'straight-landing': 'Straight with landing', l: 'L shape', u: 'U shape (dog-leg with no gap)', spiral: 'Spiral', curved: 'Curved', split: 'Split (bifurcated)', square: 'Four flights (square well)' };
 const RAMP_SHAPES: Record<string, string> = { straight: 'Straight', 'straight-landing': 'Straight, with landings', l: 'L shape', u: 'Switchback (back and forth)' };
 const RAMP_CONSTRUCTIONS: Record<string, string> = { rc: 'A sloping slab of reinforced concrete', solid: 'Solid, cast on the ground' };
 const CONSTRUCTIONS: Record<string, string> = { rc: 'Waist slab under the steps', solid: 'Solid, cast on the ground', treads: 'Open treads (cantilevered, floating)', stringers: 'Treads on stringers' };
@@ -158,6 +171,9 @@ export function StairTypesDialog() {
   const close = () => useUi.setState({ dialog: null });
   const fresh = (kind: 'stair' | 'ramp') => { setEditing(null); setFreshKind(kind); setFreshTick((n) => n + 1); };
   const ramp = spec.kind === 'ramp';
+  const round = spec.shape === 'spiral' || spec.shape === 'curved';
+  const radiusBy = spec.radiusBy ?? 'inner';
+  const roundSize = roundSizeOf(spec);
   const placeWith = (id: string) => useUi.setState(ramp ? { rampTypeId: id } : { stairTypeId: id });
   const save = async () => {
     if (editing) await execute('architecture.updateStairType', { id: editing, spec });
@@ -188,8 +204,8 @@ export function StairTypesDialog() {
                 <label className="field-line"><span className="eyebrow">Shape</span>
                   <select value={spec.shape} onChange={(e) => set({ shape: e.target.value })}>{defaults.shapes.map((s) => <option key={s} value={s}>{SHAPES[s] ?? s}</option>)}</select>
                 </label>
-                {(spec.shape === 'l' || spec.shape === 'u') && <>
-                  <label className="field-line"><span className="eyebrow">Turn made as</span>
+                {(spec.shape === 'l' || spec.shape === 'u' || spec.shape === 'square') && <>
+                  <label className="field-line"><span className="eyebrow">{spec.shape === 'square' ? 'Corners made as' : 'Turn made as'}</span>
                     <select value={spec.turn} onChange={(e) => set({ turn: e.target.value })}>{defaults.turns.map((t) => <option key={t} value={t}>{t}</option>)}</select>
                   </label>
                   {spec.turn === 'winders' && spec.shape === 'l' && <Count label="Winders per quarter turn" min={1} max={6} value={spec.winders} onChange={(winders) => set({ winders })} />}
@@ -199,23 +215,53 @@ export function StairTypesDialog() {
                     <Count label="Straight treads between the corners" min={0} max={12} value={spec.between ?? 0} onChange={(between) => set({ between })} />
                     {((spec.between ?? 0) > 0 || (spec.windersEnd ?? spec.winders) !== spec.winders) && <p className="muted small">Each corner turns on its own; the well between the flights is as wide as the straight treads.</p>}
                   </>}
+                  {spec.turn === 'winders' && spec.shape === 'square' && <>
+                    <Count label="Winders at the first corner" min={1} max={6} value={spec.winders} onChange={(winders) => set({ winders })} />
+                    <Count label="Winders at the second corner" min={1} max={6} value={spec.windersMid ?? spec.winders} onChange={(windersMid) => set({ windersMid })} />
+                    <Count label="Winders at the third corner" min={1} max={6} value={spec.windersEnd ?? spec.winders} onChange={(windersEnd) => set({ windersEnd })} />
+                  </>}
+                </>}
+                {spec.shape === 'square' && <>
+                  <Mm label="Least side of the well" value={spec.gap} onChange={(v) => set({ gap: Math.max(0, v) })} />
+                  <p className="muted small">Four flights round the well, the risers split evenly. Each side of the well is as long as the flights along it, and at least this; a shorter flight starts past its corner. Each corner is a square as wide as the stair.</p>
                 </>}
                 {(spec.shape === 'split' || (spec.shape === 'u' && !(spec.turn === 'winders' && ((spec.between ?? 0) > 0 || (spec.windersEnd ?? spec.winders) !== spec.winders)))) && <Mm label="Gap between flights" value={spec.gap} onChange={(v) => set({ gap: Math.max(0, v) })} />}
-                <Mm label={spec.shape === 'split' ? 'Width of the main flight' : 'Width'} value={spec.width} onChange={(v) => set({ width: Math.max(0.5, v) })} />
+                {!(round && radiusBy === 'both') && <Mm label={spec.shape === 'split' ? 'Width of the main flight' : 'Width'} value={spec.width} onChange={(v) => set({ width: Math.max(0.5, v) })} />}
                 {spec.shape === 'split' && <Mm label="Width of the side flights" value={spec.sideWidth ?? Math.max(spec.rules.minWidth, Math.round(spec.width * 0.6 / 0.05) * 0.05)} onChange={(v) => set({ sideWidth: Math.max(0.5, v) })} />}
                 {(spec.shape === 'spiral' || spec.shape === 'curved') && <>
-                  <Mm label={spec.shape === 'spiral' ? 'Pole radius' : 'Inner radius'} value={spec.innerRadius ?? 0.1} onChange={(v) => set({ innerRadius: Math.max(0.03, v) })} />
+                  {/* In-app report #323: sized by the inner radius and the width, the outer radius and the width, or both radii; the third worked out. */}
+                  <label className="field-line"><span className="eyebrow">Sized by</span>
+                    <select data-field="stair-radius-by" value={radiusBy} onChange={(e) => {
+                      const by = e.target.value as 'inner' | 'outer' | 'both';
+                      set({ radiusBy: by, outerRadius: by === 'inner' ? spec.outerRadius ?? 0 : spec.outerRadius && spec.outerRadius > 0 ? spec.outerRadius : roundSize.inner + roundSize.width });
+                    }}>
+                      <option value="inner">Inner radius and width</option><option value="outer">Outer radius and width</option><option value="both">Inner and outer radius</option>
+                    </select>
+                  </label>
+                  {radiusBy !== 'outer' && <Mm field="stair-inner-radius" label="Inner radius" value={spec.innerRadius ?? 0.1} onChange={(v) => set({ innerRadius: Math.max(0.03, v) })} />}
+                  {radiusBy !== 'inner' && <Mm field="stair-outer-radius" label="Outer radius" value={spec.outerRadius ?? roundSize.inner + roundSize.width} onChange={(v) => set({ outerRadius: Math.max(0.1, v) })} />}
+                  <p className="muted small" data-field="stair-round-derived">
+                    {radiusBy === 'inner' ? <>{'Outer radius'}: {formatLength(roundSize.inner + roundSize.width)}</>
+                      : radiusBy === 'outer' ? <>{'Inner radius'}: {formatLength(roundSize.inner)}</>
+                      : <>{'Width'}: {formatLength(roundSize.width)}</>}
+                  </p>
+                  {spec.shape === 'spiral' && (
+                    <label className="row small">
+                      <input type="checkbox" data-field="stair-pole" checked={spec.pole ?? true} onChange={(e) => set({ pole: e.target.checked })} />
+                      Round a pole
+                    </label>
+                  )}
                   <label className="field-line"><span className="eyebrow">Turns through (°)</span>
                     <NumberField testId="sweep" placeholder="as the tread makes it" value={spec.sweep ?? null} blank min={1} onCommit={(n) => set({ sweep: n })} /></label>
                   <p className="muted small">Empty: as the risers and the tread make it. Given: the tread follows from it.</p>
                 </>}
-                {spec.shape !== 'straight' && spec.shape !== 'spiral' && spec.shape !== 'curved' && <Mm label="Landing length" value={spec.landingLength} onChange={(v) => set({ landingLength: Math.max(0, v) })} />}
+                {spec.shape !== 'straight' && spec.shape !== 'spiral' && spec.shape !== 'curved' && spec.shape !== 'square' && <Mm label="Landing length" value={spec.landingLength} onChange={(v) => set({ landingLength: Math.max(0, v) })} />}
                 {spec.shape === 'l' && spec.turn !== 'winders' && <Mm label="Landing width" value={spec.landingWidth ?? 0} onChange={(v) => set({ landingWidth: Math.max(0, v) })} />}
                 {spec.shape !== 'straight' && spec.shape !== 'spiral' && spec.shape !== 'curved' && (
                   <label className="field-line"><span className="eyebrow">Landing after step</span>
                     <NumberField testId="landing-riser" placeholder="halfway" value={spec.landingRiser ?? null} blank integer min={1} max={60} onCommit={(n) => set({ landingRiser: n })} /></label>
                 )}
-                {spec.shape !== 'straight' && spec.shape !== 'spiral' && spec.shape !== 'curved' && spec.landingLength === 0 && <p className="muted small">Landing length 0: as the width.</p>}
+                {spec.shape !== 'straight' && spec.shape !== 'spiral' && spec.shape !== 'curved' && spec.shape !== 'square' && spec.landingLength === 0 && <p className="muted small">Landing length 0: as the width.</p>}
 </>) },
     { key: 'plan', tab: 'shape', group: 'plan', when: !ramp, head: (<>
                 <p className="eyebrow">In plan</p>
@@ -225,6 +271,14 @@ export function StairTypesDialog() {
                     <input type="checkbox" data-field={`symbols-${k}`} checked={(spec.symbols ?? SYMBOLS)[k]}
                       onChange={(e) => set({ symbols: { ...SYMBOLS, ...spec.symbols, [k]: e.target.checked } })} />
                     {k === 'numbers' ? 'Number the steps' : k === 'label' ? 'Label: risers, riser and tread, width' : '"UP" at the foot of the arrow'}
+                  </label>
+                ))}
+                {/* Forum topic 501: the words by the arrow follow the drawing language unless the type gives its own (a local notation). */}
+                {(spec.symbols ?? SYMBOLS).up && (['upText', 'downText'] as const).map((k) => (
+                  <label key={k} className="field-line" title="Empty: the word of the project's drawing language (Manage → Drafting standards → Drawing language)">
+                    <span className="eyebrow">{k === 'upText' ? 'Word for up' : 'Word for down'}</span>
+                    <input type="text" data-field={`symbols-${k}`} placeholder="as the drawing language" value={spec.symbols?.[k] ?? ''}
+                      onChange={(e) => set({ symbols: { ...SYMBOLS, ...spec.symbols, [k]: e.target.value.trim() === '' ? null : e.target.value } })} />
                   </label>
                 ))}
                 {/* Report #143: a plan cuts the stair at its cut plane, with a break line; what lies over the cut is dashed, left out, or the stair drawn whole. */}
@@ -246,6 +300,14 @@ export function StairTypesDialog() {
                     <option value="zigzag">Zigzag</option><option value="double">Two parallel lines</option>
                   </select>
                 </label>}
+                {/* Forum topic 501: in a plan of the storey above, the flight coming up from below the break; every stair type at once by the button. */}
+                <label className="field-line" title="In a plan of the storey above: the part of the stair under its own storey's cut, before the break line"><span className="eyebrow">Flight from the lower storey in upper plans</span>
+                  <select data-field="stair-lower-flight" value={spec.lowerFlight ?? 'continuous'} onChange={(e) => set({ lowerFlight: e.target.value as LowerFlight })}>
+                    <option value="continuous">Continuous</option><option value="dashed">Dashed</option><option value="halftone">Halftone</option>
+                  </select>
+                </label>
+                <button type="button" className="small" data-testid="stair-lower-flight-all" title="Sets this choice on every stair type of the project (one undo step)"
+                  onClick={() => void execute('architecture.setStairLowerFlight', { style: spec.lowerFlight ?? 'continuous' })}>Apply to all stair types</button>
 </>) },
     { key: 'climbs', tab: 'shape', group: 'climbs', head: (<>
                 <p className="eyebrow">Climbs</p>
@@ -309,6 +371,12 @@ export function StairTypesDialog() {
                 <Count label="Risers in a flight" min={1} max={30} after="at least" value={spec.rules.minRisers ?? 3} onChange={(minRisers) => set({ rules: { ...spec.rules, minRisers } })} />
                 <Count label="Risers in a flight" min={1} max={30} after="at most" value={spec.rules.maxRisers} onChange={(maxRisers) => set({ rules: { ...spec.rules, maxRisers } })} />
                 <Mm label="Headroom" value={spec.rules.headroom} onChange={(v) => set({ rules: { ...spec.rules, headroom: v } })} />
+                {round && <>
+                  {/* In-app report #323: the least tread on the inner side, where the regulations measure it. */}
+                  <Mm field="stair-inner-tread-min" label="Least tread on the inner side" value={spec.rules.innerTreadMin ?? 0} onChange={(v) => set({ rules: { ...spec.rules, innerTreadMin: Math.max(0, v) } })} />
+                  <Mm field="stair-inner-tread-at" label="Measured in from the inner edge" value={spec.rules.innerTreadAt ?? 0} onChange={(v) => set({ rules: { ...spec.rules, innerTreadAt: Math.max(0, v) } })} />
+                  <p className="muted small">0: not checked. Measured on the inner edge, or as far in from it as your regulations say.</p>
+                </>}
 </>) },
     { key: 'structure', tab: 'construction', group: 'structure', node: (<>
                 <p className="eyebrow">{spec.construction.kind === 'treads' || spec.construction.kind === 'stringers' ? 'Open treads' : 'Reinforced concrete, monolithic'}</p>
@@ -332,6 +400,13 @@ export function StairTypesDialog() {
                     <Mm label="Footing width" value={spec.construction.footingWidth ?? 0.3} onChange={(v) => set({ construction: { ...spec.construction, footingWidth: Math.max(0.1, v) } })} />
                   </>}
                 </>}
+                {/* In-app report #323: a round stair's waist slab smooth underneath, one helix, instead of stepped under each tread. */}
+                {!ramp && round && spec.construction.kind === 'rc' && (
+                  <label className="row small">
+                    <input type="checkbox" data-field="stair-smooth-soffit" checked={spec.construction.smoothSoffit ?? false} onChange={(e) => set({ construction: { ...spec.construction, smoothSoffit: e.target.checked } })} />
+                    Smooth underside (a helical slab)
+                  </label>
+                )}
 </>) },
     { key: 'finish', tab: 'construction', group: 'finish', node: (<>
                 <p className="eyebrow">{ramp ? 'Finish' : 'Tread finish'}</p>
@@ -472,7 +547,7 @@ export function StairTypesDialog() {
       <div className="dialog wide">
         <header className="dialog-head">
           <span className="panel-title">Stair and ramp types</span>
-          <button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body split">
           <ul className="type-list">

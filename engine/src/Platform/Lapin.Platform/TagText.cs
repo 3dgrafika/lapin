@@ -145,6 +145,9 @@ public static partial class TagText
             // A group given a class (decision 1203): its type's name and its class.
             case "type": return type?.Name ?? (ClassedGroups.Is(m, e) ? ClassedGroups.TypeNameOf(m, e) : e.Name);
             case "class": return ClassedGroups.ElementClass(m, e) is var c && c.StartsWith("Ifc", StringComparison.Ordinal) ? c[3..] : c;
+            // Its design option and its set, by name (docs/plan-design-options.md, O4): empty for the main model.
+            case "option" when e.Attrs["option"] is null: return DesignOptions.Names(m, e).Option;
+            case "optionset" when e.Attrs["optionSet"] is null: return DesignOptions.Names(m, e).Set;
         }
         if (e.Class == IfcClass.Project && ParamScopes.ProjectValue(m, key) is { } info) return info;
         // Its classification's code or title, or one system's code (docs/plan-user-extensibility.md §7.3: a keynote is a tag of it).
@@ -208,7 +211,9 @@ public static partial class TagText
             foreach (var p in Stored(x))
                 if (((string?)p["name"])?.Trim() is { Length: > 0 } name)
                     Add(Params.SetOf(p) is { } set ? $"{set}.{name}" : name, Params.SetOf(p), name, who);
-        foreach (var set in StandardPsets.All.Where(s => StandardPsets.AppliesTo(s, e.Class)))
+        // The standard sets of the class it is written as (a placed part classed as a window: Pset_WindowCommon, report #355).
+        var written = IfcReclass.WrittenClass(m, e);
+        foreach (var set in StandardPsets.All.Where(s => StandardPsets.AppliesTo(s, written)))
             foreach (var name in set.Properties.Keys)
                 Add($"{set.Name}.{name}", set.Name, name, "standard");
         foreach (var x in new[] { e, type })

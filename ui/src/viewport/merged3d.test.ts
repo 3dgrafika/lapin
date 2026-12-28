@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
-import { buildBatch, chunkOf, materialKey, mergeable, MergedLayer, SETTLE_MS, stateOf } from './merged3d';
+import { buildBatch, chunkOf, materialKey, mergeable, MergedLayer, SETTLE_MS, stateOf, SWEEP_MS, SWEEP_SLICE_MS } from './merged3d';
 
 const EDGES = new THREE.LineBasicMaterial({ color: 0x1e2a3a });
 EDGES.userData.shared = true;
@@ -30,7 +30,7 @@ const drawnTriangles = (layer: MergedLayer, kind: 'M' | 'L') => {
   let n = 0;
   for (const b of layer.batches.values()) {
     if (!b.key.includes(kind === 'M' ? '#M' : '#L#')) continue;
-    const a = b.object.geometry.index!.array as Uint32Array;
+    const a = layer.indexOf(b);
     const step = kind === 'M' ? 3 : 2;
     for (let i = 0; i + step - 1 < a.length; i += step) if (step === 3 ? a[i] !== a[i + 1] || a[i] !== a[i + 2] : a[i] !== a[i + 1]) n++;
   }
@@ -132,7 +132,7 @@ describe('MergedLayer', () => {
     expect(drawnTriangles(layer, 'M')).toBe(36);
     expect(drawnTriangles(layer, 'L')).toBe(6);
     // The edges' batch draws with the shared material itself.
-    expect([...layer.batches.values()].find((b) => b.key.includes('#L#'))!.object.material).toBe(EDGES);
+    expect([...layer.batches.values()].find((b) => b.key.includes('#L#'))!.part.pool.object.material).toBe(EDGES);
     expect(layer.group.visible).toBe(false);
     layer.before();
     expect(els.every((e) => !e.visible)).toBe(true);
@@ -163,7 +163,7 @@ describe('MergedLayer', () => {
     layer.check();
     expect(layer.records.get('a')!.in).toBe(true);
     expect(drawnTriangles(layer, 'M')).toBe(24);
-    for (const b of layer.batches.values()) expect(b.object.geometry.index!.array).toEqual(b.pristine);
+    for (const b of layer.batches.values()) expect(Array.from(layer.indexOf(b))).toEqual(Array.from(b.part.pristine, (v) => v + b.part.vStart));
   });
 
   it('an element that stays changed is merged again with its chunk once it settles', () => {
@@ -226,7 +226,7 @@ describe('MergedLayer', () => {
     layer.sync(live(...low, high));
     layer.tick(1e9);
     expect(chunkOf(high)).not.toBe(chunkOf(low[0]));
-    const highBatches = [...layer.batches.values()].filter((b) => b.chunk === chunkOf(high)).map((b) => b.object);
+    const highBatches = [...layer.batches.values()].filter((b) => b.chunk === chunkOf(high));
     expect(highBatches.length).toBe(2);
     // 'b' rebuilt (a new object), 'a' deleted.
     const b2 = element('b', 2, 0, 0x123456);
@@ -235,7 +235,7 @@ describe('MergedLayer', () => {
     layer.tick(1e9);
     expect(layer.records.get('b')!.object).toBe(b2);
     expect(layer.records.get('b')!.in).toBe(true);
-    expect([...layer.batches.values()].filter((b) => b.chunk === chunkOf(high)).map((b) => b.object)).toEqual(highBatches);
+    expect([...layer.batches.values()].filter((b) => b.chunk === chunkOf(high))).toEqual(highBatches);
     expect(drawnTriangles(layer, 'M')).toBe(24);
   });
 
@@ -265,5 +265,95 @@ describe('MergedLayer', () => {
       expect(stateOf(e)).not.toEqual(s0);
       void back;
     }
+  });
+});
+
+describe('the states looked at a share each frame (orbiting, step 4)', () => {
+  /** A layer of n elements merged, attached to a scene. */
+  function merged(n: number) {
+    const scene = new THREE.Scene();
+    const layer = new MergedLayer(() => undefined, () => clock);
+    layer.attach(scene);
+    const els = Array.from({ length: n }, (_, i) => element(`e${i}`, i * 2));
+    scene.add(...els);
+    layer.sync(live(...els));
+    layer.tick(1e9);
+    layer.before(); layer.after(); // the first look after the merge (stale)
+    return { layer, els };
+  }
+  const frame = (layer: MergedLayer, ms: number) => { clock += ms; layer.before(); layer.after(); };
+
+  it('looks at every record within SWEEP_MS of frames, a share each frame, and catches a change made without a word', () => {
+    const { layer, els } = merged(100);
+    // A change nobody announced (no stale): the last element's colour.
+    ((els[99].children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0xff0000);
+    let frames = 0;
+    while (layer.records.get('e99')!.in && frames < 1000) { frame(layer, 10); frames++; }
+    // 10 ms a frame, a tenth of a second's share each: found within the second it took the whole look to come round.
+    expect(layer.records.get('e99')!.in).toBe(false);
+    expect(frames * 10).toBeLessThanOrEqual(SWEEP_MS + 10);
+    expect(frames).toBeGreaterThan(1);
+  });
+
+  it('frames slower than the slice still look at every record within a second (a whole look ends a round not done)', () => {
+    const { layer, els } = merged(100);
+    ((els[99].children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0xff0000);
+    let elapsed = 0;
+    while (layer.records.get('e99')!.in && elapsed < 5000) { frame(layer, 100); elapsed += 100; }
+    expect(layer.records.get('e99')!.in).toBe(false);
+    expect(elapsed).toBeLessThanOrEqual(SWEEP_MS + 100);
+  });
+
+  it('a frame after a pause of a second or more looks at them all at once, as the whole look did', () => {
+    const { layer, els } = merged(50);
+    ((els[0].children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0xff0000);
+    ((els[49].children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0x00ff00);
+    frame(layer, SWEEP_MS * 3);
+    expect(layer.records.get('e0')!.in).toBe(false);
+    expect(layer.records.get('e49')!.in).toBe(false);
+  });
+
+  it('an element changed back comes back into its batches on the sweep, and one still changed merges again after settling', () => {
+    const { layer, els } = merged(20);
+    const mat = (els[5].children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial;
+    mat.color.setHex(0xff0000);
+    frame(layer, SWEEP_MS + 1);
+    expect(layer.records.get('e5')!.in).toBe(false);
+    mat.color.setHex(0xcccccc);
+    frame(layer, SWEEP_MS + 1);
+    expect(layer.records.get('e5')!.in).toBe(true);
+    mat.color.setHex(0x00ff00);
+    frame(layer, SWEEP_MS + 1);
+    expect(layer.records.get('e5')!.in).toBe(false);
+    clock += SETTLE_MS + 1;
+    vi.runAllTimers();
+    layer.tick(1e9);
+    frame(layer, SWEEP_MS + 1);
+    expect(layer.records.get('e5')!.in).toBe(true);
+  });
+
+  it('does not look at every record on a frame of a turn (the whole look once a second was the p95)', () => {
+    const { layer, els } = merged(200);
+    // A record's look reads its element's world matrix first (stateOf): counted per frame.
+    let looks = 0;
+    for (const e of els) { const m = e.matrixWorld; Object.defineProperty(e, 'matrixWorld', { get: () => { looks++; return m; } }); }
+    const perFrame: number[] = [];
+    for (let i = 0; i < 30; i++) { looks = 0; frame(layer, 5); perFrame.push(looks); }
+    // 200 records at 5 ms a frame, a round in three quarters of a second: two a frame, never the 200 at once.
+    expect(Math.max(...perFrame)).toBeLessThanOrEqual(2);
+    expect(perFrame.reduce((a, x) => a + x, 0)).toBe(60);
+    // A frame after a pause of a fifth of a second: a share of 33 ms, not 200 ms.
+    looks = 0;
+    frame(layer, 200);
+    expect(looks).toBeLessThanOrEqual(Math.ceil((200 * SWEEP_SLICE_MS) / (SWEEP_MS * 0.75)));
+    // The still frame after a move looks at none (the next frames go on with the round).
+    layer.moving = true;
+    frame(layer, 5);
+    layer.moving = false;
+    looks = 0;
+    frame(layer, 200);
+    expect(looks).toBe(0);
+    frame(layer, 5);
+    expect(looks).toBeGreaterThan(0);
   });
 });

@@ -27,6 +27,17 @@ public sealed record DrawPart(Solid Solid, string Element, string Class, string?
     /// decision 1640): the bodies' lines seen in its footprint (in its cut, where the plan cuts it) are not drawn (<see cref="Generator"/>'s Covered).
     /// </summary>
     public bool Covers { get; init; }
+    /// <summary>
+    /// A section or an elevation draws its cut only as a band this deep (m) under its top: the ground's line and the earth under it
+    /// (a terrain's body, <c>GeometryPart.CutBand</c>), the band's bottom without a line. Null: its cut whole. Plans ignore it.
+    /// </summary>
+    public double? CutBand { get; init; }
+    /// <summary>
+    /// How a plan draws the part when it lies wholly above its cut (forum topic 549, a wall's lintel over an opening): null as any
+    /// overhead part (dashed); <c>none</c> not at all; <c>open</c> only outside the plan's cut areas (within the opening, not over
+    /// the walls it bears on). Sections, elevations and the parts a plan cuts or sees below its cut are not touched.
+    /// </summary>
+    public string? OverheadInPlan { get; init; }
 }
 
 /// <summary>One stroke of a silhouette, in its own (across, up) metres from the figure's foot: a closed contour or an open line.</summary>
@@ -182,6 +193,14 @@ public sealed record ViewSpec(string Kind, ViewFrame Frame, bool Cut, double Bel
 /// </summary>
 public static class Generator
 {
+    /// <summary>
+    /// Classes whose bodies hide nothing in a drawing (decision 3475): a bar's or a tendon's faces are no occluders of the hidden-line
+    /// pass (<see cref="HiddenLines.Draw"/>'s thin), so thousands of bars are drawn against the concrete and their own cut only.
+    /// </summary>
+    public static readonly ClassSet ThinInDrawings = ["IfcReinforcingBar", "IfcTendon"];
+
+    static bool Thin(DrawPart p) => ThinInDrawings.Contains(p.Class);
+
     /// <summary>A line in space whose role the drawing works out (a steel member's axis at LOD 100, decision 405).</summary>
     public const string StickRole = "stick";
 
@@ -225,11 +244,20 @@ public static class Generator
             var (z0, z1) = Z(p.Solid);
             return z0 < cutZ - 1e-9 && z1 > cutZ - v.Below - 1e-9;
         }).ToList();
-        var (seen, areas, behind) = HiddenLines.Draw(primary.Select((p, i) => (p.Solid, i)).ToList(), v.Frame, v.Cut, v.Below, v.Hidden, primary.Select(seamKey).ToList(), v.Span, v.Rise, primary.Select(p => p.Smooth).ToList(), chords: true);
+        var (seen, areas, behind) = HiddenLines.Draw(primary.Select((p, i) => (p.Solid, i)).ToList(), v.Frame, v.Cut, v.Below, v.Hidden, primary.Select(seamKey).ToList(), v.Span, v.Rise, primary.Select(p => p.Smooth).ToList(), chords: true, thin: primary.Select(Thin).ToList());
         var areaOwner = new List<int>();
         foreach (var a in areas)
         {
             var p = primary[a.Owner];
+            // The ground in a section (decision 3882): its line and a band of earth under it, not its whole body.
+            if (!plan && p.CutBand is { } depth && depth > 0)
+            {
+                if (Band(a.Loops, depth) is not { } band) continue;
+                areaOwner.Add(a.Owner);
+                cuts.Add(new DPolygon(band.Loops, p.Element, p.Class, p.Key, p.Material));
+                foreach (var (la, lb) in band.Lines) lines.Add(new DLine(la, lb, LineRole.Cut, p.Element, p.Class));
+                continue;
+            }
             areaOwner.Add(a.Owner);
             cuts.Add(new DPolygon(a.Loops, p.Element, p.Class, p.Key, p.Material));
             foreach (var loop in a.Loops)
@@ -265,15 +293,31 @@ public static class Generator
         if (plan && v.Above > 0)
         {
             // Overhead: what lies wholly above the cut, below Top (beams, a slab's edge over a void), seen from below as dashed lines.
-            var over = parts.Where(p => p.CutInPlan || !SymbolicInPlan.Contains(p.Class)).Where(p => { var (z0, _) = Z(p.Solid); return z0 > cutZ + 1e-6 && z0 < cutZ + v.Above - 1e-9; }).ToList();
+            var over = parts.Where(p => p.CutInPlan || !SymbolicInPlan.Contains(p.Class)).Where(p => p.OverheadInPlan != "none").Where(p => { var (z0, _) = Z(p.Solid); return z0 > cutZ + 1e-6 && z0 < cutZ + v.Above - 1e-9; }).ToList();
             if (over.Count > 0)
             {
                 var up = new ViewFrame(new Vec3(0, 0, cutZ), new Vec3(1, 0, 0), new Vec3(0, -1, 0), Vec3.UnitZ);
-                var (oLines, _, _) = HiddenLines.Draw(over.Select((p, i) => (p.Solid, i)).ToList(), up, false, v.Above, keys: over.Select(seamKey).ToList(), smooth: over.Select(p => p.Smooth).ToList(), chords: true);
+                var (oLines, _, _) = HiddenLines.Draw(over.Select((p, i) => (p.Solid, i)).ToList(), up, false, v.Above, keys: over.Select(seamKey).ToList(), smooth: over.Select(p => p.Smooth).ToList(), chords: true, thin: over.Select(Thin).ToList());
+                var inside = new List<(double, double)>();
                 foreach (var s in oLines)
                 {
                     var p = over[s.Owner];
-                    lines.Add(new DLine(new Vec2(s.A.X, -s.A.Y), new Vec2(s.B.X, -s.B.Y), LineRole.Overhead, p.Element, p.Class));
+                    var line = new DLine(new Vec2(s.A.X, -s.A.Y), new Vec2(s.B.X, -s.B.Y), LineRole.Overhead, p.Element, p.Class);
+                    if (p.OverheadInPlan != "open") { lines.Add(line); continue; }
+                    // Only within the opening (forum topic 549): the pieces outside every cut area (the walls' hatch it bears on). A
+                    // lintel's side lies on the wall's face, on the cut's edge: a piece is over the cut when a hair to either side of it is.
+                    inside.Clear();
+                    var d = line.B - line.A;
+                    if (d.Length < 1e-9) continue;
+                    var off = new Vec2(-d.Y, d.X) * (1e-4 / d.Length);
+                    foreach (var c in cuts)
+                    {
+                        Polygon2.InsideIntervals(c.Loops, line.A + off, line.B + off, 0, 1, inside);
+                        Polygon2.InsideIntervals(c.Loops, line.A - off, line.B - off, 0, 1, inside);
+                    }
+                    if (inside.Count == 0) { lines.Add(line); continue; }
+                    foreach (var (t0, t1) in Polygon2.Outside([.. inside]))
+                        if ((t1 - t0) * d.Length > 1e-6) lines.Add(line with { A = line.A + d * t0, B = line.A + d * t1 });
                 }
             }
         }
@@ -289,7 +333,7 @@ public static class Generator
             var low = parts.Where(p => HiddenBelowInPlan.Contains(p.Class) && Z(p.Solid).Max <= cutZ - v.Below + 1e-9).ToList();
             if (low.Count > 0)
             {
-                var (edges, _, _) = HiddenLines.Draw(low.Select((p, i) => (p.Solid, i)).ToList(), v.Frame, false, ViewRanges.Unlimited, keys: low.Select(seamKey).ToList(), smooth: low.Select(p => p.Smooth).ToList(), chords: true);
+                var (edges, _, _) = HiddenLines.Draw(low.Select((p, i) => (p.Solid, i)).ToList(), v.Frame, false, ViewRanges.Unlimited, keys: low.Select(seamKey).ToList(), smooth: low.Select(p => p.Smooth).ToList(), chords: true, thin: low.Select(Thin).ToList());
                 foreach (var e in edges) { var p = low[e.Owner]; lines.Add(new DLine(e.A, e.B, LineRole.Hidden, p.Element, p.Class)); }
             }
         }
@@ -524,7 +568,7 @@ public static class Generator
             return hi > cutZ + 1e-9 && lo < cutZ + reach - 1e-9;
         }).ToList();
         var up = new ViewFrame(new Vec3(0, 0, cutZ), new Vec3(1, 0, 0), new Vec3(0, -1, 0), Vec3.UnitZ);
-        var (seen, areas, behind) = HiddenLines.Draw(primary.Select((p, i) => (p.Solid, i)).ToList(), up, true, reach, v.Hidden, primary.Select(seamKey).ToList(), smooth: primary.Select(p => p.Smooth).ToList(), chords: true);
+        var (seen, areas, behind) = HiddenLines.Draw(primary.Select((p, i) => (p.Solid, i)).ToList(), up, true, reach, v.Hidden, primary.Select(seamKey).ToList(), smooth: primary.Select(p => p.Smooth).ToList(), chords: true, thin: primary.Select(Thin).ToList());
         static Vec2 F(Vec2 p) => new(p.X, -p.Y);
         var cuts = new List<DPolygon>();
         var lines = new List<DLine>();
@@ -540,8 +584,68 @@ public static class Generator
         }
         lines = SplitAtCorners(lines, cuts);
         foreach (var s in seen) { var p = primary[s.Owner]; lines.Add(new DLine(F(s.A), F(s.B), LineRole.Projection, p.Element, p.Class)); }
-        foreach (var s in behind) { var p = primary[s.Owner]; lines.Add(new DLine(F(s.A), F(s.B), LineRole.Hidden, p.Element, p.Class)); }
+        foreach (var s in behind) { var p = primary[s.Owner]; if (!p.NoHidden) lines.Add(new DLine(F(s.A), F(s.B), LineRole.Hidden, p.Element, p.Class)); }
         return new ViewDrawing(cuts, lines);
+    }
+
+    /// <summary>
+    /// A cut area (even-odd loops, view metres, up the view's y) kept only within <paramref name="depth"/> under its boundary above
+    /// each point: the area less itself moved down by the depth (the ground's band under its line, however the line rises and falls
+    /// or steps at a platform's cut). Its loops, and the sides to draw as cut lines: those of the area itself (its top, its ends),
+    /// not the band's bottom. Null when nothing is left.
+    /// </summary>
+    public static (List<Vec2[]> Loops, List<(Vec2 A, Vec2 B)> Lines)? Band(IReadOnlyList<Vec2[]> loops, double depth)
+    {
+        var segs = new List<RegionBooleans.Seg>();
+        var down = new Vec2(0, -depth);
+        // The area's own sides first: where the moved copy's side lies on one of them (an end standing upright), the area's tag holds.
+        for (var k = 0; k < 2; k++)
+            foreach (var l in loops)
+                for (var i = 0; i < l.Length; i++)
+                {
+                    var (a, b) = (l[i], l[(i + 1) % l.Length]);
+                    segs.Add(k == 0 ? new(a, b, 0, 0) : new(a + down, b + down, 1, 1));
+                }
+        var regions = RegionBooleans.Apply(segs, 2, RegionBooleans.Op.Subtract);
+        if (regions.Count == 0) return null;
+        var outLoops = new List<Vec2[]>();
+        var outLines = new List<(Vec2, Vec2)>();
+        foreach (var ring in regions.SelectMany(r => r.Holes.Prepend(r.Outer)))
+        {
+            outLoops.Add([.. ring.Pts]);
+            for (var i = 0; i < ring.Pts.Count; i++)
+                if (ring.Tags[i] == 0) outLines.Add((ring.Pts[i], ring.Pts[(i + 1) % ring.Pts.Count]));
+        }
+        // An upright face of the ground standing over lower ground beside it (a platform's cut, a cutting's wall) is the ground's line
+        // all the way down to that ground, though the band under its top stops a depth lower: the stretch under the band, drawn.
+        const double eps = 1e-6;
+        foreach (var l in loops)
+            for (var i = 0; i < l.Length; i++)
+            {
+                var (a, b) = (l[i], l[(i + 1) % l.Length]);
+                if (Math.Abs(a.X - b.X) > eps || Math.Abs(a.Y - b.Y) < eps) continue;
+                var x = a.X;
+                var (inside, outside) = (TopAt(loops, x - eps) ?? double.NegativeInfinity, TopAt(loops, x + eps) ?? double.NegativeInfinity);
+                if (inside < outside) (inside, outside) = (outside, inside);
+                var (lo, hi) = (Math.Max(Math.Min(a.Y, b.Y), outside), Math.Min(Math.Max(a.Y, b.Y), inside - depth));
+                if (double.IsFinite(outside) && hi - lo > eps) outLines.Add((new Vec2(x, lo), new Vec2(x, hi)));
+            }
+        return (outLoops, outLines);
+    }
+
+    /// <summary>The highest point of even-odd loops over <paramref name="x"/>, or null where none reaches.</summary>
+    static double? TopAt(IReadOnlyList<Vec2[]> loops, double x)
+    {
+        double? top = null;
+        foreach (var l in loops)
+            for (var i = 0; i < l.Length; i++)
+            {
+                var (a, b) = (l[i], l[(i + 1) % l.Length]);
+                if (x < Math.Min(a.X, b.X) || x > Math.Max(a.X, b.X) || Math.Abs(b.X - a.X) < 1e-12) continue;
+                var y = a.Y + (b.Y - a.Y) * (x - a.X) / (b.X - a.X);
+                if (top == null || y > top) top = y;
+            }
+        return top;
     }
 
     /// <summary>
@@ -574,9 +678,21 @@ public static class Generator
             at.Clear();
             var (lo, hi) = (Key(new Vec2(Math.Min(line.A.X, line.B.X) - tol, Math.Min(line.A.Y, line.B.Y) - tol)), Key(new Vec2(Math.Max(line.A.X, line.B.X) + tol, Math.Max(line.A.Y, line.B.Y) + tol)));
             var len = Math.Sqrt(len2);
+            void Try(Vec2 v)
+            {
+                var w = v - line.A;
+                var t = (w.X * d.X + w.Y * d.Y) / len2;
+                if (t * len <= tol || (1 - t) * len <= tol) return;
+                var off = Math.Abs(w.X * d.Y - w.Y * d.X) / len;
+                if (off <= tol) at.Add(t);
+            }
+            // A line crossing more cells than there are corners in the grid: every corner tried, not every cell walked. A wall
+            // carried on some 31,000 km (forum topic 516) walked 6·10⁷ cells per line, and the plan never came.
+            if ((double)(hi.Item1 - lo.Item1 + 1) + (hi.Item2 - lo.Item2 + 1) > grid.Count)
+                foreach (var pts in grid.Values) foreach (var v in pts) Try(v);
             // Only the cells along the line (within tol of it), column by column: its whole bounding box was some
             // 4·10⁶ cells for a kilometre's diagonal (a terrain's cut line in a site section).
-            for (var x = lo.Item1; x <= hi.Item1; x++)
+            else for (var x = lo.Item1; x <= hi.Item1; x++)
             {
                 double ya, yb;
                 if (Math.Abs(d.X) < 1e-12) (ya, yb) = (Math.Min(line.A.Y, line.B.Y), Math.Max(line.A.Y, line.B.Y));
@@ -590,14 +706,7 @@ public static class Generator
                 for (var y = y0; y <= y1; y++)
                 {
                     if (!grid.TryGetValue((x, y), out var pts)) continue;
-                    foreach (var v in pts)
-                    {
-                        var w = v - line.A;
-                        var t = (w.X * d.X + w.Y * d.Y) / len2;
-                        if (t * len <= tol || (1 - t) * len <= tol) continue;
-                        var off = Math.Abs(w.X * d.Y - w.Y * d.X) / len;
-                        if (off <= tol) at.Add(t);
-                    }
+                    foreach (var v in pts) Try(v);
                 }
             }
             if (at.Count == 0) { result.Add(line); continue; }

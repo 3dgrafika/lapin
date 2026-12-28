@@ -141,11 +141,18 @@ public class SeismicFrameExampleTests(ITestOutputHelper output)
         Assert.InRange(D(columns[0]["utilisation"]), 0.175 - 0.005, 0.175 + 0.005);
         Assert.Equal("Axial force and biaxial bending", (string?)columns[0]["governing"]!["name"]);
         Assert.Equal("G1 + AEd", (string?)columns[0]["governing"]!["combinationName"]);
-        Assert.InRange(D(beams[0]["utilisation"]), 0.144 - 0.005, 0.144 + 0.005);
+        // The slabs twist the beams, so torsion with shear (EN 1992-1-1 6.3.2, eq. 6.29) governs them: the row's TEd and VEd against
+        // 30 × 50's TRd,max = 70.70 kN·m and VRd,max = 551.6 kN at cot θ = 1 in C25/30, worked by hand in Ec2TorsionTests.
+        Assert.InRange(D(beams[0]["utilisation"]), 0.196 - 0.005, 0.196 + 0.005);
+        Assert.Equal("Torsion", (string?)beams[0]["governing"]!["name"]);
+        var worstBeam = Q(f, "check", new JsonObject { ["id"] = (string)beams[0]["id"]! })["members"]!.AsArray().Single(m => (string?)m!["id"] == (string?)beams[0]["id"])!;
+        var torsion = worstBeam["checks"]!.AsArray().Single(c => (string?)c!["key"] == "concrete.torsion")!;
+        double Shown(string name) => D(torsion["values"]!.AsArray().Single(v => (string?)v!["name"] == name)!["value"]);
+        Assert.Equal(Shown("TEd") / 70.697 + Shown("VEd") / 551.61, D(beams[0]["utilisation"]), 1e-3);
         output.WriteLine($"columns max {D(columns[0]["utilisation"]):0.###} {(string?)columns[0]["governing"]!["name"]} ({(string?)columns[0]["governing"]!["combinationName"]}); " +
             $"beams max {D(beams[0]["utilisation"]):0.###} {(string?)beams[0]["governing"]!["name"]} ({(string?)beams[0]["governing"]!["combinationName"]})");
 
-        // The slabs sit on beams on every grid line: a beam-and-slab floor, not a flat slab, so no punching check at the two interior
+        // The slabs sit on beams on every grid line: a beam-and-slab floor, not a flat slab, so no punching check at any of the twelve
         // columns of each (6.4 is for slabs on columns; the beams carry the slab's load to them), and each slab's note says why.
         var slabs = checks["surfaces"]!.AsArray().Select(x => x!.AsObject()).Where(x => (string?)x["kind"] == "slab").ToList();
         Assert.Equal(3, slabs.Count);
@@ -154,9 +161,9 @@ public class SeismicFrameExampleTests(ITestOutputHelper output)
             var s = Q(f, "check", new JsonObject { ["id"] = (string)summary["sourceId"]! })["surfaces"]!.AsArray()[0]!.AsObject();
             var lines = s["checks"]!.AsArray().Select(c => c!.AsObject()).ToList();
             Assert.DoesNotContain(lines, c => ((string?)c["key"])?.StartsWith("concrete.punching") == true);
-            // Two columns of one type, so each is named on its own by its node: the note says which two, and why.
-            var left = (string)s["notes"]!.AsArray().Single(n => ((string?)n)!.StartsWith("Punching (6.4) is not checked at 2 columns ("))!;
-            Assert.StartsWith("Punching (6.4) is not checked at 2 columns (C45x45 · node N", left);
+            // All of one type, so each is named on its own by its node: the note says which twelve, and why.
+            var left = (string)s["notes"]!.AsArray().Single(n => ((string?)n)!.StartsWith("Punching (6.4) is not checked at 12 columns ("))!;
+            Assert.StartsWith("Punching (6.4) is not checked at 12 columns (C45x45 · node N", left);
             Assert.Contains("): beams frame into the column, so the slab is not a flat slab there", left);
             var worst = lines.OrderByDescending(c => D(c["utilisation"])).First();
             output.WriteLine($"slab {(string?)s["name"]}: max {D(s["utilisation"]):0.###}, {(string?)worst["name"]} {D(worst["utilisation"]):0.###} ({(string?)worst["combinationName"]})");

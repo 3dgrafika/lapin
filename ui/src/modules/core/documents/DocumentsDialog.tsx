@@ -10,12 +10,12 @@
  */
 
 import { confirmAction, promptText } from '../../../shell/prompts';
-import { backdropClose } from '../../../shell/Dialog';
+import { backdropClose, DialogFooter } from '../../../shell/Dialog';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Eye, FileDown, FilePlus2, FileText, Pencil, RefreshCw, RotateCcw, SquarePen, Trash2, X } from 'lucide-react';
 import { useUi } from '../../../app/store';
 import { useSession } from '../../../engine/session';
-import { t } from '../../../i18n';
+import { t, useLang } from '../../../i18n';
 import { PendingDialog } from '../PendingDialog';
 import { DocumentPreview } from './DocumentPreview';
 import { BlockSettings } from './editor/BlockSettings';
@@ -26,7 +26,7 @@ import { DocumentStyleForm } from './DocumentStyleForm';
 import {
   createDocument, deleteDocument, documentPreview, documentTemplates, duplicateDocument, exportDocument, listDocuments, refreshDocument, updateDocument, useDocumentsDialog,
 } from './documents';
-import { groupInputs, isChanged, toComplete, type DocInput, type DocPreview, type DocSummary, type DocTemplate } from './docModel';
+import { groupInputs, isChanged, templatesByLanguage, toComplete, type DocInput, type DocPreview, type DocSummary, type DocTemplate } from './docModel';
 
 /** How long the typing rests before an input is saved. */
 const SAVE_MS = 600;
@@ -111,9 +111,18 @@ export function DocumentsDialog() {
   const chosen = useDocumentsDialog((s) => s.id);
   const [docs, setDocs] = useState<DocSummary[] | null>(null);
   const [templates, setTemplates] = useState<DocTemplate[]>([]);
+  const uiLang = useLang((s) => s.lang);
+  const byLang = useMemo(() => templatesByLanguage(templates, uiLang), [templates, uiLang]);
   const [preview, setPreview] = useState<DocPreview | null>(null);
   const [tab, setTab] = useState<'inputs' | 'info' | 'style'>('inputs');
   const [editing, setEditing] = useState(false);
+  // Opened on a document to edit (a notebook's calculation note, decision 3513): the editor, once.
+  const openEdit = useDocumentsDialog((s) => s.edit === true);
+  useEffect(() => {
+    if (!openEdit) return;
+    setEditing(true);
+    useDocumentsDialog.setState({ edit: false });
+  }, [openEdit]);
   const [busy, setBusy] = useState<string | null>(null);
   const [centre, setCentre] = useState<HTMLDivElement | null>(null);
   const info = useProjectInfo();
@@ -185,10 +194,21 @@ export function DocumentsDialog() {
   };
 
   if (!docs) return <PendingDialog title="Documents" />;
+  const templateItem = (tp: DocTemplate, other: boolean) => (
+    <li key={tp.id}>
+      <button type="button" data-field={`doc-template-${tp.id}`} title="A new document from this template, filled from the project" onClick={() => void make(tp.id)}>
+        <span className="doc-docs-name" data-no-i18n="">{tp.title}</span>
+        <span className="muted small" data-no-i18n="">{tp.description}</span>
+        {other && <span className="tag small" data-no-i18n="" title={t('The language the template is written in')}>{(tp.lang || 'ro').toUpperCase()}</span>}
+        {tp.indicative && <span className="tag small" title="A starting point: check its content against the authority's current requirements">Indicative</span>}
+        {tp.origin === 'project' ? <span className="tag small">This project</span> : tp.origin === 'library' ? <span className="tag small">This computer</span> : null}
+      </button>
+    </li>
+  );
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog documents" role="dialog" aria-label="Documents" data-dialog="documents" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">Documents</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">Documents</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body doc-body">
           <aside className="doc-side" data-field="doc-list">
             <h4>The project's documents</h4>
@@ -208,17 +228,16 @@ export function DocumentsDialog() {
             </ul>
             <h4><FilePlus2 size={13} /> New from template</h4>
             <ul className="doc-templates">
-              {templates.map((tp) => (
-                <li key={tp.id}>
-                  <button type="button" data-field={`doc-template-${tp.id}`} title="A new document from this template, filled from the project" onClick={() => void make(tp.id)}>
-                    <span className="doc-docs-name" data-no-i18n="">{tp.title}</span>
-                    <span className="muted small" data-no-i18n="">{tp.description}</span>
-                    {tp.indicative && <span className="tag small" title="A starting point: check its content against the authority's current requirements">Indicative</span>}
-                    {tp.origin === 'project' ? <span className="tag small">This project</span> : tp.origin === 'library' ? <span className="tag small">This computer</span> : null}
-                  </button>
-                </li>
-              ))}
+              {byLang.mine.map((tp) => templateItem(tp, false))}
             </ul>
+            {byLang.others.length > 0 && (
+              <details className="doc-templates-other" data-field="doc-templates-other">
+                <summary className="muted small" data-no-i18n="">{t('In other languages')} ({byLang.others.length})</summary>
+                <ul className="doc-templates">
+                  {byLang.others.map((tp) => templateItem(tp, true))}
+                </ul>
+              </details>
+            )}
           </aside>
           <div className="doc-centre" ref={setCentre} data-field="doc-preview">
             {!current && <p className="muted doc-empty">Choose a template on the left: the document is filled from the project, and what it cannot fill is marked.</p>}
@@ -247,8 +266,8 @@ export function DocumentsDialog() {
                         {missing.map((m) => (
                           <li key={m.key}>
                             <button type="button" className="link small" data-field={`doc-missing-${m.key}`} onClick={() => goTo(m)}
-                              title={m.kind === 'formula' ? 'A formula that does not read: change it in Edit' : m.where === 'inputs' ? 'Written in Inputs' : m.where === 'info' ? 'Written in Project information' : 'Comes from the model'}>
-                              {m.kind === 'table' ? <span>Table</span> : m.kind === 'view' ? <span>View</span> : m.kind === 'formula' ? <span>Formula</span> : null}
+                              title={m.kind === 'formula' ? 'A formula that does not read: change it in Edit' : m.kind === 'stale' ? 'Its cell\'s code or the model changed since it was made: Update runs its cell again in the notebook (Edit, the block selected)' : m.kind === 'result' ? 'The project keeps no such result: run its cell in the notebook, saved in the project' : m.where === 'inputs' ? 'Written in Inputs' : m.where === 'info' ? 'Written in Project information' : 'Comes from the model'}>
+                              {m.kind === 'table' ? <span>Table</span> : m.kind === 'view' ? <span>View</span> : m.kind === 'formula' ? <span>Formula</span> : m.kind === 'result' ? <span>Notebook result</span> : m.kind === 'stale' ? <span>Stale result</span> : null}
                               <span data-no-i18n={m.where === 'inputs' || m.kind ? '' : undefined}>{m.label}</span>
                             </button>
                           </li>
@@ -260,7 +279,7 @@ export function DocumentsDialog() {
             )}
           </aside>
         </div>
-        <footer className="dialog-foot">
+        <DialogFooter>
           {current && <>
             <button type="button" className={`btn${editing ? ' on' : ''}`} data-field="doc-edit" aria-pressed={editing} disabled={!shown}
               title={editing ? 'The document on its pages, as it prints' : 'Edit the document\'s text, fields, tables and pictures'} onClick={() => setEditing(!editing)}>
@@ -278,7 +297,7 @@ export function DocumentsDialog() {
           </>}
           {!current && <span className="grow" />}
           <button type="button" className="btn" onClick={close}>Close</button>
-        </footer>
+        </DialogFooter>
       </div>
     </div>
   );

@@ -11,6 +11,9 @@ namespace Lapin.Platform;
 /// </summary>
 public sealed class CoreModule : ILapinModule
 {
+    /// <summary>The stage a long <c>edit.batch</c> reports (its steps done of all, decision 3402): a script's progress, the window's overlay.</summary>
+    public const string BatchStage = "Running the batch";
+
     /// <summary>A storey's height from its base and top levels: the top must be above the base.</summary>
     static double TopToHeight(double @base, double top) =>
         top - @base > 1e-6 ? CheckHeight(Math.Round((top - @base) * 1e6) / 1e6) : throw new CommandException($"The top level ({top:0.00}) must be above the base level ({@base:0.00}).");
@@ -71,12 +74,14 @@ public sealed class CoreModule : ILapinModule
         // Classifications, keynotes and shared parameter definitions (docs/plan-user-extensibility.md §7.3).
         Classifications.Register(r);
         ParamFormulas.Register(r);
+        CalcLines.Register(r);
         // Every field a tag or a formula can read on an element, for the Parameters inspector (forum topic 84).
         FieldCatalog.Register(r);
         // Marks the user builds per category: a prefix, a suffix and a pattern of live text, numbers kept on the elements (decision 737).
         MarkRules.Register(r);
         // The R and U-value of layered walls, floors and roofs, worked out from their layers (issue #67, decision 717).
         Thermal.Register(r);
+        Condensation.Register(r);
         r.Service<IIfcElementSets>(new ThermalIfcSets());
         Images.Register(r);
         ProjectFonts.Register(r);
@@ -106,6 +111,8 @@ public sealed class CoreModule : ILapinModule
         r.Service<IProjectUpgrade>(new DraftLayers.ListUpgrade());
         // A site plan's north arrow and scale bar as annotations of its own (decision 722, issue #111).
         r.Service<IProjectUpgrade>(new SitePlans.KeysUpgrade());
+        // A value in a standard set's property IFC 4 does not define (Pset_RoofCommon's areas, Pset_ChimneyCommon's AcousticRating) moves to Lapin_Parameters.
+        r.Service<IProjectUpgrade>(new PsetNotIfc4Upgrade());
         // References move, turn, mirror, copy and rise like any element (decision 448).
         var references = new ReferencePlacement();
         r.Service<IElementPlacement>(references);
@@ -127,14 +134,20 @@ public sealed class CoreModule : ILapinModule
         // Whether the IFC exports write an IfcOwnerHistory (forum topic 387, issue 138).
         IfcOwnerHistorySetting.Register(r);
         ColourPalette.Register(r);
+        // The Quad's command sets kept in the project, for everyone who opens it (in-app report #296, decision 4181).
+        QuadSettings.Register(r);
         SkyScene.Register(r);
         // A 3D view's sun and render preset, the project's default day and hour (decisions 2630-2633).
         View3dLook.Register(r);
+        // What new elements take when nothing else is said ("★ Use for new", audit P13): a type, a style, a sheet's paper.
+        ToolDefaults.Register(r);
         // Where the sun is for the project's place (docs/plan-visualisation.md): the 3D view's sun, a sun study's.
         Sun.Register(r);
         // A view's sun shadows, drawn as filled areas under elevations, sections and site plans.
         ViewShadows.Register(r);
         Groups.Register(r);
+        // The Group Manager's visibility per group, for the project and per view (in-app report #269).
+        GroupDisplay.Register(r);
         // A group or a component given an IFC class: one element in schedules and IFC (decision 1203).
         ClassedGroups.Register(r);
         Arrays.Register(r);
@@ -144,6 +157,7 @@ public sealed class CoreModule : ILapinModule
         Attachments.Register(r);
         OutlineSplits.Register(r);
         HatchOrigins.Register(r);
+        TextureMaps.Register(r);
         StructuralUsage.Register(r);
         Components.Register(r);
         // The wholes an element is a part of, for drill-down picking.
@@ -173,7 +187,9 @@ public sealed class CoreModule : ILapinModule
         CutOrder.Register(r);
         StoreyMove.Register(r);
         StoreyCopy.Register(r);
+        Clips.Register(r);
         Links.Register(r);
+        LinkedModels.Register(r);
         // Send to renderer (docs/plan-render-bridge.md R2): the render links, the files Twinmotion and D5 reload.
         RenderLinks.Register(r);
         // Point clouds linked, indexed outside the model, streamed to the views (docs/point-clouds.md).
@@ -192,6 +208,9 @@ public sealed class CoreModule : ILapinModule
         ViewStyles.Register(r);
         Coordination.VoidDrawings.Register(r);
         ElementFaces.Register(r);
+        FaceLocks.Register(r);
+        // Elements' parts named by what they mean, for references in scripts (decision 3504).
+        ElementParts.Register(r);
         // Elements' bodies as exact planar faces, for programs working on solids (topologicpy; docs/python.md).
         ElementBodies.Register(r);
         Profiles.Register(r);
@@ -316,7 +335,8 @@ public sealed class CoreModule : ILapinModule
                 var e = ctx.Model.Get(id) ?? throw new CommandException("Which element?");
                 // A shared definition of that name gives its set and kind when the command gives none (docs/plan-user-extensibility.md §7.3).
                 var shared = a["pset"] == null && a["kind"] == null ? ParamDefs.Find(ctx.Model, name) : null;
-                var (pset, standardKind) = StandardPsets.Check(e.Class, (string?)a["pset"] ?? shared?.Pset, name);
+                // The class it is written as in IFC (an MEP box written as an outlet takes Pset_OutletTypeCommon, IfcReclass).
+                var (pset, standardKind) = StandardPsets.Check(IfcReclass.ClassFor(ctx.Services, ctx.Model, e), (string?)a["pset"] ?? shared?.Pset, name);
                 var list = e.Attrs["params"] is JsonArray old ? (JsonArray)old.DeepClone() : new JsonArray();
                 var existing = list.OfType<JsonObject>().FirstOrDefault(p => Params.Same(p, pset, name));
                 // A formula instead of a value (docs/plan-user-extensibility.md §5.3): worked out on every ask, never stored.
@@ -377,6 +397,86 @@ public sealed class CoreModule : ILapinModule
             return null;
         });
 
+        // A parameter renamed in its set (forum topic 451, Mike's point 1): {ids, pset?, name, to}; a standard set's property only to
+        // another of that set's names (its kind then that one's). Its value, formula and choices stay.
+        r.Command("element.renameParam", "Rename parameter", (ctx, a) =>
+        {
+            var name = ((string?)a["name"])?.Trim() is { Length: > 0 } n ? n : throw new CommandException("Which parameter?");
+            var to = ((string?)a["to"])?.Trim() is { Length: > 0 } t ? t : throw new CommandException("A parameter needs a name.");
+            var pset = (string?)a["pset"] is { Length: > 0 } ps && ps != StandardPsets.Own ? ps : null;
+            var ids = Driven.Rest(Args.Ids(a), Driven.Before(ctx, new DrivenEdit("element.renameParam", Args.Ids(a), a)));
+            if (ids.Count == 0) throw new CommandException("Which element?");
+            foreach (var id in ids)
+            {
+                var e = ctx.Model.Get(id) ?? throw new CommandException("Which element?");
+                if (e.Attrs["params"] is not JsonArray old || old.OfType<JsonObject>().FirstOrDefault(p => Params.Same(p, pset, name)) is not { } had) continue;
+                var (_, standardKind) = StandardPsets.Check(IfcReclass.ClassFor(ctx.Services, ctx.Model, e), pset, to);
+                if (!string.Equals(name, to, StringComparison.OrdinalIgnoreCase) && old.OfType<JsonObject>().Any(p => Params.Same(p, pset, to)))
+                    throw new CommandException($"{pset ?? StandardPsets.Own} already has „{to}”.");
+                var list = (JsonArray)old.DeepClone();
+                var entry = list.OfType<JsonObject>().First(p => Params.Same(p, pset, name));
+                entry["name"] = to;
+                if (standardKind != null && standardKind != (string?)entry["kind"])
+                {
+                    entry["kind"] = standardKind;
+                    entry.Remove("options");
+                    if (entry[ParamFormulas.Key] == null) entry["value"] = Params.Check(standardKind, ConvertedValue(entry["value"], standardKind), null);
+                }
+                var attrs = e.CloneAttrs();
+                attrs["params"] = list;
+                ctx.Replace(e.With(attrs: attrs));
+            }
+            return null;
+        });
+        // A property set renamed, or its parameters moved into another set (forum topic 451, Mike's point 1): {ids, pset, to}; „Lapin_Parameters”
+        // or empty for the user's own set. Into a standard set only when each of its parameters is one of that set's for the element's class.
+        r.Command("element.renamePset", "Rename property set", (ctx, a) =>
+        {
+            var pset = (string?)a["pset"] is { Length: > 0 } ps && ps != StandardPsets.Own ? ps : null;
+            var toGiven = ((string?)a["to"])?.Trim();
+            var ids = Driven.Rest(Args.Ids(a), Driven.Before(ctx, new DrivenEdit("element.renamePset", Args.Ids(a), a)));
+            if (ids.Count == 0) throw new CommandException("Which element?");
+            foreach (var id in ids)
+            {
+                var e = ctx.Model.Get(id) ?? throw new CommandException("Which element?");
+                if (e.Attrs["params"] is not JsonArray old) continue;
+                var cls = IfcReclass.ClassFor(ctx.Services, ctx.Model, e);
+                var list = (JsonArray)old.DeepClone();
+                var moving = list.OfType<JsonObject>().Where(p => string.Equals(Params.SetOf(p), pset, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (moving.Count == 0) continue;
+                string? to = null;
+                foreach (var p in moving)
+                {
+                    var (set, standardKind) = StandardPsets.Check(cls, toGiven, (string)p["name"]!);
+                    to = set;
+                    if (list.OfType<JsonObject>().Any(x => !moving.Contains(x) && Params.Same(x, set, (string)p["name"]!)))
+                        throw new CommandException($"{set ?? StandardPsets.Own} already has „{(string)p["name"]!}”.");
+                    if (set == null) p.Remove("pset"); else p["pset"] = set;
+                    if (standardKind != null && standardKind != (string?)p["kind"])
+                    {
+                        p["kind"] = standardKind;
+                        p.Remove("options");
+                        if (p[ParamFormulas.Key] == null) p["value"] = Params.Check(standardKind, ConvertedValue(p["value"], standardKind), null);
+                    }
+                }
+                if (string.Equals(to, pset, StringComparison.Ordinal)) continue;
+                var attrs = e.CloneAttrs();
+                attrs["params"] = list;
+                ctx.Replace(e.With(attrs: attrs));
+            }
+            return null;
+        });
+        // A value carried into a standard property's kind: a number stays one (a length, a count), yes/no from "true"/"yes", text as text; else none.
+        static JsonNode? ConvertedValue(JsonNode? v, string kind)
+        {
+            if (v == null) return null;
+            if (kind == "text") return JsonValue.Create(v is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : v.ToJsonString());
+            if (kind == "bool") return v is JsonValue b && b.TryGetValue<bool>(out var x) ? JsonValue.Create(x) : JsonValue.Create(((string?)(v as JsonValue)?.ToString())?.Trim().ToLowerInvariant() is "true" or "yes" or "1");
+            return Json.Number(v) is { } d && double.IsFinite(d) && (kind is not ("length" or "area") || d >= 0) ? JsonValue.Create(d) : null;
+        }
+
+        IfcReclass.Register(r);
+
         // A closed outline with every edge offset (ArcOutline.Offset, Archicad's "Offset all edges"): {points, arcs?, ellipses?, distance (m, outward
         // positive)} → {points, arcs (none when straight), from (each new edge's old one)}, or {problem} when it cannot be; nothing changes
         // in the model: the element's own update command writes it (the grips' "Offset outline", live while dragged).
@@ -432,18 +532,32 @@ public sealed class CoreModule : ILapinModule
         // Move, copy, rotate or mirror elements and annotations in plan (one undo step); a copy returns the new ids.
         // Several commands as one edit (one undo step): a grip shared by two walls moves both ends; each step keeps its own rules.
         // `label` names the step ("Facades" for a script's batch; Session.LabelOf), else it is "Edit".
+        // catalogue description: Several commands run in order as one edit, one undo step: if any step fails, none of them is kept.
         r.Command("edit.batch", "Edit", (ctx, a) =>
         {
+            // catalogue steps: The commands in order, each {"command": "<module>.<name>", "args": {…}} (args as that command takes them; none: {}),
+            // catalogue steps: e.g. [{"command": "architecture.addWall", "args": {"x1": 0, "y1": 0, "x2": 5, "y2": 0}}, {"command": "element.rename", "args": {…}}].
+            // catalogue steps: A step sees what the steps before it made; a batch cannot hold another batch.
+            // catalogue label: The undo step's name ("Edit" when absent).
+            // catalogue returns: the steps' results, in the order of the steps (null for a step that returns nothing)
             var catalog = ctx.Services as ModuleCatalog ?? throw new CommandException("No commands to batch here.");
             if (a["steps"] is not JsonArray steps || steps.Count == 0) throw new CommandException("A batch needs its steps.");
             if (a["label"] is { } label && (label is not JsonValue lv || !lv.TryGetValue<string>(out _))) throw new CommandException("A batch's label is a text.");
             var results = new JsonArray();
-            foreach (var step in steps)
+            // How far it is (decision 3402): a script's batch of thousands of bars ran for minutes with nothing to show; the
+            // steps done of all, for the caller (a script's progress, the window's overlay), and stopped by cancel.long between steps.
+            var (progress, stop) = (ctx.Query.Progress, ctx.Query.Cancellation);
+            for (var i = 0; i < steps.Count; i++)
             {
+                if (stop.IsCancellationRequested) throw new CommandException($"Cancelled after {i} of {steps.Count} steps: nothing was changed.");
+                var step = steps[i];
                 var name = (string?)step?["command"] ?? throw new CommandException("A step needs its command.");
                 if (name == "edit.batch") throw new CommandException("A batch cannot hold another batch.");
                 var entry = catalog.Command(name) ?? throw new CommandException($"Unknown command „{name}”.");
-                results.Add(entry.Handler(ctx, step!["args"] as JsonObject ?? [])?.DeepClone());
+                var stepArgs = step!["args"] as JsonObject ?? [];
+                var answered = ctx is CommandContext { AnsweredByRun: { } run } ? run(name, stepArgs) : null;
+                results.Add((answered ?? entry.Handler(ctx, stepArgs))?.DeepClone());
+                progress?.Invoke(BatchStage, i + 1, steps.Count);
             }
             return results;
         });
@@ -457,7 +571,8 @@ public sealed class CoreModule : ILapinModule
             return new JsonObject { ["changed"] = Pins.Set(ctx, ids, pinned) };
         });
 
-        // Link a locked element to a grid axis or reference plane (issue #37): {ids, target: {kind: "axis", gridId, tag} | {kind: "plane", id} | null}.
+        // Link a locked element to a grid axis or reference plane (issue #37): {ids, target: {kind: "axis", gridId, tag} | {kind: "plane", id} | null};
+        // or to an element's named face (forum topic 421, item 4, A3): {kind: "face", id, face: role} (FaceLocks).
         r.Command("element.lockTo", "Lock to axis or reference plane", (ctx, a) =>
         {
             var ids = Args.Ids(a).ToList();
@@ -476,7 +591,9 @@ public sealed class CoreModule : ILapinModule
                     if ((string?)target["id"] is not { Length: > 0 } pid || ctx.Model.Get(pid) is not { Class: Views.Class } pv || pv.Str("kind") != "plane")
                         throw new CommandException("There is no such reference plane.");
                 }
-                else throw new CommandException("Target kind must be axis or plane.");
+                else if (kind == FaceLocks.Kind)
+                    return new JsonObject { ["changed"] = FaceLocks.Lock(ctx, ids, FaceLocks.Resolve(ctx, target)) };
+                else throw new CommandException("Target kind must be axis, plane or face.");
             }
             return new JsonObject { ["changed"] = Pins.LockTo(ctx, ids, target) };
         });
@@ -577,7 +694,8 @@ public sealed class CoreModule : ILapinModule
         });
 
         // Align (Revit's; forum topics 109, 170, 171): {ids, reference: [a, b], line: [a, b], referenceId?, lock?, frame?}: the
-        // elements moved square to the reference until the line picked on them lies on it, by element.transform's move.
+        // elements moved square to the reference until the line picked on them lies on it, by element.transform's move. In 3D,
+        // {ids, referencePlane: {point, normal}, plane: {point, normal}, referenceId?, rotate?, lock?}: two faces (decision 4040).
         r.Command("element.align", "Align", (ctx, a) => ElementAlign.Run(ctx, a));
 
         // Copies in a row or round a centre (decision 448), or along a path, kept as an arrangement (decision 481, Arrays):
@@ -598,12 +716,31 @@ public sealed class CoreModule : ILapinModule
             // What is pinned stays (decision 449).
             Pins.Refuse(ids.Concat(groups).Select(id => ctx.Model.Get(id)).OfType<Entity>());
             var groupsTouched = groups.Concat(ids.Select(id => Groups.Of(ctx.Model, id)?.Id).OfType<string>()).Distinct().ToList();
+            // A storey goes with its plan's own: the views saved of it and what is drawn on them (lines, texts, dimensions), which
+            // nothing could show, pick or delete once it is gone (audit 24.12.2026, E7). A site plan it hosted moves to the storey
+            // a site plan stands on among those left.
+            ids = WithStoreyPlans(ctx, ids);
             // What a module's elements still use stays (an entourage kind with figures, its picture), whatever the order asked.
             var deleting = ids.ToHashSet();
             // A view on a sheet stays until it is taken off the sheet (forum topic 207): the whole deletion is refused, one step.
             Sheets.RefuseDeletingPlaced(ctx.Model, deleting);
             foreach (var id in deleting)
                 if (ctx.Model.Get(id) is { } x) foreach (var d in ctx.Services.All<IDeletion>()) d.Check(ctx.Model, x, deleting);
+            // The doors and windows in a referenced wall's openings (an imported wall's, ReferenceFills) go with it, as a native
+            // wall's do, and the result says so (report #384: they went silently); with keepHosted they stay, references filling nothing.
+            // catalogue keepHosted: true: the doors and windows in an imported (reference) wall's openings stay when it is deleted, free references filling nothing; by default they go with it and the result lists them (alsoDeleted).
+            var keepHosted = a["keepHosted"] is JsonValue kh && kh.TryGetValue<bool>(out var keep) && keep;
+            var hostedGoing = new List<string>();
+            foreach (var id in deleting)
+            {
+                if (ctx.Model.Get(id) is not { } host || !StoredBodies.Has(host)) continue;
+                var fillers = ReferenceFills.Fillers(host).Distinct().Where(x => !deleting.Contains(x) && ctx.Model.Get(x) is { } door && StoredBodies.Has(door)).ToList();
+                if (fillers.Count == 0) continue;
+                if (!keepHosted) { hostedGoing.AddRange(fillers); continue; }
+                var now = host;
+                foreach (var filler in fillers) if (ReferenceFills.Without(now, filler) is { } attrs) { now = now.With(attrs: attrs); }
+                if (!ReferenceEquals(now, host)) ctx.Replace(now);
+            }
             // What names the elements going (a room's finish, a bar's host) is put right while they are all still there.
             foreach (var f in ctx.Services.All<IDeletionFollowers>()) f.Deleting(ctx, deleting);
             var bodies = new HashSet<string>();
@@ -639,8 +776,54 @@ public sealed class CoreModule : ILapinModule
             }
             foreach (var g in groups) if (ctx.Model.Get(g) is { } x && !Groups.KeptForAbsent(ctx, x)) ctx.Remove(g);
             Groups.DropEmpty(ctx, groupsTouched);
-            return null;
+            // catalogue returns: null, or {alsoDeleted: [ids], warning} when doors or windows in a deleted imported wall's openings went with it (keepHosted: true keeps them)
+            var also = hostedGoing.Distinct().Where(x => ctx.Model.Get(x) == null).ToList();
+            if (also.Count == 0) return null;
+            return new JsonObject
+            {
+                ["alsoDeleted"] = new JsonArray([.. also.Select(x => (JsonNode)x)]),
+                ["warning"] = $"{also.Count} door(s) or window(s) in the deleted wall's openings were deleted with it; delete with keepHosted: true to keep them.",
+            };
         });
+    }
+
+    /// <summary>
+    /// The ids to delete, with each storey's plan views (those saved of it, <c>storeyId</c>) and what is drawn on its plan
+    /// (<c>viewId</c> <c>plan:&lt;storey&gt;</c> or one of those views); a site plan it hosts moves to <see cref="SitePlans.Host"/>
+    /// of the storeys left instead. A storey that still has elements on it is refused later, as before.
+    /// </summary>
+    static List<string> WithStoreyPlans(ICommandContext ctx, List<string> ids)
+    {
+        var storeys = ids.Where(id => ctx.Model.Get(id) is { Class: IfcClass.BuildingStorey }).ToHashSet();
+        if (storeys.Count == 0) return ids;
+        var views = new HashSet<string>(storeys.Select(s => StoreyPlans.Prefix + s));
+        var sites = new List<Entity>();
+        foreach (var v in ctx.Model.OfClass(Views.Class))
+            if (v.Str("storeyId") is { } sid && storeys.Contains(sid))
+            {
+                if (SitePlans.Of(v) != null) sites.Add(v);
+                else views.Add(v.Id);
+            }
+        if (sites.Count > 0)
+        {
+            var left = Spatial.Storeys(ctx.Model).Where(s => !storeys.Contains(s.Id)).ToList();
+            var host = left.OrderBy(s => Math.Abs(s.Num("elevation"))).ThenBy(s => s.Num("elevation")).FirstOrDefault();
+            foreach (var v in sites)
+            {
+                if (host == null) { views.Add(v.Id); continue; }
+                var attrs = v.CloneAttrs();
+                attrs["storeyId"] = host.Id;
+                ctx.Replace(v.With(attrs: attrs));
+            }
+        }
+        var more = new List<string>();
+        foreach (var e in ctx.Model.Entities)
+            if (views.Contains(e.Id) || e.Str("viewId") is { } on && views.Contains(on)) more.Add(e.Id);
+        if (more.Count == 0) return ids;
+        var all = ids.ToHashSet();
+        var extra = more.Where(all.Add).ToList();
+        Pins.Refuse(extra.Select(ctx.Model.Get).OfType<Entity>());
+        return [.. ids, .. extra];
     }
 }
 
@@ -750,7 +933,8 @@ public static class ElementTransform
             ids = Driven.Rest(ids, driven);
         }
         // What is attached to them goes with them (a void cut into a member's face, a group's or one's alone; a user's report).
-        ids = WithAttached(ctx, ids, copy);
+        var along = copy ? new Dictionary<IAttachedElements, HashSet<string>>() : null;
+        ids = WithAttached(ctx, ids, copy, along);
         var all = ids.Select(id => ctx.Model.Get(id)).OfType<Entity>()
             .Where(e => e.Class is not (IfcClass.Project or IfcClass.Site or IfcClass.Building or IfcClass.BuildingStorey)).ToList();
         // The model's own edit when the view's is not it (a section's or an elevation's): a move along the view and up, a mirror
@@ -857,6 +1041,10 @@ public static class ElementTransform
         // The followers are told what the copies host too (a door's tag copied with its wall tags the copy's door; in-app report #250).
         var named = copy ? CopyLinks.Remap(ctx, copies, keepLinks) : copies;
         foreach (var (f, state) in followers) f.After(ctx, state, t, inHost, moving, selected, named);
+        // What only a copy took along is told its copies (a plain solid subtracted from a copied one: its copy cuts only; #374).
+        if (along != null)
+            foreach (var (x, taken) in along)
+                if (taken.Where(copies.ContainsKey).ToDictionary(id => id, id => copies[id]) is { Count: > 0 } theirs) x.CopiedAlong(ctx, theirs);
         // Elements copied together keep their joins: a corner or a T between two of them joins their copies the same way.
         if (copy)
             foreach (var r in copies.Keys.SelectMany(id => ctx.Model.RelationsOf(id, IfcClass.RelConnectsPathElements)).DistinctBy(r => r.Id).Where(r => copies.ContainsKey(r.Relating) && r.Related.All(copies.ContainsKey)).ToList())
@@ -911,7 +1099,8 @@ public static class ElementTransform
     /// The ids with what the modules attach to them (<see cref="IAttachedElements"/>), until nothing more comes (a void cutting
     /// a union's tool). A pinned one is left where it is when they move (decision 449), and copied with them.
     /// </summary>
-    public static List<string> WithAttached(ICommandContext ctx, List<string> ids, bool copy)
+    /// <param name="along">For a copy: what each module takes along for a copy only (<see cref="IAttachedElements.CopiedAlong(IModelView, IReadOnlySet{string})"/>), filled here.</param>
+    public static List<string> WithAttached(ICommandContext ctx, List<string> ids, bool copy, Dictionary<IAttachedElements, HashSet<string>>? along = null)
     {
         var attaching = ctx.Services.All<IAttachedElements>().ToList();
         if (attaching.Count == 0) return ids;
@@ -927,6 +1116,17 @@ public static class ElementTransform
                 o.Add(id);
                 fresh = true;
             }
+            if (fresh || !copy || along == null) continue;
+            // Nothing more attached: what goes with a copy only, then what is attached to that in turn.
+            foreach (var x in attaching)
+                foreach (var id in x.CopiedAlong(ctx.Model, carried).Distinct().ToList())
+                {
+                    if (carried.Contains(id) || ctx.Model.Get(id) is null) continue;
+                    carried.Add(id);
+                    o.Add(id);
+                    (along.TryGetValue(x, out var set) ? set : along[x] = []).Add(id);
+                    fresh = true;
+                }
         }
         return o;
     }
@@ -977,8 +1177,13 @@ public static class Spatial
     public static Entity? ParentOf(IModelView m, string id) =>
         StoreyOf(m, id) ?? m.RelatingOf(id, IfcClass.RelAggregates);
 
+    /// <summary>
+    /// The element <paramref name="id"/> names, of <paramref name="ifcClass"/>: refused as <see cref="Refusal.NotFound"/> when the
+    /// model does not hold it, <see cref="Refusal.WrongKind"/> when it is of another class (the detail as it always said).
+    /// </summary>
     public static Entity Require(IModelView m, string? id, string ifcClass) =>
-        id != null && m.Get(id) is { } e && e.Class == ifcClass ? e : throw new CommandException($"There is no {ifcClass} {id}.");
+        id != null && m.Get(id) is { } e ? e.Class == ifcClass ? e : throw Refusal.NotOfKind(e, ifcClass, $"There is no {ifcClass} {id}.")
+            : throw Refusal.Gone(id, ifcClass);
 
     /// <summary>The project, site and building, made when the model has none yet.</summary>
     public static Entity EnsureBuilding(IEdit edit) => EnsureBuilding(edit, null);
@@ -993,7 +1198,7 @@ public static class Spatial
         var project = Project(edit.Model);
         if (project == null)
         {
-            project = new Entity(IdOf(edit, seed?.Project.Id), IfcClass.Project, seed?.Project.Name ?? "Project", new JsonObject { ["lengthUnit"] = "METRE", [ViewDetail.RevKey] = 1, [MaterialHatchUpgrade.RevKey] = MaterialHatchUpgrade.Rev, [ViewFilterUpgrade.RevKey] = ViewFilterUpgrade.Rev, [ViewStyles.StructureRevKey] = ViewStyles.StructureRev, [ViewStyles.FloorHatchRevKey] = ViewStyles.FloorHatchRev, [ViewStyles.FurnitureMaskRevKey] = ViewStyles.FurnitureMaskRev, [MaterialStandards.LookRevKey] = MaterialStandards.LookRev, [ProjectRevs.CurtainKeysKey] = ProjectRevs.CurtainKeys });
+            project = new Entity(IdOf(edit, seed?.Project.Id), IfcClass.Project, seed?.Project.Name ?? "Project", new JsonObject { ["lengthUnit"] = "METRE", [ViewDetail.RevKey] = 1, [MaterialHatchUpgrade.RevKey] = MaterialHatchUpgrade.Rev, [ViewFilterUpgrade.RevKey] = ViewFilterUpgrade.Rev, [ViewStyles.StructureRevKey] = ViewStyles.StructureRev, [ViewStyles.FloorHatchRevKey] = ViewStyles.FloorHatchRev, [ViewStyles.FurnitureMaskRevKey] = ViewStyles.FurnitureMaskRev, [MaterialStandards.LookRevKey] = MaterialStandards.LookRev, [ProjectRevs.CurtainKeysKey] = ProjectRevs.CurtainKeys, [ProjectRevs.LoftMatchKey] = ProjectRevs.LoftMatch, [ProjectRevs.DimRulesKey] = ProjectRevs.DimRules, [ProjectRevs.PartCutsKey] = ProjectRevs.PartCuts });
             edit.Add(project);
         }
         var site = edit.Model.OfClass(IfcClass.Site).FirstOrDefault();
@@ -1098,10 +1303,14 @@ public static class Materials
     public static Entity Ensure(IEdit edit, string name, string? color = null)
     {
         if (Find(edit.Model, name) is { } found) return found;
-        var m = new Entity(edit.NewId(), IfcClass.Material, name, new JsonObject { ["color"] = color ?? DefaultColor(name) });
+        var m = Fresh(edit.NewId(), name, color);
         edit.Add(m);
         return m;
     }
+
+    /// <summary>A material as <c>material.create</c> starts one: the colour given, else the one its name suggests.</summary>
+    public static Entity Fresh(string id, string name, string? color = null) =>
+        new(id, IfcClass.Material, name, new JsonObject { ["color"] = color ?? DefaultColor(name) });
 
     /// <summary>The material categories the interface offers (IfcMaterial.Category; any other text is kept as given).</summary>
     public static readonly string[] Categories = ["Structure", "Finish", "Insulation", "Membrane", "Other"];
@@ -1140,8 +1349,28 @@ public static class Materials
     /// <summary>The colour a material without one of its own is drawn in (a light grey), and an element without a material.</summary>
     public const string Placeholder = "#c9ced6";
 
+    /// <summary>
+    /// A material's colour in the project: its own; else, when it has an image of its own (<c>textureImage</c>), the image's
+    /// average colour (GitHub issue #236: a photo-textured material printed grey on sheets); else as <see cref="ColorOf(Entity)"/>.
+    /// The one resolver of what fills a material's faces on drawings, sheets and in the 3D's flat colours; worked out on every read.
+    /// </summary>
     public static string ColorOf(IModelView m, string? materialId) =>
-        materialId != null && m.Get(materialId) is { } mat ? ColorOf(mat) : Placeholder;
+        materialId != null && m.Get(materialId) is { } mat ? (HasOwnColour(mat) ? mat.Str("color")! : TextureColourOf(m, mat) ?? ColorOf(mat)) : Placeholder;
+
+    /// <summary>Whether a material has a colour of its own: one set, other than the grey placeholder.</summary>
+    public static bool HasOwnColour(Entity mat) =>
+        mat.Str("color") is { } own && !string.Equals(own, Placeholder, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The average colour of a material's own image (<see cref="Images.AverageOf"/>), or null: no image, or none worked out yet.</summary>
+    public static string? TextureColourOf(IModelView m, Entity mat) =>
+        mat.Class == IfcClass.Material && Images.Of(m, mat) is { } image ? Images.AverageOf(image) : null;
+
+    /// <summary>
+    /// The colour a material's drawn fill (<c>fill: "material"</c>) takes from its image when it has none of its own, for
+    /// <see cref="Lapin.Drawing.MaterialGraphics.Resolve"/>; null when its own colour (or its lack of one) stands as before.
+    /// </summary>
+    public static string? FillTextureColour(IModelView m, Entity? mat) =>
+        mat != null && !HasOwnColour(mat) ? TextureColourOf(m, mat) : null;
 
     /// <summary>
     /// A material's colour: its own; else the one its name gives (<see cref="DefaultColor"/>); else, while it has none but the plain

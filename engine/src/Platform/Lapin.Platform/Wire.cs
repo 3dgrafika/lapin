@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Lapin.Model;
 
 namespace Lapin.Platform;
 
@@ -31,11 +32,56 @@ public sealed record PlanItemDto(string Kind, bool Closed, double[] Points, stri
 /// segment (A, B, both faces' normals): the 3D view draws one where its faces turn differently from the camera, the surface's
 /// outline (decision 1773); null when it has none.</para>
 /// <para><see cref="Grain"/>: a board's grain [x, y, z] in the part's coordinates when one is set (decision 1573): its texture is laid along it.</para>
+/// <para><see cref="Of"/>: a part that is another one's render placed (a free bar set's copies, bars of one shape in other sets: decision
+/// 3472), sent as that render's mesh (<see cref="Diff.Meshes"/>, once) and a placement, its own arrays empty; null for a part drawn
+/// from its own arrays. Its name, colour, material, layers modes, key and grain are its own.</para>
+/// <para><see cref="Uv"/>: its texture coordinates, metres (u v a vertex: a texture of w × h metres divides them), when its mapping is not
+/// today's box (a material's flat, cylinder or sphere projection, an element's or a wall layer's own origin or rotation: GitHub #265,
+/// #266, decision 3935), worked out by <see cref="Lapin.Geometry.TextureProjection"/> as the mesh exports work them out; null: the
+/// interface lays the box as it always did. Such a part has no coarser copies (they would need coordinates of their own).</para>
 /// </summary>
-public sealed record RenderPart(string Name, string Color, float[] Positions, float[] Normals, int[] Indices, float[] Edges, string? Material = null, string[]? HiddenBy = null, IReadOnlyList<RenderLod>? Lods = null, string? Key = null, double[]? Grain = null, float[]? Soft = null)
+public sealed record RenderPart(string Name, string Color, float[] Positions, float[] Normals, int[] Indices, float[] Edges, string? Material = null, string[]? HiddenBy = null, IReadOnlyList<RenderLod>? Lods = null, string? Key = null, double[]? Grain = null, float[]? Soft = null, PartRef? Of = null)
 {
+    /// <summary>Its texture coordinates in metres when its mapping is not the box (see the record's remarks); null otherwise.</summary>
+    public float[]? Uv { get; init; }
+
+    /// <summary>
+    /// The part with its texture mapping, when it has one of its own (<see cref="TextureMaps.Map"/>): its mesh with the seam's
+    /// vertices again and its coordinates, no coarser copies; else as it is.
+    /// </summary>
+    public RenderPart Mapped(IModelView m, Entity? element, Lapin.Geometry.TriMesh mesh)
+    {
+        if (TextureMaps.Map(m, element, Material, Key, mesh) is not { } uv) return this;
+        return this with { Positions = uv.Positions, Normals = uv.Normals, Indices = uv.Indices, Lods = null, Uv = uv.Uv };
+    }
+
     /// <summary>A part's grain as it travels: three numbers, or null when none is set.</summary>
     public static double[]? GrainOf(GeometryPart p) => p.Grain is { } g ? [Math.Round(g.X, 6), Math.Round(g.Y, 6), Math.Round(g.Z, 6)] : null;
+
+    /// <summary>
+    /// The part with arrays of its own: a part sent as another's render placed (<see cref="Of"/>) is that render's part placed by its
+    /// matrix (what the interface draws: tests, tools); any other as it is. Null when <paramref name="meshes"/> lacks its mesh.
+    /// </summary>
+    public RenderPart? Placed(Func<string, SharedMesh?> meshes)
+    {
+        if (Of is not { } of) return this;
+        if (meshes(of.Mesh) is not { } mesh || of.Part < 0 || of.Part >= mesh.Parts.Count) return null;
+        var m = of.Matrix;
+        var src = mesh.Parts[of.Part];
+        var placed = Lapin.Platform.Session.TurnedPart(src, new(m[0], m[1], m[2]), new(m[3], m[4], m[5]), new(m[6], m[7], m[8]), new(m[9], m[10], m[11]));
+        return placed with { Name = Name, Color = Color, Material = Material, HiddenBy = HiddenBy, Key = Key, Grain = Grain, Of = null };
+    }
+}
+
+/// <summary>
+/// A part drawn as a part of a shared mesh placed (<see cref="RenderPart.Of"/>, decision 3472): <see cref="Mesh"/> the mesh's id (in
+/// <see cref="Diff.Meshes"/>), <see cref="Part"/> its part, <see cref="Matrix"/> 12 numbers as <see cref="RenderInstance.Matrix"/>'s (the
+/// images of X, Y, Z and the origin): a move, or a turn and a move.
+/// </summary>
+public sealed record PartRef(string Mesh, int Part, float[] Matrix)
+{
+    /// <summary>The mesh itself, for the diff that sends it first (the engine's own: never on the wire).</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public SharedMesh? Source { get; init; }
 }
 
 /// <summary>
@@ -102,7 +148,20 @@ public sealed record RenderItem(
     /// <summary>Lines in space with no body (CAD linework with heights): x y z pairs, a segment each six numbers, drawn in <see cref="Color"/>.</summary>
     float[]? Lines = null,
     /// <summary>True when <see cref="Lines"/> are a ghost (<see cref="ElementGeometry.GhostLines"/>: a cutter's edges); null otherwise.</summary>
-    bool? GhostLines = null);
+    bool? GhostLines = null,
+    /// <summary>True when the ghost <see cref="Lines"/> keep their colour when the element is lit (<see cref="ElementGeometry.GhostReference"/>: a driving body); null otherwise.</summary>
+    bool? GhostReference = null,
+    /// <summary>The edges the seams took away (<see cref="RenderJoint"/>, GitHub #263); null when none.</summary>
+    IReadOnlyList<RenderJoint>? Joints = null);
+
+/// <summary>
+/// Edges of an element's part the seams took away (<see cref="Lapin.Geometry.Seams"/>: its surface goes on there into a neighbour of
+/// the same material), with the neighbours whose faces take them (GitHub #263, decision 3916). The 3D view draws them while every
+/// one of <see cref="By"/> is hidden (a storey left out, an element hidden, a section box taking it away), so a wall whose storey
+/// below is hidden gets its bottom edge back, as the drawings have it. <see cref="Part"/>: the part's index in the item's parts (a
+/// copy's: in its mesh's); <see cref="Edges"/>: six numbers a segment, in world coordinates.
+/// </summary>
+public sealed record RenderJoint(int Part, IReadOnlyList<string> By, float[] Edges);
 
 /// <summary>
 /// An element drawn as an instance of a shared mesh (<see cref="SharedMesh"/>, docs/plan-instancing.md):
@@ -111,12 +170,26 @@ public sealed record RenderItem(
 /// <para><see cref="Edges"/>: a copy's edges where a neighbour trims them (the seams, decision 2431), per part of the mesh, in the mesh's own
 /// coordinates; null (or a null entry): the mesh part's own edges.</para>
 /// </summary>
-public sealed record RenderInstance(string Mesh, float[] Matrix, bool? Element = null, IReadOnlyList<float[]?>? Edges = null);
+/// <remarks><see cref="Uvs"/> (GitHub #340, decision 4743): per part of the mesh, a copy's own texture coordinates in metres, worked out
+/// on the part placed (the box in the world, turned by its material), for a part whose texture lies in the world
+/// (<see cref="GeometryPart.WorldTexture"/>: a reveal); null (or a null entry): the mesh's, in its own frame.</remarks>
+public sealed record RenderInstance(string Mesh, float[] Matrix, bool? Element = null, IReadOnlyList<float[]?>? Edges = null, IReadOnlyList<float[]?>? Uvs = null);
 
-/// <summary>A mesh many elements are drawn with, in its own coordinates, part by part.</summary>
+/// <summary>A mesh many elements are drawn with, in its own coordinates, part by part (or the render many parts are drawn with: <see cref="PartRef"/>).</summary>
 public sealed record SharedMesh(string Id, IReadOnlyList<RenderPart> Parts, float[] Box);
 
-public sealed record DocState(bool CanUndo, bool CanRedo, string? UndoLabel, string? RedoLabel, bool Dirty, string? Path, int NodeCount, int EdgeCount);
+/// <param name="Adjust">The caller's last step when Adjust last operation can do it again with other values (docs/plan-adjust-last.md); null otherwise.</param>
+public sealed record DocState(bool CanUndo, bool CanRedo, string? UndoLabel, string? RedoLabel, bool Dirty, string? Path, int NodeCount, int EdgeCount, AdjustState? Adjust = null);
+
+/// <summary>
+/// The last step Adjust last operation offers (docs/plan-adjust-last.md, decision 4801): its command, its undo label, its sequence
+/// number (a new one at each adjustment), the values it can take again, and the ids it touched or was given (what a selection may
+/// name without making the panel stale; empty when there are too many to send).
+/// </summary>
+public sealed record AdjustState(string Command, string Label, long Seq, IReadOnlyList<AdjustValue> Params, IReadOnlyList<string> Ids);
+
+/// <summary>One value of <see cref="AdjustState"/>: its argument's name, its kind (length, angle, count, factor, vector: lengths), its value (one number, or a vector's), its bounds.</summary>
+public sealed record AdjustValue(string Name, string Kind, IReadOnlyList<double> Value, double? Min = null, double? Max = null);
 
 public sealed record Diff(
     long Version,
@@ -175,9 +248,11 @@ public sealed record OverrideInfo(string Kind, string Name, string Module);
 /// <summary>
 /// A product: an edition, the modules it is made of (UI and engine alike); what a new project of it starts with
 /// (its storeys; none said: foundations, ground and first floor) and the disciplines its browser groups views by
-/// (none said: architecture, structure, MEP) — a civil edition starts on one site level, its views civil.
+/// (none said: architecture, structure, MEP) — a civil edition starts on one site level, its views civil. <paramref name="Sideload"/>:
+/// whether it loads extensions installed from a file (docs/plan-extension-sideload.md §3; false for a company's or a classroom's
+/// build), true unless it says false.
 /// </summary>
-public sealed record ProductManifest(string Id, string Name, string[] Modules, string[]? Extensions = null, ProductStorey[]? Storeys = null, string[]? Disciplines = null);
+public sealed record ProductManifest(string Id, string Name, string[] Modules, string[]? Extensions = null, ProductStorey[]? Storeys = null, string[]? Disciplines = null, bool? Sideload = null);
 
 /// <summary>A storey a new project of a product starts with: its name, base level and height (m).</summary>
 public sealed record ProductStorey(string Name, double Elevation, double Height);

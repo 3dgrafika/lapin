@@ -12,6 +12,7 @@ import { useUi } from '../app/store';
 import { importDxf, importIfc, linkDxf, linkPointCloud, newProject, openProject, saveProject, importFragments, importBos, importSdnf, linkLapin, importMesh, importTrace, importProjectTypes, isDesktop } from '../engine/files';
 import { openOptimize } from '../engine/ifcOptimize';
 import { engineInBrowser } from '../engine/session';
+import { sideloadOff } from '../platform/extensions/moduleKind';
 import { hasModule } from '../platform/brand';
 import { leave } from '../engine/share';
 import { getLatest } from '../engine/remote';
@@ -57,8 +58,9 @@ export function baseFileActions(): FileAction[] {
     // A scan linked (LAS, LAZ, E57, PLY, XYZ, PTS, CSV; docs/point-clouds.md), kept outside the project.
     { id: 'file.linkPointCloud', label: 'Link point cloud…', run: () => linkPointCloud() },
     // A DXF linked, read-only, kept outside the project (forum topic 434, decision 2400): drawn and snapped to, imported later if wanted.
-    { id: 'file.linkDxf', label: 'Link DXF…', run: () => linkDxf() },
-    { id: 'file.importDxf', label: 'Import DXF…', run: () => importDxf() },
+    // A DWG too (DWG 2004 to 2018, read by Lapin's DWG reader into the same drawing): the same dialog and options.
+    { id: 'file.linkDxf', label: 'Link DXF or DWG…', run: () => linkDxf() },
+    { id: 'file.importDxf', label: 'Import DXF or DWG…', run: () => importDxf() },
     { id: 'file.importTrace', label: 'Import PDF or image…', run: () => importTrace() },
     { id: 'file.importMesh', label: 'Import mesh (OBJ, STL, glTF, PLY, DAE)…', run: () => importMesh() },
     // Manage → Publish…: the sheets and views printed or sent out (also on the top bar's quick-access group).
@@ -66,6 +68,8 @@ export function baseFileActions(): FileAction[] {
     { id: 'file.exportMesh', label: 'Export 3D (glTF, USD, DAE)…', run: dialog('exportMesh') },
     // Send to renderer (docs/plan-render-bridge.md R3): a live file Twinmotion or D5 reloads; desktop only (the browser has no file to keep).
     { id: 'file.sendToRenderer', label: 'Send to renderer…', menu: 'send-to-renderer', shown: () => !engineInBrowser, run: dialog('sendToRenderer') },
+    // Send to Blender (forum topic 319): the model written into a folder the Lapin LiveSync add-on reloads; desktop only (the browser has no folder to write).
+    { id: 'file.sendToBlender', label: 'Send to Blender…', menu: 'send-to-blender', shown: () => !engineInBrowser, run: dialog('sendToBlender') },
     // The project as one .html that any browser opens, and that Lapin opens again (decision 482, docs/html-export.md).
     { id: 'file.exportHtml', label: 'Lapin for the browser (.html)…', menu: 'export-html', run: dialog('exportHtml') },
     // Speckle (docs/plan-speckle.md, S1): the model sent to a Speckle server; desktop only, where the product has the module.
@@ -83,6 +87,8 @@ export function baseFileActions(): FileAction[] {
     { id: 'file.connectAgent', label: 'Connect an AI agent…', menu: 'connect-agent', shown: () => isDesktop(), run: dialog('connectAgent') },
     // Lapin Extensions (docs/plan-extensions.md): content packs from the catalogue, into Lapin's own libraries.
     { id: 'file.extensions', label: 'Extensions…', menu: 'extensions', run: dialog('extensions') },
+    // A package or folder from the user's own disk, installed after the dialog says what it holds (decision 3512).
+    { id: 'file.installExtension', label: 'Install extension from file…', menu: 'install-extension', shown: () => !engineInBrowser && !sideloadOff(), run: () => { void import('../platform/extensions/sideload').then((m) => m.installFromFile()); } },
     // Server and collaboration (docs/remote.md): the project's history and its remote, a server or a folder.
     // In the browser they reach the CDE server the page is served by (its engine's remote is asynchronous, the same client as the
     // desktop's: Atrium docs/plan-cde-web.md, W2; same origin, so no other server); without one they stay in the desktop app.
@@ -96,6 +102,8 @@ export function baseFileActions(): FileAction[] {
     { id: 'file.preferences', label: 'Preferences…', keys: 'app.preferences', run: dialog('preferences') },
     { id: 'file.startScreen', label: 'Start screen', run: () => useUi.setState({ screen: 'start' }) },
     { id: 'file.leave', label: 'Leave session', run: () => leave() },
+    // The desktop app closed from its menu (GitHub #342: only its window's × closed it), asking about unsaved work as the × does.
+    { id: 'file.exit', label: 'Exit', menu: 'exit', shown: () => isDesktop(), run: () => { void import('@tauri-apps/api/window').then((w) => w.getCurrentWindow().close()); } },
   ];
 }
 
@@ -109,13 +117,14 @@ export const HOST_SECTIONS: FileSection[] = [
   {
     ids: [
       { sub: 'Import', ids: ['file.importProjectTypes', 'file.importIfc', 'file.importFragments', 'file.importBos', 'file.importSdnf', 'file.linkIfc', 'file.linkLapin', 'file.linkPointCloud', 'file.linkDxf', 'file.importDxf', 'file.importTrace', 'file.importMesh', 'file.archicadLibraryParts'] },
-      { sub: 'Export', ids: ['file.exportExchange', 'file.exportSelection', 'file.exportJg', 'file.exportEnergy', 'file.exportMesh', 'file.sendToRenderer', 'file.exportHtml', 'file.publish'] },
+      { sub: 'Export', ids: ['file.exportExchange', 'file.exportSelection', 'file.exportJg', 'file.exportEnergy', 'file.exportMesh', 'file.sendToRenderer', 'file.sendToBlender', 'file.exportHtml', 'file.publish'] },
       { sub: 'Collaborate', ids: ['file.speckleSend', 'file.speckleReceive', 'file.archicadReceive', 'file.archicadUpdate', 'file.archicadSend', 'file.cdeProjects', 'file.collaborate', 'file.saveServer', 'file.getLatest', 'file.openServer', 'file.share', 'file.join'] },
     ],
   },
   { ids: ['file.optimizeIfc', 'file.extensions', 'file.connectAgent'] },
   // Preferences (Developer extras among them) where the guide and the Script panel's hint send people: File → Preferences….
   { ids: ['file.preferences', 'file.startScreen'] },
+  { ids: ['file.exit'] },
 ];
 
 /** The submenu of HOST_SECTIONS each FileMenuSection names. */

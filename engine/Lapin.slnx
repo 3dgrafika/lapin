@@ -50,6 +50,9 @@
   <Folder Name="/src/Modules/Survey/">
     <Project Path="src/Modules/Survey/Lapin.Scan/Lapin.Scan.csproj" />
   </Folder>
+  <Folder Name="/src/Modules/Options/">
+    <Project Path="src/Modules/Options/Lapin.Options/Lapin.Options.csproj" />
+  </Folder>
   <Folder Name="/src/Modules/Phases/">
     <Project Path="src/Modules/Phases/Lapin.Phases/Lapin.Phases.csproj" />
   </Folder>
@@ -68,6 +71,9 @@
   <Folder Name="/src/Modules/Scripting/">
     <Project Path="src/Modules/Scripting/Lapin.Scripting/Lapin.Scripting.csproj" />
   </Folder>
+  <Folder Name="/src/Modules/Design/">
+    <Project Path="src/Modules/Design/Lapin.Ideation/Lapin.Ideation.csproj" />
+  </Folder>
   <Folder Name="/src/Modules/Roofing/">
     <Project Path="src/Modules/Roofing/Lapin.RoofPanels/Lapin.RoofPanels.csproj" />
   </Folder>
@@ -85,6 +91,7 @@
   </Folder>
   <Folder Name="/src/Platform/">
     <Project Path="src/Platform/Lapin.Drawing/Lapin.Drawing.csproj" />
+    <Project Path="src/Platform/Lapin.Dwg/Lapin.Dwg.csproj" />
     <Project Path="src/Platform/Lapin.Ids/Lapin.Ids.csproj" />
     <Project Path="src/Platform/Lapin.Ifc/Lapin.Ifc.csproj" />
     <Project Path="src/Platform/Lapin.Mesh/Lapin.Mesh.csproj" />

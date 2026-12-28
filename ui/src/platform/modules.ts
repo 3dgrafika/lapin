@@ -3,9 +3,12 @@
 import { create } from 'zustand';
 import builtIn, { product } from 'virtual:lapin-modules';
 import type { ComponentType } from 'react';
-import type { PlacementRequest, Vec2, Grip, Grip3D, GripView, LapinModule, ModuleViewDef, Overlay3DProps, PlaceSourceDef, PlanOverlayProps, DrawingOverlayProps, RefLine, RibbonTabDef, ToolDef } from './module';
+import type { PlacementRequest, Vec2, Gizmo3DOps, Grip, Grip3D, GripView, LapinModule, ModuleViewDef, Overlay3DProps, PlaceSourceDef, PlanOverlayProps, DrawingOverlayProps, RefLine, RibbonTabDef, ToolDef } from './module';
 import type { NodeDto } from '../engine/protocol';
 import type { AssistantToolSet } from '../assistant/contract';
+import type { PropertyLayoutDef } from './module';
+import { mergeRegistries, registryOf, type PropertyRegistry } from '../shell/props/descriptors';
+import shellProperties from '../shell/props/properties.json';
 import { addModuleViews, toggleTool, useUi } from '../app/store';
 import { mergeTabs } from './ribbon';
 import { cancel, useCad } from '../viewport/cad/session';
@@ -23,6 +26,7 @@ import { withDisciplines } from './discipline';
 import { extraTools } from './extraTools';
 import { extensionModules } from './extensions/plugins';
 import { setBuiltInModules } from './builtInModules';
+import { follow, onToolDefault, TYPE_PREFIX } from '../app/toolDefaults';
 
 /**
  * The product's modules, then the extensions' (their interface plug-ins, loaded before this file is evaluated: main.tsx,
@@ -60,6 +64,10 @@ export const overlays = (): ComponentType[] => modules.flatMap((m) => m.overlays
 /** What the modules draw over the 3D view's canvas, projected by its camera. */
 export const overlays3d = (): ComponentType<Overlay3DProps>[] => modules.flatMap((m) => m.overlays3d ?? []);
 
+/** The module that turns the elements about any axis and scales them in 3D (the gizmo), when one owns every one of them. */
+export const gizmoOpsFor = (nodes: readonly NodeDto[]): Gizmo3DOps | null =>
+  nodes.length ? modules.map((m) => m.gizmo3d).find((g): g is Gizmo3DOps => !!g && nodes.every((n) => g.owns(n))) ?? null : null;
+
 /** What the modules draw inside the plan's SVG, in the plan's own coordinates. */
 export const planOverlays = (): ComponentType<PlanOverlayProps>[] => modules.flatMap((m) => m.planOverlays ?? []);
 export const drawingOverlays = (): ComponentType<DrawingOverlayProps>[] => modules.flatMap((m) => m.drawingOverlays ?? []);
@@ -82,9 +90,15 @@ export function subSelectionTag(node: NodeDto, partKey: string): string | null {
   for (const m of modules) { const tag = m.subSelectionPick?.[node.type]?.(node, partKey); if (tag) return tag; }
   return null;
 }
+/** What every property is (forum topic 571): the shell's registry, then the modules', a name kept from the first that has it. */
+export const propertyRegistry = (): PropertyRegistry => mergeRegistries(registryOf(shellProperties), ...modules.map((m) => m.propertyRegistry));
+/** The layout a module gives this class's Properties panel, from the first that has one; null: the panel it always had. */
+export const propertyLayoutOf = (ifcClass: string): PropertyLayoutDef | null => modules.flatMap((m) => m.propertyLayouts ?? []).find((l) => l.classes.includes(ifcClass)) ?? null;
 export const propertySections = (ifcClass: string) => modules.flatMap((m) => m.propertySections ?? []).filter((s) => s.classes.includes(ifcClass) || s.classes.includes('*'));
 /** The modules' status bar items, in the modules' order. */
 export const statusItems = (): ComponentType[] => modules.flatMap((m) => m.statusItems ?? []);
+/** The project browser's groups the modules add. */
+export const browserSections = (): ComponentType[] => modules.flatMap((m) => m.browserSections ?? []);
 /** The tools the modules give the model assistant now (module.ts `assistant`): those with something to work on. */
 export const assistantToolSets = (): AssistantToolSet[] => modules.flatMap((m) => { const set = m.assistant?.(); return set ? [set] : []; });
 export const backgrounds = (): ComponentType[] => modules.map((m) => m.background).filter((b): b is ComponentType => Boolean(b));
@@ -142,6 +156,21 @@ export const allTools = (): ToolDef[] => {
   for (const t of extraTools()) if (!seen.has(t.id)) seen.set(t.id, t);
   return [...seen.values()];
 };
+
+/**
+ * A typed tool's type follows the project's type for new elements (★ Use for new, audit P13): the tools of that class start
+ * with it when a project opens, and take a new one while they still show the one before.
+ */
+onToolDefault(TYPE_PREFIX, (value, was, opened, key) => {
+  const cls = key.slice(TYPE_PREFIX.length);
+  const done = new Set<() => string | null>();
+  for (const t of allTools()) {
+    const typed = t.typed;
+    if (!typed || typed.cls !== cls || done.has(typed.get)) continue;
+    done.add(typed.get);
+    follow<string | null>(typed.get, typed.set, null)(value, was, opened, key);
+  }
+});
 
 export const findTool = (id: string | null): ToolDef | null => (id ? allTools().find((t) => t.id === id) ?? null : null);
 

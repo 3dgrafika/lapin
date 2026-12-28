@@ -35,19 +35,28 @@ public sealed class ManifoldBooleans : ISolidBooleans
 
     static bool Probe() => NativeLibrary.TryLoad(Lib, typeof(ManifoldBooleans).Assembly, null, out _);
 
+    /// <summary>The results kept (docs/plan-boolean-cache.md): the same bodies in, the same body out, done once.</summary>
+    public BooleanMemo Memo { get; } = new();
+
     public Solid? Difference(Solid a, IReadOnlyList<Solid> cutters, string? tag = null) =>
-        Run(a, cutters, manifold_difference, tag ?? a.Tag);
+        Memo.Get(1, cutters.Prepend(a), tag ?? a.Tag, () => Run(a, cutters, manifold_difference, tag ?? a.Tag));
 
     public Solid? Union(IReadOnlyList<Solid> solids, string? tag = null) =>
-        solids.Count == 0 ? null : Run(solids[0], solids.Skip(1).ToList(), manifold_union, tag ?? solids[0].Tag);
+        solids.Count == 0 ? null : Memo.Get(2, solids, tag ?? solids[0].Tag, () => Run(solids[0], solids.Skip(1).ToList(), manifold_union, tag ?? solids[0].Tag));
 
     public Solid? Intersection(Solid a, Solid b, string? tag = null) =>
-        Run(a, [b], manifold_intersection, tag ?? a.Tag);
+        Memo.Get(3, [a, b], tag ?? a.Tag, () => Run(a, [b], manifold_intersection, tag ?? a.Tag));
 
     /// <summary>The union and the differences chained in manifold, every input a body as given, the result read once.</summary>
     public Solid? UnionLess(IReadOnlyList<Solid> solids, IReadOnlyList<Solid> cutters, string? tag = null)
     {
         if (solids.Count == 0) return null;
+        // The count of the solids united goes in the key's operation: the same bodies split otherwise between the two lists are another boolean.
+        return Memo.Get(4 + 8 * solids.Count, solids.Concat(cutters), tag ?? solids[0].Tag, () => DoUnionLess(solids, cutters, tag));
+    }
+
+    Solid? DoUnionLess(IReadOnlyList<Solid> solids, IReadOnlyList<Solid> cutters, string? tag)
+    {
         var live = new List<IntPtr>();
         try
         {
@@ -224,7 +233,15 @@ public sealed class ManifoldBooleans : ISolidBooleans
             for (var i = 0; i < nv; i++) verts[i] = new Vec3(props[i * np], props[i * np + 1], props[i * np + 2]);
             var triangles = new (int A, int B, int C)[nt];
             for (var i = 0; i < nt; i++) triangles[i] = ((int)tris[3 * i], (int)tris[3 * i + 1], (int)tris[3 * i + 2]);
-            return SolidFromMesh.Build(verts, triangles, tag);
+            var welded = SolidFromMesh.Build(verts, triangles, tag, split: false);
+            // Welding merged corners manifold keeps apart (bodies touching along an edge or at a corner: an array's copies meeting
+            // at a corner, a cutter's apex on a face): those edges would be shared by four faces, the body not closed. Kept apart
+            // then, as manifold gives them, when that is closed (the Trei Ierarhi example's findings 6 and 7, decision 4290).
+            // Nothing merged (the usual case): the welded body, as before.
+            if (welded == null || welded.Vertices.Length >= nv || Measure.OpenEdges(welded) == 0) return welded;
+            // Neither closed: welded, its shells kept apart where they only touch (decision 4294), else as welded.
+            return SolidFromMesh.Build(verts, triangles, tag, weld: false) is { } apart && Measure.OpenEdges(apart) == 0 ? apart
+                : SolidFromMesh.Build(verts, triangles, tag) ?? welded;
         }
         finally { manifold_delete_meshgl64(mesh); }
     }

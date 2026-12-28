@@ -168,9 +168,8 @@ public static class Sunshades
     public static double BoxInWall(IModelView m, Entity fill)
     {
         var h = 0.0;
-        foreach (var e in m.OfClass(Class))
+        foreach (var e in On(m, fill))
         {
-            if (e.Str("host") != fill.Id) continue;
             var s = SpecOf(m, e);
             if (s.Kind.Key == Shutter && s.Str("position") == "monoblock") h = Math.Max(h, s.Num("boxHeight"));
         }
@@ -194,9 +193,8 @@ public static class Sunshades
     public static Openings.Monoblock? MonoblockOf(IModelView m, Entity fill)
     {
         Openings.Monoblock? best = null;
-        foreach (var e in m.OfClass(Class))
+        foreach (var e in On(m, fill))
         {
-            if (e.Str("host") != fill.Id) continue;
             var s = SpecOf(m, e);
             if (s.Kind.Key != Shutter || s.Str("position") != "monoblock") continue;
             var bh = s.Num("boxHeight");
@@ -208,7 +206,15 @@ public static class Sunshades
 
     /// <summary>The roller shutter on a door or window, if any (the first).</summary>
     public static Entity? ShutterOn(IModelView m, Entity fill) =>
-        m.OfClass(Class).FirstOrDefault(e => e.Str("host") == fill.Id && SpecOf(m, e).Kind.Key == Shutter);
+        On(m, fill).FirstOrDefault(e => SpecOf(m, e).Kind.Key == Shutter);
+
+    static readonly string[] Classes = [Class];
+
+    /// <summary>
+    /// The shading devices on a door or window, in the document's order: read from the store's index of what is hosted on it, so a
+    /// build reads only them, never every device of the model, and is built again only when one of its own changes (audit E13).
+    /// </summary>
+    public static IReadOnlyList<Entity> On(IModelView m, Entity fill) => HostedReads.On(m, fill.Id, Classes);
 
     /// <summary>A roller shutter's curtain: its top (under its box when the box is in the reveal), its width between the rails.</summary>
     public static (double Top, double Width) CurtainOf(ShadeSpec s, ShadeFrame f) =>
@@ -1016,13 +1022,8 @@ public static class Sunshades
             return null;
         });
 
-        r.Command("duplicateSunshadeType", "Duplicate sunshade type", (ctx, a) =>
-        {
-            var type = RequireType(ctx.Model, (string?)a["id"]);
-            var copy = new Entity(ctx.NewId(), TypeClass, ((string?)a["name"])?.Trim() is { Length: > 0 } n ? n : Unique(ctx.Model, type.Name + " copy"), type.CloneAttrs(), type.PredefinedType);
-            ctx.Add(copy);
-            return new JsonObject { ["id"] = copy.Id };
-        });
+        // Its old name, kept for one release (the command triage of 24.12.2026): every type is copied by types.duplicate.
+        r.Alias("duplicateSunshadeType", "types.duplicate");
 
         r.Command("setSunshadeType", "Change type", (ctx, a) =>
         {
@@ -1123,6 +1124,7 @@ public static class Sunshades
         });
 
         // The noon helper: {id} → the projection for full shade at noon on 21 June (and the sun then).
+        // catalogue description: The projection a sunshade needs for full shade at noon on 21 June, and the sun then: {id}. Nothing changes; architecture.shadeAtNoon sets it.
         r.Query("noonShade", (q, a) => NoonShade(q.Model, q.Model.Get((string?)a["id"] ?? "") is { Class: Class } e ? e : throw new CommandException("Pick a sunshade.")));
         // ... and set as the sunshades' own projection, rounded up to the centimetre: {ids} → {results: [{id, depth}]}.
         r.Command("shadeAtNoon", "Full shade at noon", (ctx, a) =>

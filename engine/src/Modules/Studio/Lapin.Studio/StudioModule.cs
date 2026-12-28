@@ -88,13 +88,21 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
                 new("placeOffset", "Gap from the path", "length"),
                 new("symmetric", "Both ways from the sketch", "bool"),
                 new("taper", "Taper (°)", "number", Min: -89, Max: 89),
-                new("twist", "Twist along the path (°)", "number", Min: -3600, Max: 3600),
+                new("twist", "Twist (°)", "number", Min: -3600, Max: 3600),
                 new("scaleEnd", "Scale at the end", "number", Min: 0.01, Max: 100),
                 new("rise", "Rise along the path", "length"),
                 new("turns", "Turns (a rising ring)", "number", Min: 0.1, Max: 100),
                 new("smooth", "Smooth through the profiles", "bool"),
+                // A loft's profiles lined up by their length, or corner to corner as given (decision 4352).
+                new("match", "Profiles matched (index: corner to corner)", "choice", Choices: Solids.Matches),
                 // Follow Me's section kept upright all along its path (forum topic 381, decision 1177).
                 new("upright", "Keep the profile upright", "bool"),
+                // Where a Follow Me profile is taken to its path's start, and how it is turned, mirrored and moved there (forum topic 613).
+                new(ProfileAtKey, "Profile at the path's start", "choice", Choices: ProfileAts),
+                new(ProfileTurnKey, "Profile turned (°)", "number", Min: -360, Max: 360),
+                new(ProfileMirrorKey, "Profile mirrored", "bool"),
+                new(ProfileShiftXKey, "Profile moved across", "length"),
+                new(ProfileShiftYKey, "Profile moved up", "length"),
                 new("shape", "Primitive", "choice", Choices: Solids.Primitives, ReadOnly: true),
                 new("width", "Width", "length", Min: 0),
                 new("length", "Length", "length", Min: 0),
@@ -104,6 +112,8 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
                 // A SubD solid's (decision 780): its subdivisions at most.
                 new("levels", "SubD levels (at most)", "number", Min: 1, Max: SubD.MaxLevels),
                 new("cutPriority", "Cut priority", "number", Min: 0, Max: 100),
+                // A placed part's (decision 4334): cut by the elements ranked over it (null: as its type, else the project, says).
+                new(Parts.CutByOthersKey, "Cut by elements ranked over it", "bool"),
                 new("exportAs", "Export as", "text"),
                 // Rings, boxes and wall strips (Thick).
                 new("thickness", "Thickness", "length", Min: 0.001),
@@ -121,10 +131,13 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
             r.Cutter(cls, cls == "IfcFurnishingElement" ? 10 : 40, (e, m) => !IsVoid(e) && !IsOpenSurface(e) && Geometry(e, m, null)?.Parts is [{ } only] ? only.Solid : null);
         }
         // Its material: what its solids are made of when they name none of their own (forum topic 60).
-        r.Class(new(TypeClass, "Solid type", [new("description", "Description", "text"), new("material", "Material", "materialRef")], "#b9b2a6", Kind: "type"));
+        r.Class(new(TypeClass, "Solid type", [new("description", "Description", "text"), new("material", "Material", "materialRef"),
+            new(Parts.CutByOthersKey, "Copies cut by elements ranked over them", "bool")], "#b9b2a6", Kind: "type"));
         // Parts (decision 517): a solid type carrying a definition, placed as Studio solids; the families of the user's own
         // (docs/plan-user-extensibility.md §5.6) are parts now, their commands shortcuts onto the parts' and saved ones upgraded.
         Parts.Register(r);
+        // Light strings (the Christmas model's gap 3): copies of a part strung along a line, kept as arrays, with their cable.
+        LightStrings.Register(r);
         // A placed part's published parameters as its fields (schedules, filters, formulas, tags), worked out on every ask (R6).
         PartFields.Register();
         Families.Register(r);
@@ -143,6 +156,10 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
         // After it: every part's bodies of formula corners drawn from sketches of its own (audit S6), as the part editor edits them.
         r.Service<IProjectUpgrade>(new PartSketchUpgrade());
         r.Service<IProjectUpgrade>(new PartEditorUpgrade());
+        // A project saved before decision 4334 keeps its placed parts cut by the cut order, as it drew them.
+        r.Service<IProjectUpgrade>(new PartCutsUpgrade());
+        // Placed parts raised by an upright move step (an array climbing, decision 4496) put back on their z, copies of their shared body.
+        r.Service<IProjectUpgrade>(new PartRiseUpgrade());
         // A box's walls with its bottom and top: an assembly (IfcElementAssembly) of separate elements, without a body of its own.
         r.Class(new(Boxes.AssemblyClass, "Assembly", [], "#b9b2a6"));
         // Domes and panelled shells (docs/plan-studio-domes.md, decision 1138): a configurator's element of members, nodes and panels.
@@ -156,6 +173,8 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
         // What its solids are exactly, for the IFC (advanced B-rep) and STEP exports (docs/plan-studio-freeform.md §9).
         r.Service<IIfcExactBodies>(new StudioExactBodies());
         r.Service<IProjectUpgrade>(new RampSolidUpgrade());
+        // A project saved before decision 4354 keeps its lofts lined up by length, as it drew them.
+        r.Service<IProjectUpgrade>(new LoftMatchUpgrade());
         r.Service<IElementPlacement>(new StudioPlacement());
         // Its voids (and a union's or an intersection's tools) go with what they work on, a group's member or one alone.
         var attached = new StudioAttached();
@@ -170,15 +189,19 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
         r.Service<ICutFill>(new StudioCutFill());
         // An import's references made editable on request (the import's third way, docs/spec-ifc.md).
         r.Service<IReferenceEditor>(new ReferenceSolids());
+        // File → Import STEP… (docs/plan-studio-parametric.md X2): a STEP file's solids as Studio body solids.
+        StepImport.Register(r);
         r.Service<IElementUpdate>(new Boxes());
         r.Service<IDeletion>(new Boxes());
         // A solid drawn from a sketch on a plan goes with its sketch, when no other solid is made from it (forum topic 362, decision 1080).
         r.Service<IDeletionFollowers>(new StudioSketchDeletions());
 
-        r.Command("extrude", "Extrude", (ctx, a) => Create(ctx, a, "extrude"));
-        r.Command("sweep", "Sweep", (ctx, a) => Create(ctx, a, "sweep"));
-        r.Command("revolve", "Revolve", (ctx, a) => Create(ctx, a, "revolve"));
-        r.Command("loft", "Loft", (ctx, a) => Create(ctx, a, "loft"));
+        // One word, two stores (decision 3803): in the Parts editor (a profile on a part's sketch board, or a partId) a body of the
+        // part; in the model a Studio solid, as before. A sweep along edges of other elements keeps them (pathRef).
+        r.Command("extrude", "Extrude", (ctx, a) => InPart(ctx, a, "extrude") ?? Create(ctx, a, "extrude"));
+        r.Command("sweep", "Sweep", (ctx, a) => InPart(ctx, a, "sweep") ?? EdgeSweep(ctx, a) ?? Create(ctx, a, "sweep"));
+        r.Command("revolve", "Revolve", (ctx, a) => InPart(ctx, a, "revolve") ?? Create(ctx, a, "revolve"));
+        r.Command("loft", "Loft", (ctx, a) => InPart(ctx, a, "loft") ?? Create(ctx, a, "loft"));
         // Thick solids from a drafted shape: {profileId, thickness, height, justify, class?; a box's bottom, top and their thicknesses}.
         r.Command("ring", "Ring", (ctx, a) => CreateThick(ctx, a, Thick.Ring));
         r.Command("box", "Box", (ctx, a) => CreateThick(ctx, a, Thick.Box));
@@ -193,9 +216,15 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
         r.Service<IIfcExportFilter>(subdIfc);
         RegisterEdits(r);
         RegisterOnFace(r);
+        // Dissociate and Re-host (decision 3802): drafts and solids let go of their plane, or hosted on another.
+        RegisterHosting(r);
         RegisterSubPick(r);
+        RegisterMoveSub(r);
         RegisterFollowMe(r);
         RegisterPaths3D(r);
+        RegisterEdgePaths(r);
+        // Save as part and Explode part (decision 3805, stage U7).
+        RegisterSavePart(r);
         // 3D to BIM (decision 1193): free solids classed by their shape and made native where they fit.
         RegisterBimify(r);
 
@@ -246,6 +275,8 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
         // The first is the target, the others its tools: subtract, union or intersect, live.
         r.Command("boolean", "Boolean", (ctx, a) =>
         {
+            // Bodies of the part edited (`partId#part:Name`): the tools made Cut, Join or Intersect of the target (decision 3803).
+            if (PartBoolean(ctx, a) is { } inPart) return inPart;
             var op = ((string?)a["op"])?.ToLowerInvariant() switch { "subtract" => "Subtract", "union" => "Union", "intersect" or "intersection" => "Intersection", var x => throw new CommandException($"„{x}” is not subtract, union or intersect.") };
             var target = ctx.Model.Get((string?)a["target"] ?? "") ?? throw new CommandException("Select the target first, then the elements to combine with it.");
             // Archicad's subtraction with upward or downward extrusion (GitHub #130, decision 1371): the tool taken as reaching up (or
@@ -259,7 +290,7 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
             var added = 0;
             foreach (var t in tools)
             {
-                if (ctx.Model.Get(t) is not { } tool) throw new CommandException($"There is no {t}.");
+                if (ctx.Model.Get(t) is not { } tool) throw Refusal.Gone(t);
                 if (ctx.Model.Get(t) is null || Spatial.StoreyOf(ctx.Model, t) == null) throw new CommandException($"„{tool.Name}” is not an element.");
                 if (op != "Subtract" && rels.Any(x => x.Related.Contains(t) && TypeOf(x) != "Subtract")) throw new CommandException($"„{tool.Name}” already takes part in a union or an intersection.");
                 if (rels.Any(x => x.Relating == target.Id && x.Related.Contains(t)))
@@ -294,6 +325,9 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
             foreach (var x in gone) ctx.RemoveRelation(x.Id);
             return new JsonObject { ["removed"] = gone.Count };
         });
+
+        // Apply operation (in-app report #374, decision 4221): a Studio solid's live booleans made its own body, as it is seen.
+        r.Command("applyBoolean", "Apply operation", ApplyBoolean);
 
         // A union's or intersection's tools shown for editing, or hidden again.
         r.Command("operands", "Show operands", (ctx, a) =>
@@ -599,6 +633,70 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
     // ------------------------------------------------------------ live booleans
 
     static IEnumerable<Relation> Rels(IModelView m) => m.Relations.Where(x => x.Class == IfcClass.RelInterferesElements);
+
+    /// <summary>
+    /// Apply operation (in-app report #374, decision 4221): each selected Studio solid's live booleans (what is subtracted from it,
+    /// united or intersected with it) made its own body as the views show it, a solid of its body (the operation <c>body</c>, as Make
+    /// Studio solid makes), with its id, name, class, material and relationships; the operations go. A plain solid that cut it
+    /// stays the user's own; what was only for it (a void, a union's or an intersection's tool, the sketch it was made from) goes
+    /// with them. Where it was itself another's tool it still is. A native element (a wall) keeps its operations live: it stays
+    /// what it is. One undo step.
+    /// </summary>
+    /// <summary>What a solid is built from (its sketch, sizes and options), which a solid of its body no longer reads.</summary>
+    static readonly string[] BuiltFrom = ["profile", "guide", "rail", "profiles", "endProfile", "depth", "offset", "symmetric", "symmetry", "taper", "twist", "scaleEnd", "rise", "turns", "twistAbout", "twistSteps", "upTo", "angle",
+        "shape", "width", "length", "height", "radius", "radius2", "levels", "cage", "smooth", "match", "thickness", "justify", "bottom", "bottomThickness", "top", "topThickness",
+        "side", "upright", "hidePath", "place", "placeOffset", "host", "void", "showOperands",
+        // Where a solid drawn off the plan was put (its body is baked where it stands), a Follow Me's profile placing, its library
+        // profile, its path's edges (decision 4478's Make plain body: none of it is read by a body).
+        "placed", ProfileAtKey, ProfileTurnKey, ProfileMirrorKey, ProfileShiftXKey, ProfileShiftYKey, LibraryKey, PathRefKey];
+
+    static JsonObject Unbuilt(Entity e)
+    {
+        var attrs = e.CloneAttrs();
+        foreach (var k in BuiltFrom) attrs.Remove(k);
+        return attrs;
+    }
+
+    static JsonNode? ApplyBoolean(ICommandContext ctx, JsonObject a)
+    {
+        var ids = Args.Ids(a).Distinct().ToList();
+        if (ids.Count == 0) throw new CommandException("Select the solid that is cut, united or intersected.");
+        var applied = new JsonArray();
+        foreach (var id in ids)
+        {
+            var e = ctx.Model.Get(id) ?? throw Refusal.Gone(id);
+            var mine = Rels(ctx.Model).Where(x => x.Relating == e.Id).ToList();
+            if (mine.Count == 0) throw new CommandException($"„{e.Name}” has no operation to apply: select the solid that is cut, united or intersected.");
+            if (e.Str("operation") == null || !Classes.Contains(e.Class))
+                throw new CommandException($"„{e.Name}” keeps its operations live: it stays what it is (Remove operation gives it back whole).");
+            if (IsVoid(e)) throw new CommandException($"„{e.Name}” only cuts: there is nothing of it to keep.");
+            if (Parts.IsInstance(e)) throw new CommandException($"„{e.Name}” is a placed part: it keeps its parameters, and its operations stay live.");
+            var parts = ctx.Query.Geometry(e.Id)?.Parts ?? [];
+            if (parts.Count == 0 || parts.All(p => p.Solid.Faces.Length == 0)) throw new CommandException($"Nothing is left of „{e.Name}” to keep.");
+            // What was there only for it: a void, a union's or an intersection's tool, that works on nothing else.
+            var consumed = mine.SelectMany(x => x.Related.Where(t => TypeOf(x) != "Subtract" || ctx.Model.Get(t) is { } te && IsVoid(te))).Distinct()
+                .Where(t => Rels(ctx.Model).Where(x => x.Related.Contains(t) || x.Relating == t).All(x => x.Relating == e.Id)).ToList();
+            // Where it is a tool of another, it stays one.
+            var asTool = Rels(ctx.Model).Where(x => x.Relating != e.Id && x.Related.Contains(e.Id)).ToList();
+            var sketch = StudioPlacement.FromSketch(e) ? StudioPlacement.SketchIds(ctx.Model, e).ToList() : [];
+            foreach (var x in mine) ctx.RemoveRelation(x.Id);
+            foreach (var x in asTool) ctx.RemoveRelation(x.Id);
+            var kept = MakeSolid(ctx, e.With(attrs: Unbuilt(e)), parts, keep: false);
+            foreach (var x in asTool) if (ctx.Model.Get(x.Relating) != null) ctx.AddRelation(x with { Id = ctx.NewId() });
+            foreach (var t in consumed)
+            {
+                if (ctx.Model.Get(t) is not { } te) continue;
+                var theirs = StudioPlacement.FromSketch(te) ? StudioPlacement.SketchIds(ctx.Model, te).ToList() : [];
+                ctx.Remove(t);
+                sketch.AddRange(theirs);
+            }
+            // The sketch it was made from, when no other solid is made from it: it would show again on its view.
+            var used = Classes.SelectMany(ctx.Model.OfClass).Where(StudioPlacement.FromSketch).SelectMany(x => StudioPlacement.SketchIds(ctx.Model, x)).ToHashSet();
+            foreach (var d in sketch.Distinct()) if (!used.Contains(d) && ctx.Model.Get(d) is { Class: IfcClass.Annotation }) ctx.Remove(d);
+            applied.Add((JsonNode)kept);
+        }
+        return new JsonObject { ["ids"] = applied };
+    }
     static string TypeOf(Relation r) => (string?)r.Attrs?["interferenceType"] ?? "Subtract";
 
     /// <summary>A Studio solid that only cuts (an extrusion made to cut, a face pushed into an element): never drawn itself.</summary>
@@ -622,7 +720,8 @@ public sealed partial class StudioModule : ILapinModule, IGeometryFilter
     public ElementGeometry? Apply(Entity e, ElementGeometry g, IModelView m, IServices services)
     {
         // What the assembly's cutters take away (decision 1233), then the live booleans on what is left.
-        var cut = e.Str("operation") != null ? Cutters.Apply(e, g, m, services) : null;
+        // A native element its group's cutter names (a wall, a floor…) is cut the same way (decision 4190).
+        var cut = e.Str("operation") != null || Cutters.Native(e) ? Cutters.Apply(e, g, m, services) : null;
         return Booleans(e, cut ?? g, m, services) ?? cut;
     }
 

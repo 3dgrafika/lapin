@@ -20,7 +20,7 @@ import { useLineTypes } from './lineTypes/lineTypes';
 import { MaterialGraphicsPreview } from './MaterialGraphicsPreview';
 import { MaterialScaleSteps } from './MaterialScaleSteps';
 import {
-  ISO_WEIGHTS, fieldPatch, groupPatch, inheritedText, isSet, localNumber, parseNumber, parseOpacity, parseWeight, stepsOf, stepsPatch, swatchFill, swatchInk, updateArgs,
+  ISO_WEIGHTS, fieldPatch, groupPatch, inheritedText, isSet, lineTypeChoices, lineTypePicked, localNumber, parseNumber, parseOpacity, parseWeight, stepsOf, stepsPatch, swatchFill, swatchInk, updateArgs,
   type Field, type GroupField, type MaterialKind, type MaterialRow, type OwnGraphics, type SampleLayout,
 } from './materialGraphicsModel';
 
@@ -82,13 +82,13 @@ export function ColourControl({ value, auto, onSet }: { value: string | undefine
   return <ColourField value={value} onChange={(v) => onSet(v.slice(0, 7))} />;
 }
 
-export function LineTypeSelect({ value, onSet, field }: { value: string | undefined; onSet: (v: string) => void; field?: string }) {
+/** A line type: "default" clears the material's own (GitHub issue #243), continuous sets a solid line whatever the Object styles say. */
+export function LineTypeSelect({ value, onSet, field }: { value: string | undefined; onSet: (v: string | undefined) => void; field?: string }) {
   const lt = useLineTypes();
-  const names = [...(lt?.builtin ?? []).map((b) => b.name), ...(lt?.own ?? []).map((o) => o.name)];
   const shown = value ?? '';
-  const all = value && !names.some((n) => n.toLowerCase() === value.toLowerCase()) ? [...names, value] : names;
+  const all = lineTypeChoices([...(lt?.builtin ?? []).map((b) => b.name), ...(lt?.own ?? []).map((o) => o.name)], value);
   return (
-    <select data-field={field} value={all.find((n) => n.toLowerCase() === shown.toLowerCase()) ?? ''} onChange={(e) => e.target.value && onSet(e.target.value)}>
+    <select data-field={field} value={all.find((n) => n.toLowerCase() === shown.toLowerCase()) ?? ''} onChange={(e) => onSet(lineTypePicked(e.target.value))}>
       <option value="">default</option>
       {all.map((n) => <option key={n} value={n}>{n}</option>)}
     </select>
@@ -161,7 +161,7 @@ export function MaterialGraphicsEditor({ m, hatches, targets, compact = false }:
             </button>
           );
         })}
-        {kind !== 'section' && m.own[kind] && <button type="button" className="icon mini" title="As the section" onClick={() => send(null)}><RotateCcw size={11} /></button>}
+        {kind !== 'section' && m.own[kind] && <button type="button" className="icon mini" title="As the section" aria-label="As the section" onClick={() => send(null)}><RotateCcw size={11} /></button>}
       </div>
       {ids.length > 1 && <p className="small gfx-multi" data-testid="material-graphics-multi">{`Changes go to all ${ids.length} selected materials.`}</p>}
       <MaterialGraphicsPreview id={m.id} kind={kind} draft={draft} scale={prefs.scale} layout={prefs.layout} width={compact ? 300 : 340}

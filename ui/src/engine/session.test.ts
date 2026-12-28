@@ -97,6 +97,16 @@ describe('applyDiff', () => {
   });
 });
 
+describe('the tools\' types that went (audit 28.12.2026)', () => {
+  it('forgets the curtain system type the tool draws with when it is deleted or its making undone', () => {
+    applyDiff(diff({ version: 1, reset: true, nodes: [node('cs', 'LapinCurtainSystemType')] }));
+    useUi.setState({ curtainSystemTypeId: 'cs' });
+    applyDiff(diff({ version: 2, removedNodes: ['cs'] }));
+    // Kept, the Curtain system tool sent the dead id with every system drawn, and the engine refused each.
+    expect(useUi.getState().curtainSystemTypeId).toBeNull();
+  });
+});
+
 describe('applyDiff over parts and shared meshes (docs/plan-instancing.md)', () => {
   const mesh = (id: string) => ({ id, parts: [], box: new Float32Array(6) });
   const inst = (nodeId: string, m: string): RenderItem => ({ nodeId, instance: { mesh: m, matrix: new Float32Array(12) } } as unknown as RenderItem);
@@ -124,6 +134,17 @@ describe('applyDiff over parts and shared meshes (docs/plan-instancing.md)', () 
     applyDiff(diff({ version: 4, reset: true }));
     expect(useSession.getState().meshes.size).toBe(0);
   });
+  it('a part sent as a reference (decision 3472) reads its mesh, sent in an earlier part of the same snapshot', () => {
+    const f = (...v: number[]) => Float32Array.from(v);
+    const shared = { id: 'part:7', box: f(0, 0, 0, 1, 1, 0), parts: [{ name: 'Bar 1', color: '#c00', positions: f(0, 0, 0, 1, 0, 0, 0, 1, 0), normals: f(0, 0, 1, 0, 0, 1, 0, 0, 1), indices: Int32Array.from([0, 1, 2]), edges: f() }] };
+    const bar = { nodeId: 'b', parts: [{ name: 'Bar 2', color: '#0c0', positions: f(), normals: f(), indices: Int32Array.from([]), edges: f(), of: { mesh: 'part:7', part: 0, matrix: f(1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0) } }] } as unknown as RenderItem;
+    applyDiff(diff({ version: 10, reset: true, meshes: [shared] }));
+    applyDiff(diff({ version: 11, nodes: [node('b', 'IfcReinforcingBar')], render: [bar] }));
+    const p = useSession.getState().render.get('b')!.parts![0];
+    expect(Array.from(p.positions)).toEqual([2, 0, 0, 3, 0, 0, 2, 1, 0]);
+    expect(p.indices).toBe(shared.parts[0].indices);
+    expect(p.name).toBe('Bar 2');
+  });
 });
 
 /** A refused edit's banner (the film findings of 06.12.2026): it does not stay on screen through later work. */
@@ -142,6 +163,23 @@ describe('the error banner', () => {
       expect(useSession.getState().error).toBeNull();
       useSession.setState({ error: 'Refused' });
       useUi.setState({ selection: 'w1', selected: ['w1'] });
+      expect(useSession.getState().error).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('a second refusal with the same words is a refusal too: its banner gets its own time, and the cells hear of it (audit 28.12.2026)', async () => {
+    const { ERROR_SHOWN_MS, failed } = await import('./session');
+    vi.useFakeTimers();
+    try {
+      failed(new Error('The height is more than zero.'));
+      const first = useSession.getState().refusals;
+      vi.advanceTimersByTime(ERROR_SHOWN_MS - 1000);
+      // Another value typed, refused with the same sentence a second before the first banner would go.
+      failed(new Error('The height is more than zero.'));
+      expect(useSession.getState().refusals).not.toBe(first);
+      vi.advanceTimersByTime(2000);
+      expect(useSession.getState().error).toBe('The height is more than zero.');
+      vi.advanceTimersByTime(ERROR_SHOWN_MS);
       expect(useSession.getState().error).toBeNull();
     } finally { vi.useRealTimers(); }
   });

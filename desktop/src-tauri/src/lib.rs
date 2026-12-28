@@ -23,7 +23,10 @@
 //! The main window opens maximised the first time, and after that as it was
 //! closed: size, position, maximised (tauri-plugin-window-state; forum topic 257).
 
+mod native_menu;
+
 use std::io::{BufRead, BufReader};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,13 +173,13 @@ async fn engine_url(engine: State<'_, Arc<Engine>>) -> Result<String, String> {
 }
 
 /// The kinds of file another instance opens on its own (`open_separately`, LAPIN_OPEN): a Lapin
-/// project, an IFC or a DXF, as the interface's startup file takes them.
-const PROJECT_FILES: &[&str] = &["lapin", "ifc", "ifczip", "ifcxml", "dxf"];
+/// project, an IFC, a DXF or a DWG, as the interface's startup file takes them.
+const PROJECT_FILES: &[&str] = &["lapin", "ifc", "ifczip", "ifcxml", "dxf", "dwg"];
 
 /// The documents the system may open with their own program (`open_path`): drawings, models,
 /// sheets, tables, pictures, text and archives; never a program, a script or an app bundle.
 const DOCUMENT_FILES: &[&str] = &[
-    "pdf", "lapin", "ifc", "ifczip", "ifcxml", "bcf", "bcfzip", "dxf", "dwg", "frag", "glb", "gltf", "fbx", "obj", "stl", "step", "stp",
+    "pdf", "lapin", "ifc", "ifczip", "ifcxml", "bcf", "bcfzip", "dxf", "dwg", "frag", "glb", "gltf", "fbx", "godot", "obj", "stl", "step", "stp",
     "e57", "las", "laz", "xlsx", "xls", "ods", "csv", "tsv", "docx", "doc", "odt", "pptx", "rtf", "png", "jpg", "jpeg", "gif",
     "webp", "tif", "tiff", "bmp", "svg", "txt", "md", "json", "xml", "html", "htm", "zip", "mp4", "mov", "webm",
 ];
@@ -443,6 +446,90 @@ struct SystemInfo {
     /// The switches Lapin set itself at start (nouveau, NVIDIA; `gpu_switches`), absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     set_by_lapin: Vec<String>,
+    /// Linux: the display cards as the kernel lists them (`display_cards_in`). WebKitGTK hides the chip's name from WebGL
+    /// (it answers "Apple GPU" / "Apple Inc." on every computer, in-app report #325), so this is the only true name there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    display_cards: Vec<DisplayCard>,
+}
+
+/// A display card as the kernel lists it (`/sys/class/drm/cardN/device`): its PCI ids, its kernel driver, whether the
+/// firmware started the screen on it (`boot_vga`), and its names from the system's pci.ids when there is one.
+#[derive(serde::Serialize, Debug, PartialEq, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DisplayCard {
+    /// The PCI vendor and device ids, four hex digits each ("1002", "7590").
+    vendor_id: String,
+    device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_vga: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// The vendor's and the device's names in a pci.ids text (hwdata's format: a vendor line `1002  Name`, its devices below it
+/// indented by one tab, `\t7590  Name`; subsystems by two).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pci_ids_names(text: &str, vendor_id: &str, device_id: &str) -> (Option<String>, Option<String>) {
+    // `id  Name` → Name, when the id is the one asked (hex, any case).
+    let named = |l: &str, id: &str| -> Option<String> {
+        let b = l.as_bytes();
+        (id.len() == 4 && b.len() > 5 && b[..4].eq_ignore_ascii_case(id.as_bytes()) && b[4] == b' ').then(|| l[4..].trim().to_string())
+    };
+    let mut vendor = None;
+    for line in text.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('\t') {
+            if vendor.is_some() {
+                break; // past the vendor's devices
+            }
+            vendor = named(line, vendor_id);
+        } else if vendor.is_some() && !line.starts_with("\t\t") {
+            if let Some(d) = named(&line[1..], device_id) {
+                return (vendor, Some(d));
+            }
+        }
+    }
+    (vendor, None)
+}
+
+/// The display cards under a `/sys/class/drm`-like folder (`cardN` only, not its connectors `cardN-DP-1`), by name, named
+/// from a pci.ids text when given. Cheap: a few small files.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn display_cards_in(drm: &std::path::Path, pci_ids: Option<&str>) -> Vec<DisplayCard> {
+    let Ok(dir) = std::fs::read_dir(drm) else { return Vec::new() };
+    let mut names: Vec<String> = dir
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.strip_prefix("card").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
+        .collect();
+    names.sort_by_key(|n| n[4..].parse::<u32>().unwrap_or(u32::MAX));
+    let id = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().map(|s| s.trim().trim_start_matches("0x").to_ascii_lowercase()).filter(|s| !s.is_empty());
+    names
+        .into_iter()
+        .filter_map(|n| {
+            let device = drm.join(&n).join("device");
+            let vendor_id = id(device.join("vendor"))?;
+            let device_id = id(device.join("device")).unwrap_or_default();
+            let driver = std::fs::read_link(device.join("driver")).ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()));
+            let boot_vga = std::fs::read_to_string(device.join("boot_vga")).ok().map(|s| s.trim() == "1");
+            let (vendor, name) = pci_ids.map_or((None, None), |t| pci_ids_names(t, &vendor_id, &device_id));
+            Some(DisplayCard { vendor_id, device_id, driver, boot_vga, vendor, name })
+        })
+        .collect()
+}
+
+/// The system's pci.ids (hwdata's, or pciutils'), read only when About or a report asks.
+#[cfg(target_os = "linux")]
+fn read_pci_ids() -> Option<String> {
+    ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids", "/usr/share/pciids/pci.ids"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
 }
 
 /// The WebKitGTK and NVIDIA switches the shell sets by itself on Linux before the webview starts, from the session, whether
@@ -532,13 +619,19 @@ fn system_info() -> SystemInfo {
     } else {
         None
     };
-    system_info_from(
+    #[allow(unused_mut)]
+    let mut info = system_info_from(
         std::env::consts::OS,
         std::env::consts::ARCH,
         |k| std::env::var(k).ok().filter(|v| !v.is_empty()),
         os_release.as_deref(),
         tauri::webview_version().ok(),
-    )
+    );
+    #[cfg(target_os = "linux")]
+    {
+        info.display_cards = display_cards_in(std::path::Path::new("/sys/class/drm"), read_pci_ids().as_deref());
+    }
+    info
 }
 
 /// Stop the engine for good, before an update is installed (the app restarts after it).
@@ -784,11 +877,35 @@ fn ollama_cancel(id: u32, calls: State<'_, Arc<OllamaCalls>>) {
     calls.0.lock().unwrap().insert(id);
 }
 
-/// The port from the engine's ready line: `LAPIN_HOST_READY {"port":12345}`.
+/// The port from the engine's ready line: `LAPIN_HOST_READY {"port":12345,"window":"…"}`.
 fn ready_port(line: &str) -> Option<u16> {
+    ready_line(line).map(|(port, _)| port)
+}
+
+/// The port and the window token from the engine's ready line (decision 4800): the token, hex, only when it is one.
+fn ready_line(line: &str) -> Option<(u16, Option<String>)> {
     let json = line.strip_prefix("LAPIN_HOST_READY ")?;
     let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
-    v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())
+    let port = v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())?;
+    let token = v.get("window").and_then(|t| t.as_str()).filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_string);
+    Some((port, token))
+}
+
+/// The engine's address for this app's windows: with the window token, so only they give consent (trust a script, install an
+/// extension; decision 4800). Programs on this computer find the port, never the token.
+fn window_url(port: u16, token: Option<&str>) -> String {
+    match token {
+        Some(t) => format!("ws://127.0.0.1:{port}/ws?window={t}"),
+        None => format!("ws://127.0.0.1:{port}/ws"),
+    }
+}
+
+/// A line of the engine's output as the log keeps it: the ready line without its window token (the log is a file any program reads).
+fn log_safe(line: &str) -> String {
+    match ready_line(line) {
+        Some((port, Some(_))) => format!("LAPIN_HOST_READY {{\"port\":{port},\"window\":\"…\"}}"),
+        _ => line.to_string(),
+    }
 }
 
 fn host_binary() -> Result<PathBuf, String> {
@@ -869,15 +986,29 @@ fn spawn_hint(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
+/// The engine's garbage collector on the desktop (decision 3983): the workstation collector with a 64 MiB
+/// first generation, instead of the server collector the engine's own runtimeconfig names (Lapin.Host.csproj). Measured on
+/// an M1 Max, a fresh engine per run, interleaved: Bloc-P-4.ifc imported in 4.0 s instead of 4.2 s, the 28-storey stress tower
+/// opened in 14.9 s instead of 13.8 s (+8 %), with 4–9 % less CPU, and the engine's footprint 388 MB instead of 753 MB after the
+/// import, 776 MB instead of 1,278 MB after the open. The size of the first generation can only be given as a variable (the
+/// runtimeconfig has no knob for it), and the plain workstation collector is slower (the open about 2.7× in wall time): so both are
+/// set here, together, and an engine started without them (a CDE's headless jobs, tests) keeps the server collector. The
+/// value is hexadecimal, as .NET reads every GC variable. scripts/engine-env.mjs sets the same for `pnpm dev` and the scale guard.
+const ENGINE_GC_ENV: [(&str, &str); 2] = [("DOTNET_gcServer", "0"), ("DOTNET_GCgen0size", "4000000")];
+
 /// The variables the engine is started with. On Windows the .NET runtime unpacks the engine's native libraries (a
 /// single-file bundle) into a folder of the user's own, the app's local data folder, instead of the temporary folder,
-/// which cleaners and antiviruses empty under a running program; a value the user set is kept.
-fn engine_env(windows: bool, local_data: Option<&std::path::Path>, set: impl Fn(&str) -> bool) -> Vec<(&'static str, PathBuf)> {
+/// which cleaners and antiviruses empty under a running program; everywhere, its garbage collector (ENGINE_GC_ENV),
+/// unless the user chose one (either variable set: then neither is). A value the user set is kept.
+fn engine_env(windows: bool, local_data: Option<&std::path::Path>, set: impl Fn(&str) -> bool) -> Vec<(&'static str, OsString)> {
     let mut v = Vec::new();
     if windows && !set("DOTNET_BUNDLE_EXTRACT_BASE_DIR") {
         if let Some(dir) = local_data {
-            v.push(("DOTNET_BUNDLE_EXTRACT_BASE_DIR", dir.join("runtime")));
+            v.push(("DOTNET_BUNDLE_EXTRACT_BASE_DIR", dir.join("runtime").into_os_string()));
         }
+    }
+    if !ENGINE_GC_ENV.iter().any(|(k, _)| set(k)) {
+        v.extend(ENGINE_GC_ENV.iter().map(|(k, val)| (*k, OsString::from(val))));
     }
     v
 }
@@ -969,7 +1100,9 @@ fn spawn_engine(app: &AppHandle) -> Result<Child, String> {
         // The automatic port: the first free of 14912, 14913, … so programs on this computer find it (docs/python.md).
         .args(["--port", "auto", "--parent-pid", &std::process::id().to_string()])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // The engine makes its own window token (decision 4800): never one named from outside the app.
+        .env_remove("LAPIN_WINDOW_TOKEN");
     if safe_mode_on(app) {
         cmd.arg("--safe");
     }
@@ -1030,10 +1163,10 @@ fn run_engine(app: &AppHandle, engine: &Engine, restart: bool) -> Result<Duratio
     let started = Instant::now();
     let mut settled = false;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        engine_log(&line);
+        engine_log(&log_safe(&line));
         if !settled {
-            if let Some(port) = ready_port(&line) {
-                let url = format!("ws://127.0.0.1:{port}/ws");
+            if let Some((port, token)) = ready_line(&line) {
+                let url = window_url(port, token.as_deref());
                 engine.settle(Ok(url.clone()));
                 if restart {
                     let _ = app.emit("engine-restarted", url);
@@ -1212,11 +1345,15 @@ pub fn run() {
                 .with_filter(|label| label == KEPT_WINDOW)
                 .build(),
         )
+        // The macOS menu bar's clicks go to the interface (native_menu.rs); only the macOS build ever has a menu of its own.
+        .on_menu_event(|app, event| {
+            let _ = app.emit_to(KEPT_WINDOW, "native-menu", event.id().as_ref().to_string());
+        })
         .manage(engine.clone())
         .manage(Arc::new(OllamaCalls::default()))
         .manage(Arc::new(SettingsFile::default()))
         .manage(Arc::new(SecretsFile::default()))
-        .invoke_handler(tauri::generate_handler![engine_url, safe_mode, mcp_script_path, node_version, open_separately, startup_file, open_path, stop_engine, ollama_request, ollama_cancel, system_info, user_settings_read, user_settings_write, secret_read, secret_write, secret_delete, remote_secret_get, remote_secret_set])
+        .invoke_handler(tauri::generate_handler![engine_url, safe_mode, mcp_script_path, node_version, open_separately, startup_file, open_path, stop_engine, ollama_request, ollama_cancel, system_info, user_settings_read, user_settings_write, secret_read, secret_write, secret_delete, remote_secret_get, remote_secret_set, native_menu::set_native_menu])
         .setup({
             let engine = engine.clone();
             move |app| {
@@ -1264,10 +1401,46 @@ pub fn run() {
 mod tests {
     use super::{
         gpu_switches, secret_key_allowed,
-        configured_ollama_port, file_of_kind, merged_settings, ollama_port_allowed, openable, read_lines, read_settings, ready_port,
+        configured_ollama_port, file_of_kind, merged_settings, ollama_port_allowed, openable, read_lines, read_settings, ready_line, ready_port, window_url, log_safe,
         os_release_name, safe_requested, system_info_from, write_atomic, Engine, PROJECT_FILES,
-        desktop_log_dirs, engine_env, first_writable, spawn_hint,
+        desktop_log_dirs, engine_env, first_writable, spawn_hint, display_cards_in, pci_ids_names, DisplayCard,
     };
+    use std::ffi::OsString;
+
+    /// In-app report #325: WebKitGTK named an AMD Radeon RX 9060 XT "Apple GPU"; the kernel's list of display cards is read
+    /// instead, named from pci.ids, the card that started the screen told apart.
+    #[cfg(unix)]
+    #[test]
+    fn lists_the_display_cards_the_kernel_knows_named_from_pci_ids() {
+        let ids = "# pci.ids\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t7480  Navi 33 [Radeon RX 7600]\n\t7590  Navi 44 [Radeon RX 9060 XT]\n\t\t1002 7590  Sub\n8086  Intel Corporation\n\t7590  Not this one\n\ta780  Raptor Lake-S GT1 [UHD Graphics 770]\n";
+        assert_eq!(pci_ids_names(ids, "1002", "7590"), (Some("Advanced Micro Devices, Inc. [AMD/ATI]".into()), Some("Navi 44 [Radeon RX 9060 XT]".into())));
+        assert_eq!(pci_ids_names(ids, "8086", "A780").1, Some("Raptor Lake-S GT1 [UHD Graphics 770]".into()));
+        assert_eq!(pci_ids_names(ids, "8086", "0001"), (Some("Intel Corporation".into()), None));
+        assert_eq!(pci_ids_names(ids, "10de", "2684"), (None, None));
+
+        let root = std::env::temp_dir().join(format!("lapin-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let card = |n: &str, vendor: &str, device: &str, driver: &str, boot: &str| {
+            let d = root.join(n).join("device");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("vendor"), format!("{vendor}\n")).unwrap();
+            std::fs::write(d.join("device"), format!("{device}\n")).unwrap();
+            std::fs::write(d.join("boot_vga"), format!("{boot}\n")).unwrap();
+            std::fs::create_dir_all(root.join("drivers").join(driver)).unwrap();
+            std::os::unix::fs::symlink(root.join("drivers").join(driver), d.join("driver")).unwrap();
+        };
+        card("card1", "0x1002", "0x7590", "amdgpu", "1");
+        card("card0", "0x8086", "0xA780", "i915", "0");
+        std::fs::create_dir_all(root.join("card1-DP-1")).unwrap(); // a connector, not a card
+        let cards = display_cards_in(&root, Some(ids));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(cards, vec![
+            DisplayCard { vendor_id: "8086".into(), device_id: "a780".into(), driver: Some("i915".into()), boot_vga: Some(false), vendor: Some("Intel Corporation".into()), name: Some("Raptor Lake-S GT1 [UHD Graphics 770]".into()) },
+            DisplayCard { vendor_id: "1002".into(), device_id: "7590".into(), driver: Some("amdgpu".into()), boot_vga: Some(true), vendor: Some("Advanced Micro Devices, Inc. [AMD/ATI]".into()), name: Some("Navi 44 [Radeon RX 9060 XT]".into()) },
+        ]);
+        // No pci.ids (a minimal system): the ids alone.
+        assert!(display_cards_in(std::path::Path::new("/nonexistent-drm"), None).is_empty());
+    }
 
     #[test]
     fn sets_the_webkit_and_nvidia_switches_on_nouveau_and_nvidia_and_never_over_the_users() {
@@ -1462,6 +1635,19 @@ mod tests {
         assert_eq!(ready_port("LAPIN_HOST_READY nonsense"), None);
     }
 
+    /// Decision 4800: the window token goes into the windows' address and never into the log.
+    #[test]
+    fn the_window_token_goes_to_the_windows_and_not_the_log() {
+        let line = "LAPIN_HOST_READY {\"port\":51234,\"window\":\"ab12\"}";
+        assert_eq!(ready_port(line), Some(51234));
+        assert_eq!(ready_line(line), Some((51234, Some("ab12".to_string()))));
+        assert_eq!(window_url(51234, Some("ab12")), "ws://127.0.0.1:51234/ws?window=ab12");
+        assert_eq!(window_url(51234, None), "ws://127.0.0.1:51234/ws");
+        assert!(!log_safe(line).contains("ab12"));
+        assert_eq!(ready_line("LAPIN_HOST_READY {\"port\":1,\"window\":\"a b\"}"), Some((1, None)));
+        assert_eq!(log_safe("[engine] hello"), "[engine] hello");
+    }
+
     /// Forum topic 406: the logs go to the first of the user's folders that takes them, never beside the program.
     #[test]
     fn writes_the_log_in_the_first_folder_that_takes_it() {
@@ -1500,11 +1686,22 @@ mod tests {
     #[test]
     fn unpacks_the_engines_runtime_in_the_users_folder_on_windows_only() {
         let local = std::path::Path::new("/data/ro.ciuntucbimstudio.lapin");
-        assert_eq!(engine_env(true, Some(local), |_| false), vec![("DOTNET_BUNDLE_EXTRACT_BASE_DIR", local.join("runtime"))]);
-        // The user's own value is kept; elsewhere, and without the folder, nothing is set.
-        assert!(engine_env(true, Some(local), |k| k == "DOTNET_BUNDLE_EXTRACT_BASE_DIR").is_empty());
-        assert!(engine_env(false, Some(local), |_| false).is_empty());
-        assert!(engine_env(true, None, |_| false).is_empty());
+        let gc = [("DOTNET_gcServer", OsString::from("0")), ("DOTNET_GCgen0size", OsString::from("4000000"))];
+        let names = |v: Vec<(&'static str, OsString)>| v.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        let mut windows = vec![("DOTNET_BUNDLE_EXTRACT_BASE_DIR", local.join("runtime").into_os_string())];
+        windows.extend(gc.clone());
+        assert_eq!(engine_env(true, Some(local), |_| false), windows);
+        // The user's own value is kept; elsewhere, and without the folder, only the collector is set.
+        assert_eq!(names(engine_env(true, Some(local), |k| k == "DOTNET_BUNDLE_EXTRACT_BASE_DIR")), vec!["DOTNET_gcServer", "DOTNET_GCgen0size"]);
+        assert_eq!(engine_env(false, Some(local), |_| false), gc.to_vec());
+        assert_eq!(engine_env(true, None, |_| false), gc.to_vec());
+    }
+
+    #[test]
+    fn the_engines_collector_is_the_users_when_they_chose_one() {
+        // Either variable set by the user: neither is set by the app (the user's collector, whole).
+        assert!(engine_env(false, None, |k| k == "DOTNET_gcServer").is_empty());
+        assert!(engine_env(false, None, |k| k == "DOTNET_GCgen0size").is_empty());
     }
 
     #[test]

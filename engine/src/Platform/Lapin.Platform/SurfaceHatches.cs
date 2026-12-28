@@ -89,7 +89,8 @@ public static class SurfaceHatches
     /// are those of the parts below the cut and within the view's depth that look up; what hides them is its cut areas and the
     /// faces seen nearer, but not what a plan draws by its symbols (doors, stairs, furniture: their lines go over the hatch).
     /// </summary>
-    public static List<Pen> PlanPensOf(IModelView m, Entity view, ViewSpec spec, ViewDrawing drawing, IReadOnlyList<DrawPart> parts, Pens.Options options)
+    /// <param name="cacheKey">Its visible faces' cache (a plan region's own, decision 4124); null: the view's.</param>
+    public static List<Pen> PlanPensOf(IModelView m, Entity view, ViewSpec spec, ViewDrawing drawing, IReadOnlyList<DrawPart> parts, Pens.Options options, string? cacheKey = null)
     {
         if (!FloorsAllowed(m, view, spec)) return [];
         // A diagram plan (decision 885) fills every face of a category it sees from above below its cut, not the floors alone.
@@ -120,7 +121,7 @@ public static class SurfaceHatches
         }
         ViewFaces? scene = null;
         var piece = new Piece(spec, 0, () => scene ??= new ViewFaces(ViewFaces.FacesOf(solids), spec.Frame, true, spec.Below, caps));
-        return PensOf(m, view, view.Id + "#floors", [piece], parts, options, [], Takes);
+        return PensOf(m, view, cacheKey ?? view.Id + "#floors", [piece], parts, options, [], Takes);
     }
 
     /// <param name="floors">A plan's floors only (<see cref="PlanPensOf"/>): the parts it picks, lines only, on <see cref="FloorLayer"/>; null: an elevation's or a section's faces.</param>
@@ -145,7 +146,7 @@ public static class SurfaceHatches
         var diagram = DiagramLook.View.Of(m, style);
         // Whether the faces keep their materials' hatches: by the style's switch (a diagram's off, unless the view turns it on).
         var hatches = floors != null ? style.FloorHatch : style.SurfaceHatch;
-        CategoryGraphics? Cat(string cls) => LineStyles.CategoryOf(cls) is { } c && options.Categories != null && options.Categories.TryGetValue(c, out var cg) ? cg : null;
+        CategoryGraphics? Cat(string cls) => LineStyles.RowOf(options.Categories, LineStyles.CategoryOf(cls));
         ResolvedMaterial? GraphicsOf(DrawPart p)
         {
             if (floors != null && !floors(p)) return null;
@@ -159,7 +160,7 @@ public static class SurfaceHatches
             g = viewMaterials.Surface(p.Element, p.Class, g) ?? g;
             if (!g.FilterFill)
             {
-                if (Cat(p.Class)?.FillColor is { } cf) g = g with { Fill = cf };
+                if (Cat(p.Class)?.FillColor is { } cf) g = g with { Fill = cf, ViewFill = true };
                 else if (options.ElementColors?.GetValueOrDefault(p.Element) is { } ec) g = g with { Fill = HexColor.Mix(ec, 0.6) };
             }
             return Drawn(g);
@@ -222,7 +223,7 @@ public static class SurfaceHatches
                 groups[keys[k]] = (min, true);
             }
             Pen Get(string key, Func<Pen> make) => pens.TryGetValue(key, out var p) ? p : pens[key] = make();
-            CategoryGraphics? Cat(string cls) => LineStyles.CategoryOf(cls) is { } c && options.Categories != null && options.Categories.TryGetValue(c, out var cg) ? cg : null;
+            CategoryGraphics? Cat(string cls) => LineStyles.RowOf(options.Categories, LineStyles.CategoryOf(cls));
             // What each element's faces reach lowest and leftmost in the view (decision 679): a real-size hatch's courses start at its base,
             // an element's own hatch origin (HatchOrigins) is measured from there.
             Dictionary<string, Vec2>? lowest = null;
@@ -273,11 +274,11 @@ public static class SurfaceHatches
                 void Stroke(HatchPattern pattern, bool background, string color, double? weight, double[]? dash, double scale, double angle)
                 {
                     // A solid pattern is the face's fill: in its fill colour, else in ink (forum topic 88), by the drawings' one rule
-                    // (SolidFill); an element's override colour over both.
+                    // (SolidFill: a fill the view gives over the material's hatch colour, decision 4304); an element's override colour over both.
                     if (pattern.Solid)
                     {
                         if (floors) return;
-                        var solid = elementColor ?? SolidFill.Of(g, g.Fill, category, background);
+                        var solid = elementColor ?? SolidFill.Of(g, g.Fill, category, background, g.ViewFill ? g.Fill : null);
                         var sp = Get((background ? "solidbg:" : "solid:") + solid, () => new Pen(layer, null, 0, solid, null));
                         var solidCells = cells.Select(c => (IReadOnlyList<Vec2>)c.Select(Laid).ToArray()).ToList();
                         sp.Loops.AddRange(solidCells);

@@ -13,6 +13,8 @@ import { notify, useUi } from '../../app/store';
 import { isDitch } from './prefs';
 import { t, useLang } from '../../i18n';
 import { groupedSpecies, speciesName, type Species } from './species';
+import { useCatalogues } from '../../viewport/plantCatalogues';
+import { openPlantCatalogue } from './plantPicker';
 import { VEGETATION_MODES } from '../core/viewStyles';
 import { formatLength, lengthText, useStandards, volumeText } from '../../engine/unitsStore';
 import { LengthField, NumberField } from '../../shell/cells';
@@ -134,8 +136,35 @@ export function PathSection({ node }: { node: NodeDto }) {
         <dt>Kerb height</dt><dd><Mm value={node.props.kerbHeight} fallback={0.1} min={20} onCommit={(v) => set({ kerbHeight: v })} /></dd>
         <dt>Kerb width</dt><dd><Mm value={node.props.kerbWidth} fallback={0.1} min={20} onCommit={(v) => set({ kerbWidth: v })} /></dd>
       </>}
+      <JunctionFields node={node} set={set} />
     </dl>
   );
+}
+
+/**
+ * How a path joins the paths it meets (docs/plan-modelling-workflow-421.md §7b, J1): the switch (on for a new path, off for one from an
+ * older project), square or filleted corners, and the fillet's radius (blank: 3 m for a road, 1 m for a path). Plan only for now.
+ */
+function JunctionFields({ node, set }: { node: NodeDto; set: (args: Record<string, unknown>) => void }) {
+  const on = node.props.autoJoin === true;
+  const square = node.props.junction === 'join';
+  const fallback = node.props.template === 'road' ? 3 : 1;
+  return <>
+    <dt>Join at junctions</dt>
+    <dd><input type="checkbox" checked={on} disabled={!node.editable} data-testid="path-auto-join"
+      title="Where it meets other paths that join too, the outlines draw as one in plan, filleted, and its lines stop at the junction (the 3D bodies still overlap). Off: drawn on its own, as before."
+      onChange={(e) => set({ autoJoin: e.target.checked })} /></dd>
+    {on && <>
+      <dt>Junction corners</dt>
+      <dd><select value={square ? 'join' : 'fillet'} disabled={!node.editable} data-testid="path-junction" onChange={(e) => set({ junction: e.target.value })}>
+        <option value="fillet">filleted</option><option value="join">square (no fillet)</option></select></dd>
+      {!square && <>
+        <dt>Fillet radius</dt>
+        <dd><LengthField metres={num(node.props.junctionRadius)} min={0} max={100} blank placeholder={formatLength(fallback)} testId="path-junction-radius"
+          title="The larger of the two paths' radii is used where they meet; blank: 3 m for a road, 1 m for a path" onCommit={(m) => set({ junctionRadius: m })} /></dd>
+      </>}
+    </>}
+  </>;
 }
 
 export function RetainingWallSection({ node }: { node: NodeDto }) {
@@ -289,6 +318,9 @@ export function PlantingSection({ node }: { node: NodeDto }) {
   // An old project's species has no Latin or Romanian name of its own: the library's, by its name.
   const named = (s: Species): Species => ({ ...catalog.find((c) => c.name === s.name), ...s });
   const add = (name: string) => { const c = catalog.find((s) => s.name === name); if (c) setSpecies([...species, { ...c, share: 1 }]); };
+  // Extensions' catalogues (TreeGen): More species… searches them; a species from one shows its catalogue's name.
+  const catalogues = useCatalogues((s) => s.list);
+  const from = (s: Species) => (s.provider ? catalogues.find((c) => c.id === s.provider)?.name ?? s.provider : null);
   return (
     <div className="layers">
       <dl className="fields">
@@ -303,9 +335,9 @@ export function PlantingSection({ node }: { node: NodeDto }) {
         <tbody>
           {species.map((s, i) => (
             <tr key={i}>
-              <td><span className="swatch" style={{ background: s.color }} /> <span data-no-i18n>{speciesName(named(s), lang)}</span> {named(s).latin && <i className="muted small" data-no-i18n>{named(s).latin}</i>} <span className="muted small" data-no-i18n>{Math.round(s.height * 10) / 10} m · ⌀ {Math.round(s.crown * 10) / 10} m</span></td>
+              <td><span className="swatch" style={{ background: s.color }} /> <span data-no-i18n>{speciesName(named(s), lang)}</span> {named(s).latin && <i className="muted small" data-no-i18n>{named(s).latin}</i>} <span className="muted small" data-no-i18n>{Math.round(s.height * 10) / 10} m · ⌀ {Math.round(s.crown * 10) / 10} m</span>{from(s) && <span className="muted small" data-no-i18n> · {from(s)}</span>}</td>
               {zone && <td><NumberField value={s.share} min={0} style={{ width: 56 }} onCommit={(v) => { if (v != null) setSpecies(species.map((x, k) => (k === i ? { ...x, share: v } : x))); }} /></td>}
-              <td><button type="button" className="icon" title="Remove" disabled={species.length <= 1} onClick={() => setSpecies(species.filter((_, k) => k !== i))}>×</button></td>
+              <td><button type="button" className="icon" title="Remove" aria-label="Remove" disabled={species.length <= 1} onClick={() => setSpecies(species.filter((_, k) => k !== i))}>×</button></td>
             </tr>
           ))}
         </tbody>
@@ -318,6 +350,7 @@ export function PlantingSection({ node }: { node: NodeDto }) {
           </optgroup>
         ))}
       </select>
+      {catalogues.length > 0 && <button type="button" className="link small" data-action="plant-catalogue" title="Species from the catalogues extensions add, searched by name, region and kind, copied into this project" onClick={() => openPlantCatalogue(node.id)}>More species…</button>}
     </div>
   );
 }

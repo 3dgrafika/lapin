@@ -1,7 +1,7 @@
 ---
 title: Files, versions and recovery
 order: 120
-summary: Save and open projects, start new ones from your own templates, get back unsaved work after a crash, and keep versions inside the project file.
+summary: Save and open projects, start new ones from your own templates, copy and paste elements from one project to another, get back unsaved work after a crash, and keep versions inside the project file.
 ---
 
 <!-- video files -->
@@ -19,6 +19,8 @@ If another Lapin window on this computer already has the file open, Lapin says s
 Every export and every file Lapin saves asks for its name first, with the project's name as the suggestion: the desktop's save dialog, in Chrome and Edge the browser's own save dialog, in other browsers Lapin's box.
 
 A `.lapin` file holds the whole project: the model, the views, the sheets, the materials with their own images, and the versions.
+
+**The previous copy.** In the desktop app, each save over a file keeps the file as it was before that save beside it, with `.bak` added to its name: saving `house.lapin` keeps the copy before it as `house.lapin.bak`. There is one such copy, replaced at every save. If a save went wrong (the wrong model saved, or a file that no longer opens), rename `house.lapin.bak` to a name of its own ending in `.lapin`, such as `house-before.lapin`, and open it. The browser keeps no such copy: each save there is a file of its own.
 
 ## Project templates
 
@@ -57,6 +59,21 @@ Versions live inside the project's file, and the parts a version shares with the
 - restore it, as one step you can undo;
 - export it or open it separately;
 - delete it.
+
+## Copy and paste, between projects too
+
+Select elements and press <kbd>Ctrl</kbd> <kbd>C</kbd> (or **Edit → Copy the selection**), open another project, in this window or another, and press <kbd>Ctrl</kbd> <kbd>V</kbd> (**Edit → Paste**). The outline of what you copied follows the cursor from its base point, its lowest corner in plan: click where it goes, or press <kbd>Enter</kbd> to put it where it was. <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>V</kbd> (**Edit → Paste in place**) puts it at its own coordinates at once. The paste is one step you can undo.
+
+![Paste: the copied walls on the cursor in another project](shots/clip-paste.webp)
+
+- **What comes.** The elements you selected with what they host (openings, doors, windows), their parts, a room's finishes, and the tags and dimensions that name only copied elements. Their types, layer sets, materials, profiles and the text and dimension styles of copied texts come too.
+- **What the project has already.** A material of the same name is the project's own. A type the same as one of the project's is that one; a type of the same name that differs comes in as "Name (2)". A text or dimension style of the same name is the project's.
+- **Which storey.** From another project, each element goes onto the storey of the same name when the project has one, else onto the active storey, at the same height over it. Within the same project it goes onto the active storey, so you can copy a room and paste it on the floor above. Drafted shapes go onto that storey's plan, or onto the active view when they were drawn on a section, an elevation or a sheet.
+- **Into a drafting view.** Drafted shapes go onto the drafting view, and model elements come in as the drawing the plan, section or elevation you copied them in made of them: lines, arcs and hatches in one group, the elements left where they were (see [Saving a detail from the model in a drafting view](drafting.md#saving-a-detail-from-the-model-in-a-drafting-view)).
+- **Onto a sheet.** On a sheet, or its paper opened with **Annotate**, a paste goes on the sheet's paper: what was drawn on a sheet keeps its size there, and what was drawn in a view (drafting, and model elements as their drawing) is scaled by that view's scale, so it prints the size it printed (see [Pasting onto a sheet](drafting.md#pasting-onto-a-sheet)). The model elements themselves never go on a sheet.
+- **What does not come.** The storeys themselves, a link to an element you did not copy (a wall's join to a wall left behind), schedules, phase plans and cost rules. Every copy has a new GlobalId. An element whose module your edition of Lapin does not have is left out, and Lapin names what it left out.
+
+The copy goes to the system clipboard as text, so it crosses windows of the desktop app and browser tabs. With nothing selected, or in a text field, <kbd>Ctrl</kbd> <kbd>C</kbd> and <kbd>Ctrl</kbd> <kbd>V</kbd> copy and paste text as always. If the browser does not let Lapin read the clipboard, a paste in the same window still takes what you copied last there.
 
 ## Undo
 

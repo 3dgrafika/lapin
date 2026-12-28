@@ -1,6 +1,6 @@
 /**
  * The interface's language (English, Romanian, Spanish, German, French,
- * Danish, Italian, Polish, Brazilian Portuguese, Lao, Simplified Chinese, Greek, Swedish, Thai, Russian, Ukrainian or Lithuanian). The interface is
+ * Danish, Italian, Polish, Brazilian Portuguese, Lao, Simplified Chinese, Greek, Swedish, Thai, Russian, Ukrainian, Lithuanian, Japanese, Hebrew or Vietnamese). The interface is
  * written in English; in another language a translator walks what it shows
  * (texts, titles, placeholders) and puts each phrase it knows into that
  * language, keeping the English to put back. Drawings (SVG) and what the user
@@ -43,6 +43,9 @@ const LOADERS = {
   ru: () => import('./ru').then((m) => ({ dict: m.RU, patterns: m.RU_PATTERNS })),
   uk: () => import('./uk').then((m) => ({ dict: m.UK, patterns: m.UK_PATTERNS })),
   lt: () => import('./lt').then((m) => ({ dict: m.LT, patterns: m.LT_PATTERNS })),
+  ja: () => import('./ja').then((m) => ({ dict: m.JA, patterns: m.JA_PATTERNS })),
+  he: () => import('./he').then((m) => ({ dict: m.HE, patterns: m.HE_PATTERNS })),
+  vi: () => import('./vi').then((m) => ({ dict: m.VI, patterns: m.VI_PATTERNS })),
 } satisfies Record<string, () => Promise<Language>>;
 
 export type Lang = 'en' | keyof typeof LOADERS;
@@ -127,6 +130,9 @@ export const LANGUAGES: { id: Lang; name: string }[] = [
   { id: 'ru', name: 'Русский' },
   { id: 'uk', name: 'Українська' },
   { id: 'lt', name: 'Lietuvių' },
+  { id: 'ja', name: '日本語' },
+  { id: 'he', name: 'עברית' },
+  { id: 'vi', name: 'Tiếng Việt' },
 ];
 
 const isLang = (x: unknown): x is Lang => LANGUAGES.some((l) => l.id === x);
@@ -140,8 +146,18 @@ export const useLang = create<{ lang: Lang }>(() => ({ lang: stored() }));
 /** The stored language, loaded: main.tsx draws the interface once it is here (English if it cannot be fetched). */
 export const languageReady: Promise<void> = loadLanguage(useLang.getState().lang).catch(() => { useLang.setState({ lang: 'en' }); });
 
-/** The page says its language, so the browser hyphenates and reads it as such. */
-const mark = (lang: Lang) => { if (typeof document !== 'undefined') document.documentElement.lang = lang; };
+/** Languages written right to left (Hebrew now; Arabic and Persian could join): the interface's chrome mirrors in them, the views and drawings do not. */
+const RTL_LANGS = new Set(['he', 'ar', 'fa', 'ur']);
+
+/** Whether a language is written right to left (a region or script after a hyphen is ignored). */
+export const isRtl = (lang: string): boolean => RTL_LANGS.has(lang.toLowerCase().split(/[-_]/)[0]);
+
+/** The page says its language, so the browser hyphenates and reads it as such; and its direction, so the chrome mirrors in a right-to-left one. */
+export const mark = (lang: Lang) => {
+  if (typeof document === 'undefined') return;
+  document.documentElement.lang = lang;
+  document.documentElement.dir = isRtl(lang) ? 'rtl' : 'ltr';
+};
 
 /** Chooses the interface's language; done once its file is loaded and the interface redrawn in it. */
 export function setLang(lang: Lang): Promise<void> {
@@ -170,7 +186,8 @@ export function translate(text: string, lang: Lang = useLang.getState().lang, ct
   if (exact != null) return text.replace(core, exact);
   for (const [re, f] of patterns) {
     const m = re.exec(core);
-    if (m) return text.replace(core, f(m));
+    // A replacer function: a string would be read for $&, $$, $` and $', and a pattern's translation holds names the model's users typed.
+    if (m) { const out = f(m); return text.replace(core, () => out); }
   }
   return null;
 }

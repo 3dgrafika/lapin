@@ -6,9 +6,10 @@
  * frame draws: the elements whose drawn objects are plain (one material each, no level of detail, nothing lit, no hook of
  * their own) are copied, in world coordinates, into a few merged meshes and line sets, one per material and part of the
  * model (a chunk: a band of 6 m in height by 48 m cells in plan, so an edit or a storey's change merges a chunk again, not
- * the model). While the scene is drawn (`scene.onBeforeRender` to `onAfterRender`) the merged elements are hidden and the
- * merged meshes shown; outside it, the scene is as it was, so every reader of the scene (picking, snaps, the tools, the
- * path tracer's scene, region selection, fit) sees the elements themselves.
+ * the model). A chunk's batches are drawn as parts of pools, one mesh per material and kind over several chunks (mergedPools.ts,
+ * decision 3593: a draw per pool, not per chunk). While the scene is drawn (`scene.onBeforeRender` to `onAfterRender`) the
+ * merged elements are hidden and the merged meshes shown; outside it, the scene is as it was, so every reader of the scene
+ * (picking, snaps, the tools, the path tracer's scene, region selection, fit) sees the elements themselves.
  *
  * How it keeps up: each merged element's state (what is visible in it, its materials, their colours, glow and opacity, its
  * place) is recorded when it is merged. After any change but the camera's (`stale`), the next frame compares: an element
@@ -19,10 +20,11 @@
 
 import * as THREE from 'three';
 import { MergeRunner, mergeParts, type MergeBatchRequest, type MergedArrays, type PartArrays } from './mergeArrays';
-import { MergedLod, sizeClassOf, type CameraPose, type LodBatch, type LodOptions, type SizeClass } from './mergedLod';
+import { glows, MergedLod, sizeClassOf, type CameraPose, type LodBatch, type LodOptions, type SizeClass } from './mergedLod';
 import type { LodCamera } from './lod';
 import { centreOf, ThroughBatch, type ThroughMember } from './mergedThrough';
 import { INSTANCE_FROM, instanceWanted, MergedInstances, sharedLeaf, type InstPlaced } from './mergedInstances';
+import { MergedPool, poolCell, type PartMember, type PoolPart } from './mergedPools';
 
 /** A chunk's size: a band of height and a cell in plan (m). */
 export const CHUNK_Z = 6;
@@ -32,6 +34,11 @@ export const SETTLE_MS = 800;
 /** How long after the last change the chunks are merged again (ms), and the work done between two frames (ms). */
 export const DEBOUNCE_MS = 150;
 const SLICE_MS = 24;
+/** The time in which the sweep looks at every record (ms of frames: `MergedLayer.sweep`), and the most of a frame's time it counts. */
+export const SWEEP_MS = 1000;
+export const SWEEP_SLICE_MS = 33;
+/** What looking at a record did: took it out, back or marked its chunk (the counts change), or it waits to settle. */
+const TOUCHED = 1, WAIT = 2;
 
 let wanted: boolean | null = null;
 /** Merging on, unless turned off for this browser (localStorage `lapin.merge3d` = '0': every element drawn as itself, as before). */
@@ -92,7 +99,7 @@ interface Gathered {
 }
 
 type Leaf = THREE.Mesh | THREE.LineSegments;
-interface Placed { leaf: Leaf; batch: Batch; start: number; count: number }
+interface Placed { leaf: Leaf; batch: ChunkBatch; start: number; count: number }
 
 /** A through batch's member and its element's record. */
 type Owned = ThroughMember & { owner: Rec };
@@ -127,6 +134,19 @@ interface Rec {
   why: MergeWhy | null;
 }
 
+/**
+ * A chunk's batch: what its elements of one material, kind and size class merge into, drawn as a part of its pool (one mesh
+ * per material and kind over several chunks: mergedPools.ts, decision 3593). Its levels are still its own.
+ */
+export interface ChunkBatch extends LodBatch {
+  key: string;
+  chunk: string;
+  part: PoolPart;
+  /** Its elements are left out of the light's captures (`MergedLayer.captureSkip`). */
+  skip: boolean;
+}
+
+/** A batch made whole (a through batch's, buildBatch's): its own mesh. */
 export interface Batch extends LodBatch {
   key: string;
   chunk: string;
@@ -245,6 +265,8 @@ export type MergeWhy =
   | 'empty'
   /** Lit by its own lights' shader (userData.lit), or a hook run before its drawing (onBeforeRender). */
   | 'lit' | 'hook'
+  /** A billboard (in-app idea #312, decision 3727): its picture turned to the camera as it is drawn, so never in a batch. */
+  | 'billboard'
   /** Silhouette lines whose attributes the batches cannot carry. */
   | 'silhouette'
   /** Points, sprites, instanced, skinned or batched meshes, fat lines (LineSegments2), a line strip. */
@@ -277,6 +299,7 @@ export function mergeable(object: THREE.Object3D, why?: { reason?: MergeWhy }): 
     const lv = level(c);
     if (lv === 'coarser' || (!c.visible && lv !== 'finest')) continue;
     if (c.userData.lit) return no('lit');
+    if (c.userData.billboard) return no('billboard');
     if (c.onBeforeRender !== BASE_BEFORE) return no('hook');
     // A curved surface's silhouettes (silhouettes.ts) merge into batches of their own, which carry each corner's other end and
     // the two faces' normals (forum topic 391, decision 2270: a tower's furniture drew 30,000 line sets of its own).
@@ -347,36 +370,92 @@ function throughOk(leaf: THREE.Mesh): boolean {
   return true;
 }
 
-/** An element's drawn state, as numbers: what is visible in it, its materials and their colours, glow and opacity, its place. */
-export function stateOf(object: THREE.Object3D, out: number[] = []): number[] {
-  out.length = 0;
-  const w = object.matrixWorld.elements;
-  for (let i = 0; i < 16; i++) out.push(w[i]);
-  const stack: THREE.Object3D[] = [object];
-  while (stack.length) {
-    const c = stack.pop()!;
-    // The level the camera shows is not the element's state: the finest is what it merges as.
-    const lv = level(c);
-    if (lv === 'coarser') continue;
-    out.push(lv === 'finest' ? 1 : c.visible ? 1 : 0, c.children.length, c.userData.lit ? 1 : 0);
-    const m = (c as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
-    if (m && !Array.isArray(m)) {
-      const s = m as THREE.MeshStandardMaterial;
-      out.push(idOf(m), m.visible ? 1 : 0, m.opacity, m.transparent ? 1 : 0, (c as THREE.Mesh).castShadow ? 1 : 0, (c as THREE.Mesh).geometry ? idOf((c as THREE.Mesh).geometry) : 0);
-      if (s.color) out.push(s.color.r, s.color.g, s.color.b);
-      if (s.emissive) out.push(s.emissive.r, s.emissive.g, s.emissive.b, s.emissiveIntensity);
-      out.push(s.map ? idOf(s.map) : 0);
-    } else if (m) out.push(-1);
-    for (const k of c.children) stack.push(k);
-  }
-  return out;
+/** Whether every one of an element's see-through parts draws from its batch now (a loop: no closure per element per frame). */
+function allOn(placed: readonly { batch: { on: boolean } }[]): boolean {
+  for (let i = 0; i < placed.length; i++) if (!placed[i].batch.on) return false;
+  return true;
 }
 
-const same = (a: number[] | null, b: number[]): boolean => {
-  if (!a || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-};
+/**
+ * An element's drawn state, as numbers, written into buffers kept from one look to the next (forum topic 391, decision 4250):
+ * the sweep reads about a hundred elements a frame while the camera moves, and a fresh array per look (grown push by push, the
+ * walk's own stack too) was half of what the page allocated while panning, garbage that the collector then paused frames for.
+ */
+export class StateReader {
+  /** The last state read: its first `length` numbers. */
+  values = new Float64Array(256);
+  length = 0;
+  /** The walk's stack, by index (its length never changed: an array emptied and grown again is new garbage each time). */
+  private readonly stack: (THREE.Object3D | undefined)[] = [];
+
+  /** Room for `n` more numbers. */
+  private room(n: number): Float64Array {
+    if (this.length + n > this.values.length) { const grown = new Float64Array(Math.max(this.values.length * 2, this.length + n)); grown.set(this.values); this.values = grown; }
+    return this.values;
+  }
+
+  /** What is visible in it, its materials and their colours, glow and opacity, its place. */
+  read(object: THREE.Object3D): this {
+    this.length = 0;
+    let v = this.room(16);
+    const w = object.matrixWorld.elements;
+    for (let i = 0; i < 16; i++) v[i] = w[i];
+    let n = 16;
+    const stack = this.stack;
+    let top = 0, most = 0;
+    stack[top++] = object;
+    while (top > 0) {
+      const c = stack[--top]!;
+      // The level the camera shows is not the element's state: the finest is what it merges as.
+      const lv = level(c);
+      if (lv === 'coarser') continue;
+      // At most 17 numbers for an object.
+      this.length = n;
+      v = this.room(17);
+      v[n++] = lv === 'finest' ? 1 : c.visible ? 1 : 0; v[n++] = c.children.length; v[n++] = c.userData.lit ? 1 : 0;
+      const m = (c as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+      if (m && !Array.isArray(m)) {
+        const s = m as THREE.MeshStandardMaterial;
+        const g = (c as THREE.Mesh).geometry;
+        v[n++] = idOf(m); v[n++] = m.visible ? 1 : 0; v[n++] = m.opacity; v[n++] = m.transparent ? 1 : 0; v[n++] = (c as THREE.Mesh).castShadow ? 1 : 0; v[n++] = g ? idOf(g) : 0;
+        const col = s.color, em = s.emissive;
+        if (col) { v[n++] = col.r; v[n++] = col.g; v[n++] = col.b; }
+        if (em) { v[n++] = em.r; v[n++] = em.g; v[n++] = em.b; v[n++] = s.emissiveIntensity; }
+        v[n++] = s.map ? idOf(s.map) : 0;
+      } else if (m) v[n++] = -1;
+      const kids = c.children;
+      for (let i = 0; i < kids.length; i++) stack[top++] = kids[i];
+      if (top > most) most = top;
+    }
+    // The walk's objects not held past it.
+    for (let i = 0; i < most; i++) stack[i] = undefined;
+    this.length = n;
+    return this;
+  }
+
+  /** Whether the last state read is `a`'s. */
+  same(a: readonly number[] | null): boolean {
+    if (!a || a.length !== this.length) return false;
+    const v = this.values;
+    for (let i = 0; i < a.length; i++) if (a[i] !== v[i]) return false;
+    return true;
+  }
+
+  /** The last state read, as an array of its own (kept by a record). */
+  copy(): number[] {
+    const out = new Array<number>(this.length);
+    for (let i = 0; i < this.length; i++) out[i] = this.values[i];
+    return out;
+  }
+}
+
+/** An element's drawn state, as numbers: what is visible in it, its materials and their colours, glow and opacity, its place. */
+export function stateOf(object: THREE.Object3D, out: number[] = []): number[] {
+  const r = new StateReader().read(object);
+  out.length = r.length;
+  for (let i = 0; i < r.length; i++) out[i] = r.values[i];
+  return out;
+}
 
 /** The chunk an element falls in, by the middle of its box, and its largest dimension (m). */
 export function placeOf(object: THREE.Object3D): { chunk: string; size: number } {
@@ -465,7 +544,7 @@ export function batchFrom(key: string, chunk: string, leaves: readonly Leaf[], a
   for (let i = 0; i < a.ranges.length; i += 2) ranges.push({ start: a.ranges[i], count: a.ranges[i + 1] });
   const sizeClass = Number(/#z(\d)#/.exec(key)?.[1] ?? 2) as SizeClass;
   return {
-    batch: { key, chunk, object, pristine: a.index.slice(), ownMaterial: !shared, skip: key.includes('#k#'), lines, sizeClass, size: Number.isFinite(size) ? size : a.sphere[3] * 2, centre: [a.sphere[0], a.sphere[1], a.sphere[2]], radius: a.sphere[3] },
+    batch: { key, chunk, object, pristine: a.index.slice(), ownMaterial: !shared, skip: key.includes('#k#'), lines, sizeClass, size: Number.isFinite(size) ? size : a.sphere[3] * 2, centre: [a.sphere[0], a.sphere[1], a.sphere[2]], radius: a.sphere[3], glows: !lines && glows(first.material) },
     ranges,
   };
 }
@@ -524,7 +603,9 @@ function whyAlone(r: Rec, enabled: boolean): MergeWhy | null {
 export class MergedLayer {
   readonly group = new THREE.Group();
   readonly records = new Map<string, Rec>();
-  readonly batches = new Map<string, Batch>();
+  readonly batches = new Map<string, ChunkBatch>();
+  /** The chunks' batches drawn together, per material and kind over a pool cell (mergedPools.ts, decision 3593). */
+  readonly pools = new Map<string, MergedPool>();
   /** The see-through meshes merged in drawing order, per material over the whole view (mergedThrough.ts, decision 1210). */
   readonly through = new Map<string, ThroughBatch>();
   /** The objects many elements share drawn as instances, per material over the whole view (mergedInstances.ts, decision 2407). */
@@ -540,10 +621,24 @@ export class MergedLayer {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private due = 0;
   private stale_ = true;
-  private hidden: THREE.Object3D[] = [];
+  /**
+   * The objects hidden for this frame's drawing, the first `hiddenN` of them: the array is kept with its room from frame to frame
+   * (emptied by its length, it was made anew on every frame, thousands of slots of garbage a frame: forum topic 391, decision 4250).
+   */
+  private readonly hidden: (THREE.Object3D | null)[] = [];
+  private hiddenN = 0;
+  private hide(o: THREE.Object3D): void { o.visible = false; this.hidden[this.hiddenN++] = o; }
   private enabled_ = true;
-  private scratch: number[] = [];
-  private lastFull = 0;
+  /** The looks' state, read into the same buffers each time (no garbage per look while the camera moves). */
+  private readonly reader = new StateReader();
+  /** The sweep's place in the records (`sweep`), when it last looked and when its round began (ms). */
+  private cursor: IterableIterator<Rec> | null = null;
+  private lastSweep: number | null = null;
+  private roundStart: number | null = null;
+  private wasMoving = false;
+  /** The glass's blockers found by the last walk of the scene (`throughFrame`), kept while only the camera moves. */
+  private blocked = new Set<number>();
+  private thrWalked = { stale: true, version: -1, children: -1 };
   /** The merge's worker (decision 1207), or the page itself where there is none. */
   private readonly runner: MergeRunner;
   /** Each chunk's latest merge sent to the worker: an answer to an older one is let go. */
@@ -558,6 +653,8 @@ export class MergedLayer {
    */
   captureSkip: ((id: string) => boolean) | null = null;
   private holding = false;
+  /** The camera moving in this frame (Viewport3D sets it): the glass keeps its order until a large turn (decision 3552). */
+  moving = false;
   private held: THREE.Object3D[] = [];
   /** What the last rebuild and the last frame did, for the run's measures and the tests. */
   readonly stats = { merged: 0, alone: 0, batches: 0, rebuildMs: 0, left: 0, workerMs: 0, linesHidden: 0, facesHidden: 0, mainMs: 0, sends: 0, applied: 0, sendMs: 0,
@@ -571,7 +668,9 @@ export class MergedLayer {
      * The copies of a shared mesh merged (copies3d.ts: furniture, doors, windows; decisions 2407, 2432), and those of them merged per
      * chunk instead of instanced because fewer than INSTANCE_FROM elements draw their mesh.
      */
-    copies: 0, copiesFew: 0 };
+    copies: 0, copiesFew: 0,
+    /** The chunks' batches (each a part of a pool, drawn by its pool's draw: decision 3593). */
+    parts: 0 };
 
   /**
    * `changed`: drawn again (a chunk merged anew); `now`: the clock (the tests' own); `worker`: makes the merge's worker
@@ -605,7 +704,7 @@ export class MergedLayer {
     // render guard's tolerance follows).
     const inst = this.inst.batches.size > 0 && this.inst.relevel(cam, pose, o);
     const changed = this.batches.size > 0 && this.lod.update(cam, pose, this.batches.values(), o);
-    if (changed) for (const b of this.batches.values()) b.object.visible = this.lod.isShown(b.key);
+    if (changed) for (const b of this.batches.values()) b.part.pool.show(b.part, this.lod.isShown(b.key));
     this.stats.linesHidden = this.lod.stats.lines + (this.inst.batches.size ? this.inst.stats.linesHidden : 0);
     this.stats.facesHidden = this.lod.stats.faces;
     return changed || inst;
@@ -620,8 +719,8 @@ export class MergedLayer {
     if (on) this.schedule();
   }
 
-  /** Something but the camera changed: the next frame compares the merged elements' states. */
-  stale(): void { this.stale_ = true; }
+  /** Something but the camera changed: the next frame compares the merged elements' states (and walks the scene for the glass's blockers). */
+  stale(): void { this.stale_ = true; this.thrWalked.stale = true; }
 
   /** The view's elements now: those added or rebuilt (a new object) merged a moment later, those gone taken out. */
   sync(live: ReadonlyMap<string, MergeEntry>): void {
@@ -646,6 +745,7 @@ export class MergedLayer {
       this.dirty.add(chunk);
     }
     this.stale_ = true;
+    this.thrWalked.stale = true;
     this.schedule(DEBOUNCE_MS, true);
   }
 
@@ -662,13 +762,7 @@ export class MergedLayer {
 
   /** Its ranges made degenerate: the merged meshes draw nothing of it. */
   private leave(r: Rec): void {
-    for (const p of r.placed) {
-      const a = p.batch.object.geometry.index!;
-      const arr = a.array as Uint32Array;
-      arr.fill(arr[p.start], p.start, p.start + p.count);
-      a.addUpdateRange(p.start, p.count);
-      a.needsUpdate = true;
-    }
+    for (const p of r.placed) p.batch.part.pool.leave(p.batch.part, p.start, p.count);
     if (r.inst.length) this.inst.setIn(r.inst, false);
     r.in = false;
     this.version++;
@@ -677,43 +771,73 @@ export class MergedLayer {
 
   /** Its ranges as built: drawn from the merged meshes again. */
   private back(r: Rec): void {
-    for (const p of r.placed) {
-      const a = p.batch.object.geometry.index!;
-      (a.array as Uint32Array).set(p.batch.pristine.subarray(p.start, p.start + p.count), p.start);
-      a.addUpdateRange(p.start, p.count);
-      a.needsUpdate = true;
-    }
-    if (r.inst.length) this.inst.setIn(r.inst, true);
     r.in = true;
+    for (const p of r.placed) p.batch.part.pool.back(p.batch.part, p.start, p.count);
+    if (r.inst.length) this.inst.setIn(r.inst, true);
     this.version++;
   }
 
-  /** The merged elements' states compared with what they were merged as (after a change, or now and then while turning). */
+  /** The merged elements' states compared with what they were merged as (after a change: `stale`, a merge, a settling wait). */
   check(): void {
     const t = this.now();
     this.stale_ = false;
-    this.lastFull = t;
+    // A whole look counts as the sweep's round (the next one starts afresh, now).
+    this.cursor = null;
+    this.lastSweep = t;
+    this.roundStart = t;
     let wait = false;
-    for (const r of this.records.values()) {
-      const s = stateOf(r.object, this.scratch);
-      if (r.in) {
-        if (same(r.baked, s)) continue;
-        this.leave(r);
-        r.seen = s.slice();
-        r.since = t;
-        wait = true;
-        continue;
-      }
-      if (r.baked && (r.placed.length || r.thrPlaced.length || r.inst.length) && same(r.baked, s)) { this.back(r); r.seen = r.baked; r.since = null; continue; }
-      if (!same(r.seen, s)) { r.seen = s.slice(); r.since = t; wait = true; continue; }
-      if (r.since === null) continue;
-      if (t - r.since < SETTLE_MS) { wait = true; continue; }
-      r.since = null;
-      // Settled as it is now: merged again with its chunk, when it can be (a lit or a level-of-detail element cannot).
-      if (anyMerged(mergeable(r.object))) this.dirty.add(r.chunk);
-    }
+    for (const r of this.records.values()) if (this.look(r, t) & WAIT) wait = true;
     this.count();
     if (this.dirty.size || wait) this.schedule(wait && !this.dirty.size ? SETTLE_MS : DEBOUNCE_MS);
+  }
+
+  /**
+   * The states looked at now and then while nothing says they changed (the safety net for a change made without `stale`). The
+   * whole look once a second was the p95 of a turn on the stress tower (orbiting, step 4); now each frame looks at a share of
+   * the records by the time since the last frame (at most SWEEP_SLICE_MS of it, so the first frame after a pause does not take
+   * a big share; the still frame after a move takes none: `before`), going round them. A round not done within SWEEP_MS (frames slower than
+   * SWEEP_SLICE_MS, or a pause) ends in a whole look, as before: every record is still looked at within a second of the last
+   * look, on any frame. Each record is looked at as `check` does.
+   */
+  private sweep(): void {
+    const t = this.now();
+    if (this.roundStart === null) this.roundStart = t;
+    if (t - this.roundStart > SWEEP_MS) { this.check(); return; }
+    const dt = this.lastSweep === null ? SWEEP_SLICE_MS : Math.min(SWEEP_SLICE_MS, Math.max(0, t - this.lastSweep));
+    this.lastSweep = t;
+    // Paced to go round in three quarters of SWEEP_MS, so that a round is done before the whole look would be due.
+    let n = Math.min(this.records.size, Math.ceil((this.records.size * dt) / (SWEEP_MS * 0.75)));
+    let flags = 0, wrapped = false;
+    while (n > 0) {
+      this.cursor ??= this.records.values();
+      const next = this.cursor.next();
+      // The end of a round: the next starts from the first record, now (once a sweep: n is never more than the records).
+      if (next.done) { this.cursor = null; this.roundStart = t; if (wrapped) break; wrapped = true; continue; }
+      n--;
+      flags |= this.look(next.value, t);
+    }
+    if (flags & (TOUCHED | WAIT)) this.count();
+    if (this.dirty.size || flags & WAIT) this.schedule(flags & WAIT && !this.dirty.size ? SETTLE_MS : DEBOUNCE_MS);
+  }
+
+  /** One record's state against what it was merged as: out of its batches if it changed, back if it came back as merged. */
+  private look(r: Rec, t: number): number {
+    const s = this.reader.read(r.object);
+    if (r.in) {
+      if (s.same(r.baked)) return 0;
+      this.leave(r);
+      r.seen = s.copy();
+      r.since = t;
+      return TOUCHED | WAIT;
+    }
+    if (r.baked && (r.placed.length || r.thrPlaced.length || r.inst.length) && s.same(r.baked)) { this.back(r); r.seen = r.baked; r.since = null; return TOUCHED; }
+    if (!s.same(r.seen)) { r.seen = s.copy(); r.since = t; return TOUCHED | WAIT; }
+    if (r.since === null) return 0;
+    if (t - r.since < SETTLE_MS) return WAIT;
+    r.since = null;
+    // Settled as it is now: merged again with its chunk, when it can be (a lit or a level-of-detail element cannot).
+    if (anyMerged(mergeable(r.object))) this.dirty.add(r.chunk);
+    return TOUCHED;
   }
 
   /**
@@ -802,7 +926,9 @@ export class MergedLayer {
 
   /** A chunk's batches made again from what was gathered and merged: the old ones let go, the members placed. */
   private apply(chunk: string, g: Gathered, merged: ReadonlyMap<string, MergedArrays>): void {
-    for (const [k, b] of this.batches) if (b.chunk === chunk) { this.disposeBatch(b); this.batches.delete(k); }
+    // The chunk's batches before: each new one written in its slot when it fits there (mergedPools.ts), the others let go.
+    const old = new Map<string, ChunkBatch>();
+    for (const [k, b] of this.batches) if (b.chunk === chunk) { old.set(k, b); this.batches.delete(k); }
     for (const m of g.members) {
       const r = m.rec;
       r.placed = []; r.in = false; r.baked = null; r.since = null;
@@ -818,12 +944,19 @@ export class MergedLayer {
     for (const [k, list] of g.byKey) {
       const a = merged.get(k);
       if (!a) continue;
-      const { batch, ranges } = batchFrom(k, chunk, list.map((x) => x.leaf), a, g.size.get(k));
-      batch.object.visible = this.lod.isShown(k);
+      const leaves = list.map((x) => x.leaf);
+      const pool = this.poolFor(k, chunk, leaves);
+      const members: PartMember[] = list.map((x, i) => ({ start: a.ranges[i * 2], count: a.ranges[i * 2 + 1], owner: x.rec }));
+      const prev = old.get(k);
+      old.delete(k);
+      const part = pool.place(a, prev?.part ?? null, this.lod.isShown(k), members);
+      const { lines } = kindOf(leaves);
+      const size = g.size.get(k) ?? Infinity;
+      const batch: ChunkBatch = { key: k, chunk, part, skip: k.includes('#k#'), lines, sizeClass: Number(/#z(\d)#/.exec(k)?.[1] ?? 2) as SizeClass, size: Number.isFinite(size) ? size : a.sphere[3] * 2, centre: [a.sphere[0], a.sphere[1], a.sphere[2]], radius: a.sphere[3], glows: !lines && glows(leaves[0]?.material) };
       this.batches.set(k, batch);
-      this.group.add(batch.object);
-      list.forEach((x, i) => x.rec.placed.push({ leaf: x.leaf, batch, start: ranges[i].start, count: ranges[i].count }));
+      list.forEach((x, i) => x.rec.placed.push({ leaf: x.leaf, batch, start: members[i].start, count: members[i].count }));
     }
+    for (const b of old.values()) this.disposeBatch(b);
     // The merged elements' own buffers let go on the graphics chip (kept in memory for picking; sent again if one draws alone).
     for (const m of g.members) if (m.rec.in) for (const p of m.rec.placed) p.leaf.geometry.dispose();
     if (!this.chunks.get(chunk)?.size) this.chunks.delete(chunk);
@@ -864,7 +997,7 @@ export class MergedLayer {
       const { batch, ranges } = buildBatch(k, 'through', list.map((x) => x.leaf), Infinity, k.includes('#t#'));
       const members: Owned[] = list.map((x, i) => ({ rec: x.rec.id, owner: x.rec, start: ranges[i].start, count: ranges[i].count, centre: centreOf(x.leaf), id: x.leaf.id }));
       batch.object.name = 'merged-through';
-      const tb = new ThroughBatch(k, batch.object as THREE.Mesh, batch.pristine, members, active, version);
+      const tb = new ThroughBatch(k, batch.object as THREE.Mesh, batch.pristine, members, active, version, () => this.moving);
       this.through.set(k, tb);
       this.group.add(tb.object);
       for (const x of list) x.rec.thrPlaced.push({ leaf: x.leaf, batch: tb });
@@ -937,18 +1070,40 @@ export class MergedLayer {
       drawn++;
       if (reason !== null) aloneDrawn++;
     }
-    this.stats.merged = merged; this.stats.alone = alone; this.stats.batches = this.batches.size + this.through.size + this.inst.batches.size;
+    this.stats.merged = merged; this.stats.alone = alone; this.stats.batches = this.pools.size + this.through.size + this.inst.batches.size;
+    this.stats.parts = this.batches.size;
     this.stats.instanced = instanced; this.stats.instBatches = this.inst.batches.size;
     this.stats.copies = copies; this.stats.copiesFew = copiesFew;
     this.stats.why = why;
     this.stats.aloneShare = drawn ? aloneDrawn / drawn : 0;
   }
 
-  private disposeBatch(b: Batch): void {
-    this.group.remove(b.object);
-    b.object.geometry.dispose();
-    if (b.ownMaterial) (b.object.material as THREE.Material).dispose();
+  /** A chunk's batch let go: its part's range drawn as nothing, its pool let go once empty. */
+  private disposeBatch(b: ChunkBatch): void {
+    const pool = b.part.pool;
+    pool.free(b.part);
+    if (pool.empty && this.pools.get(pool.key) === pool) { this.pools.delete(pool.key); pool.dispose(); }
   }
+
+  /**
+   * A chunk batch's pool (mergedPools.ts): its key without the chunk and size class, in the chunk's pool cell; made from the
+   * batch's first leaf (its material, a copy unless shared, kind, shadows and render order) the first time.
+   */
+  private poolFor(key: string, chunk: string, leaves: readonly Leaf[]): MergedPool {
+    const pk = `${poolCell(chunk)}#${key.slice(chunk.length + 4)}`;
+    let pool = this.pools.get(pk);
+    if (pool) return pool;
+    const first = leaves[0];
+    const m = first.material as THREE.Material;
+    const shared = !!m.userData.shared;
+    pool = new MergedPool(pk, shared ? m : copyMaterial(m), kindOf(leaves), first, !shared, key.includes('#k#'));
+    this.pools.set(pk, pool);
+    this.group.add(pool.object);
+    return pool;
+  }
+
+  /** The part of a pool's index a chunk's batch holds, as drawn now (the tests'). */
+  indexOf(b: ChunkBatch): ArrayLike<number> { return b.part.pool.indexOf(b.part); }
 
   /**
    * A capture of the light (a reflection probe's faces, the bounced light's cube: Viewport3D's prepareCapture) is drawn
@@ -963,13 +1118,16 @@ export class MergedLayer {
 
   /** Before the scene is drawn: the merged elements hidden, the merged meshes shown (states compared first when stale). */
   before(): void {
-    if (!this.enabled_ || (!this.batches.size && !this.through.size && !this.inst.batches.size)) return;
+    if (!this.enabled_ || (!this.pools.size && !this.through.size && !this.inst.batches.size)) return;
     this.inst.frame();
     if (this.holding) {
-      for (const b of this.batches.values()) if ((b.lines || b.skip) && b.object.visible) { b.object.visible = false; this.held.push(b.object); }
+      for (const p of this.pools.values()) if ((p.lines || p.skip) && p.object.visible) { p.object.visible = false; this.held.push(p.object); }
       for (const b of this.inst.batches.values()) if ((b.lines || b.skip) && b.object.visible) { b.object.visible = false; this.held.push(b.object); }
       for (const b of this.through.values()) if (b.skip && b.object.visible) { b.object.visible = false; this.held.push(b.object); }
-    } else if (this.stale_ || this.now() - this.lastFull > 1000) this.check();
+    } else if (this.stale_) this.check();
+    // Not on the still frame after a move (the picture that stays, drawn once): the round goes on with the next frames.
+    else if (this.moving || !this.wasMoving) this.sweep();
+    this.wasMoving = this.moving;
     for (const r of this.records.values()) {
       if (!r.in) continue;
       // Skipped by the capture: its batches are not drawn.
@@ -980,15 +1138,14 @@ export class MergedLayer {
     if (this.through.size) this.throughFrame();
     for (const r of this.records.values()) {
       if (!r.in || !r.object.visible) continue;
-      const thrOn = r.thrPlaced.length === r.through.length && r.thrPlaced.every((p) => p.batch.on);
+      const thrOn = r.thrPlaced.length === r.through.length && allOn(r.thrPlaced);
       if (r.partial || !thrOn) {
-        for (const p of r.placed) if (p.leaf.visible) { p.leaf.visible = false; this.hidden.push(p.leaf); }
-        for (const p of r.inst) if (p.leaf.visible) { p.leaf.visible = false; this.hidden.push(p.leaf); }
-        for (const p of r.thrPlaced) if (p.batch.on && p.leaf.visible) { p.leaf.visible = false; this.hidden.push(p.leaf); }
+        for (const p of r.placed) if (p.leaf.visible) this.hide(p.leaf);
+        for (const p of r.inst) if (p.leaf.visible) this.hide(p.leaf);
+        for (const p of r.thrPlaced) if (p.batch.on && p.leaf.visible) this.hide(p.leaf);
         continue;
       }
-      r.object.visible = false;
-      this.hidden.push(r.object);
+      this.hide(r.object);
     }
     this.group.visible = true;
   }
@@ -1001,11 +1158,17 @@ export class MergedLayer {
    */
   private throughFrame(): void {
     const t0 = this.now();
-    const blocked = new Set<number>();
     const root = this.group.parent;
     const byOrder = new Map<number, number>();
     for (const b of this.through.values()) byOrder.set(b.renderOrder, (byOrder.get(b.renderOrder) ?? 0) + 1);
-    if (root) {
+    // While only the camera moves, what blocks the glass is what blocked it last (orbiting, step 4: the walk of the scene was
+    // 0.4 ms of each moving frame on the stress tower). Walked again after any change (`stale`, an element added, gone, out of
+    // or back into its batches, the batches made again), when the scene's own children change, and on every still frame.
+    const w = this.thrWalked, children = root?.children.length ?? -1;
+    const keep = this.moving && !w.stale && w.version === this.version && w.children === children;
+    const blocked = keep ? this.blocked : new Set<number>();
+    if (!keep) { this.blocked = blocked; w.stale = false; w.version = this.version; w.children = children; }
+    if (root && !keep) {
       const stack: [THREE.Object3D, number][] = [];
       for (const c of root.children) stack.push([c, 0]);
       while (stack.length) {
@@ -1040,8 +1203,9 @@ export class MergedLayer {
 
   /** After it is drawn: the scene as it was. */
   after(): void {
-    for (const o of this.hidden) o.visible = true;
-    this.hidden.length = 0;
+    // Shown again, and let go (null: the slots kept, no object held past its frame).
+    for (let i = 0; i < this.hiddenN; i++) { this.hidden[i]!.visible = true; this.hidden[i] = null; }
+    this.hiddenN = 0;
     for (const o of this.held) o.visible = true;
     this.held.length = 0;
     this.group.visible = false;
@@ -1070,12 +1234,18 @@ export class MergedLayer {
     scene.add(this.group);
   }
 
-  /** How many draws the merged meshes make (those with something in them). */
-  draws(): number { return this.batches.size + this.through.size + this.inst.draws(); }
+  /** Whether a moving frame kept a glass batch's last order: the still frame is owed (decision 3552). */
+  throughDeferred(): boolean {
+    for (const b of this.through.values()) if (b.on && b.deferred) return true;
+    return false;
+  }
 
-  /** The merged meshes' objects, per chunk and through batches (a capture puts out their glow). */
+  /** How many draws the merged meshes make (those with something in them). */
+  draws(): number { return this.pools.size + this.through.size + this.inst.draws(); }
+
+  /** The merged meshes' objects: the pools, the through batches, the instanced draws (a capture puts out their glow). */
   *objects(): IterableIterator<THREE.Mesh | THREE.LineSegments> {
-    for (const b of this.batches.values()) yield b.object;
+    for (const p of this.pools.values()) yield p.object;
     for (const b of this.through.values()) yield b.object;
     yield* this.inst.objects();
   }
@@ -1085,7 +1255,8 @@ export class MergedLayer {
     this.runner.dispose();
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
-    for (const b of this.batches.values()) this.disposeBatch(b);
+    for (const p of this.pools.values()) p.dispose();
+    this.pools.clear();
     this.batches.clear();
     for (const b of this.through.values()) b.dispose();
     this.through.clear();

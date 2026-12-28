@@ -124,8 +124,8 @@ public sealed class ScriptToolTests : IDisposable
         var f = Project();
         var hub = new EngineHub(f.Session, PackageFiles.Create());
         var script = new Recorder();
-        var window = new Recorder();
-        var second = new Recorder();
+        var window = new Recorder { Window = true };
+        var second = new Recorder { Window = true };
         foreach (var c in new[] { script, window, second }) hub.Add(c);
 
         // Asked: no answer yet (the script's connection is not held: it may still call), the windows get the question.
@@ -155,7 +155,7 @@ public sealed class ScriptToolTests : IDisposable
         var f = Project();
         var hub = new EngineHub(f.Session, PackageFiles.Create());
         var script = new Recorder();
-        var window = new Recorder();
+        var window = new Recorder { Window = true };
         hub.Add(script);
         hub.Add(window);
         await hub.Handle(Call(1, "script.ask", Question()), script);
@@ -170,6 +170,44 @@ public sealed class ScriptToolTests : IDisposable
         await hub.Remove(script);
         await window.Wait(n => (string?)n["data"]?["type"] == "asked" && (string?)n["data"]?["ask"] == again);
         Assert.Empty(hub.Scripts.Asking);
+    }
+
+    // ------------------------------------------------------------------ Shell.show() through the host (decision 3776)
+
+    static bool IsShow(JsonNode n) => (string?)n["event"] == "script.output" && (string?)n["data"]?["type"] == "show";
+
+    [Fact]
+    public async Task A_shell_shown_goes_to_the_windows_and_the_script_goes_on_at_once()
+    {
+        var f = Project();
+        var hub = new EngineHub(f.Session, PackageFiles.Create());
+        var script = new Recorder();
+        var window = new Recorder { Window = true };
+        var guest = new Recorder { Caller = new Caller("guest-1", "editor") };
+        foreach (var c in new[] { script, window, guest }) hub.Add(c);
+
+        // Answered at once (nothing waits for the user), the windows told what to show.
+        var reply = await hub.Handle(Call(1, "script.show", new JsonObject { ["what"] = "shell", ["id"] = "s1", ["step"] = "knives", ["storey"] = "e1" }), script);
+        Assert.Null(Error(reply));
+        Assert.True(JsonNode.Parse(BinaryFrame.HeaderText(reply!))!["result"]!["shown"]!.GetValue<bool>());
+        var shown = (await window.Wait(IsShow))["data"]!;
+        Assert.Equal("shell", (string?)shown["what"]);
+        Assert.Equal("s1", (string?)shown["id"]);
+        Assert.Equal("knives", (string?)shown["step"]);
+        Assert.Equal("e1", (string?)shown["storey"]);
+        // Without a step or storey: the window keeps its own.
+        await hub.Handle(Call(2, "script.show", new JsonObject { ["what"] = "shell", ["id"] = "s2" }), script);
+        var plain = (await window.Wait(n => IsShow(n) && (string?)n["data"]!["id"] == "s2"))["data"]!;
+        Assert.Null(plain["step"]);
+        Assert.Null(plain["storey"]);
+
+        // Checked: a kind the window does not show, no id, a step that is an action; never a guest's, nor shown to a guest.
+        Assert.NotNull(Error(await hub.Handle(Call(3, "script.show", new JsonObject { ["what"] = "layout", ["id"] = "s1" }), script)));
+        Assert.NotNull(Error(await hub.Handle(Call(4, "script.show", new JsonObject { ["what"] = "shell" }), script)));
+        Assert.NotNull(Error(await hub.Handle(Call(5, "script.show", new JsonObject { ["what"] = "shell", ["id"] = "s1", ["step"] = "build" }), script)));
+        Assert.Equal("Only the host can do that.", Error(await hub.Handle(Call(6, "script.show", new JsonObject { ["what"] = "shell", ["id"] = "s1" }), guest)));
+        await guest.Flushed();
+        Assert.DoesNotContain(guest.All(), IsShow);
     }
 
     [Fact]
@@ -206,7 +244,7 @@ public sealed class ScriptToolTests : IDisposable
         // lapin.ui.image (forum topic 340): an SVG with Thai text as text, a PNG as base64, an HTML page; nothing else.
         var hub = new EngineHub(Project().Session, PackageFiles.Create());
         var script = new Recorder();
-        var window = new Recorder();
+        var window = new Recorder { Window = true };
         hub.Add(script);
         hub.Add(window);
         static JsonObject Image(string mime, string? content = null, string? base64 = null)
@@ -243,7 +281,7 @@ public sealed class ScriptToolTests : IDisposable
         var token = hub.Scripts.NewKernelToken();
         var kernel = new Recorder();
         var terminal = new Recorder();
-        var window = new Recorder();
+        var window = new Recorder { Window = true };
         foreach (var c in new[] { kernel, terminal, window }) hub.Add(c);
         await hub.Handle(Call(1, "script.join", new JsonObject { ["token"] = token }), kernel);
         await hub.Handle(Call(2, "script.ask", Question()), kernel);

@@ -582,7 +582,7 @@ public static class PartPanels
                 lines.Add([new Vec3(edges[i], edges[i + 1], edges[i + 2]), new Vec3(edges[i + 3], edges[i + 4], edges[i + 5])]);
             if (FrontTriangle(p.Solid, front) is { } tri) lines.Add(tri);
         }
-        return g with { Parts = [.. g.Parts.Where(p => !IsDrivingPart(p))], Instance = null, Lines = [.. g.Lines ?? [], .. lines], LineColor = g.LineColor ?? Color, GhostLines = true };
+        return g with { Parts = [.. g.Parts.Where(p => !IsDrivingPart(p))], Instance = null, Lines = [.. g.Lines ?? [], .. lines], LineColor = g.LineColor ?? Color, GhostLines = true, GhostReference = true };
     }
 
     /// <summary>The orientation mark: a triangle on the face facing <paramref name="front"/>, pointing up, a third of the face's smaller size.</summary>
@@ -798,6 +798,7 @@ public static class PartPanels
         r.Query("drivingFaceAt", DrivingFaceAt);
         // Joints between panels (decision 3187) and the edge that leads a panel's grain (decision 3188).
         r.Command("partPanelJoint", "Panel joint", Joint);
+        // catalogue description: A part's panel joints (decision 3187): {partId | id}. Nothing changes; studio.partPanelJoint sets one.
         r.Query("partPanelJoints", Joints);
         r.Query("panelGrainAt", GrainAt);
     }

@@ -10,6 +10,8 @@ Choose **Architecture → Room** (<kbd>RM</kbd>) and click inside a space closed
 
 The room keeps up with its walls. Move a wall and the room grows or shrinks with it. If a wall is deleted and nothing closes round the room any more, it keeps the outline it had, and its stamp turns red. **Architecture → Update rooms** stores the outlines the rooms find now.
 
+On a plan with [plan regions](views.md#plan-regions), the Room tool's bar shows **Within region**: choose a region (the selected one comes first) and a click places a room only inside its outline, on what the region draws: on the other storey the region shows, or among the walls its own cut meets (a mezzanine's room over the room below). **Fill the region** places a room in every space the walls close inside the region that has none yet, in one undo step. A room that would reach past the outline is refused rather than cut.
+
 For a space without walls all round, such as a terrace or one end of an open-plan area, use **Room by outline** and click its corners. That room keeps the outline you draw.
 
 ![A plan with two rooms coloured by function and a colour legend](shots/rooms-plan.webp)
@@ -26,7 +28,9 @@ An open-plan kitchen and living room, the two ends of a hall, a gallery's landin
 
 ![An open-plan kitchen and living room parted by a room separation line, each room with its own area](shots/room-dividers.webp)
 
-The rooms around it find their outlines again at once, with no **Update rooms**: a 6 × 4 m room split by a line down its middle is two rooms of 3 × 4 m, each with its own area, stamp and finish; place a room on the other side with **Room**. Move the line (draw it again) or delete it and the rooms follow: deleted, the room is whole again. The rooms on either side meet exactly on the line, so their areas add up to the whole room. A line that stops in the middle of a room bounds nothing and changes nothing.
+The rooms around it find their outlines again at once, with no **Update rooms**: a 6 × 4 m room split by a line down its middle is two rooms of 3 × 4 m, each with its own area, stamp and finish; place a room on the other side with **Room**. Select the line and drag its grips (a line's ends, a polyline's corners and sides, a circle's centre and radius, an arc's ends and middle), or delete it, and the rooms follow: deleted, the room is whole again. The rooms on either side meet exactly on the line, so their areas add up to the whole room. A line that stops in the middle of a room bounds nothing and changes nothing.
+
+![The separation line selected, its east end dragged a metre south: the kitchen and the living room follow](shots/room-divider-grips.webp)
 
 A separation line bounds the floor but is not a wall: a room's **wall finish** and its **skirting** stop where they meet it and run along the walls only, and the finish's quantities (plaster, tiles, paint) leave the line's length out. The floor finish still covers the whole room up to the line.
 
@@ -53,11 +57,25 @@ You can choose a room's doors and windows from the room itself. Tick **Doors and
 
 Each row makes an ordinary door or window in the wall on that side: it is selected, flipped, scheduled and exported like any other, and placing doors on walls works as before. A door opens into the room. Untick the option and the room takes its doors and windows away, keeping the list; tick it again and they come back. Only straight walls take them for now.
 
+A [space layout](python.md#space-layout-cells) fills these lists from each room's function and its rules: change them here as for any room; when the house is rebuilt a door you moved or flipped keeps where you put it and a row you added stays.
+
 In an [apartment type](groups.md) these doors and windows go with the room: every instance has its own in the wall on that side, whether that wall belongs to the apartment or to the building. Where no wall can take one, its row says so.
 
 ![A room's doors and windows, by type and side](shots/room-openings.webp)
 
 ![The door and the window in the plan: the door opens into the room](shots/room-openings-plan.webp)
+
+## Outdoor spaces
+
+A terrace, loggia, balcony or porch made by a [space layout](python.md#space-layout-cells) is an **outdoor space**: a room that is exterior in IFC and counted apart from the usable area. Its properties hold its own settings, and changing one remakes what it has, in one undo step:
+
+- **Outdoor space**: terrace, loggia, balcony or porch.
+- **Covered**: under the floor above (a loggia) or open to the sky.
+- **Floor under it**: the building's floor type (*building*, a loggia), a floor of its own (*own*: tiles on a screed to falls over concrete, a porch or a balcony), a roof terrace (*roof*: over a room below, with waterproofing and insulation) or *none*.
+- **Fall to the drain (%)**: its screed falls to a drain by its open side.
+- **Open sides**: a *railing* or a *parapet* wall along the sides that face the outside (not those against the house), or *none*, at **Railing or parapet height**.
+
+The build-ups and heights are indicative: check them against your own norm. Rebuilt, the house keeps what you set here unless the layout's rules say otherwise.
 
 ## Room tag
 
@@ -164,15 +182,32 @@ The **area schedule** gives the site area, the footprint, the coefficients, the 
 
 ![An area adjusted by hand: a shaft taken out, its tag says so](shots/area-adjusted.webp)
 
+## Space layout: rooms on the axes
+
+**Architecture → Space layout** (SY) sketches a house's rooms before any wall exists, then builds them; [Space layout](space-layout.md) walks through it with pictures. The plan fades, the layout is drawn over it and its controls take the place of Properties; **Done** (or Esc) leaves it. **New layout** starts from three bays by two (axes A–D, 1–3) with a small house's programme and the ground floor as one room to cut. The layout is kept in the project as a short text (the same text as a notebook's layout cell, see Python): every gesture is one step that **Undo** takes back.
+
+- **Arrange**: drag a line between two rooms to move it (one grows, the other shrinks; it stops where a third room begins); drag a room onto another of similar size to swap them; click a room to select it.
+- **Cut**: draw a line across a room. It snaps to the nearest axis (a structural wall) or to the 10 cm module, and splits the room; the smaller part becomes the room chosen in the programme (choose *Kitchen*, then cut it off the living room) or a new room.
+- **Paint** and **Erase**: brush squares (0.30 to 1.20 m) into the selected room or out of every room, for L and T shapes.
+- **Lines**: click a line to give it a role (shell wall, structural, partition, open, glazed, railing); with Shift, the whole boundary between its two rooms; *From code* takes it back to the role the layout gives it (the outline a shell wall, a line on an axis structural, the others partitions).
+- **The programme**: each room with its area between the lines against its target (red when more than 15 % off). The square button **places** its block: sized to its target area, it goes on the free cells where you click (a terrace beside the house). The padlock **locks** a room: no gesture moves it, nor does Adjust (the word `locked` on its line in the text).
+- **Storeys**: a tab per storey; **+ Storey** adds one on top with the stair where it is and the rest one room to cut. The storey below shows as a dashed ghost, to stack bathrooms and walls. The stair is one block through all floors: moved on one, it moves on all.
+
+Under the programme: the storey's room and outdoor areas, the silhouette (the building's outline), terraces the floor above leaves and cantilevers over the floor below, and the layout's warnings. **Build** makes the walls, floors, rooms and outdoor spaces, the stair, the doors and windows, and the roof chosen beside it (*No roof* unless you choose one); built again after a change, they keep their IDs. **Adjust** proposes the lines moved toward each room's target area, keeping who touches whom: the proposal is drawn dashed until you **Accept** or **Discard** it.
+
+In a notebook, a layout cell shows the same drawing and the same tools: each gesture rewrites the cell's text, **Undo** under it steps back, **Text** opens the text.
+
 ## Room dimensions
 
 **Annotate → Room dimensions** (<kbd>ID</kbd>) dimensions the inside of the rooms on a plan at once. Each side of a room gets an aligned dimension string just inside it. The string has a point at each corner of the side and at the jambs of each door and window in it.
 
-- With rooms selected, only those are dimensioned. With nothing selected, every room of the plan's level is.
+- With rooms selected, only those are dimensioned. With a [plan region](views.md#plan-regions) selected, the rooms inside it are, and the others' strings stay as they are. With nothing selected, every room of the plan's level is.
 - Asked on a site plan, which sees the whole model from above and cuts no wall, the strings go to the level's floor plan instead. A dimension's text height can be set on its own in Properties (**Text height**, mm on the paper; empty: its dimension style's). Text heights are on the paper, so on a 1:500 site plan the same text is five times larger in the model than on a 1:100 plan.
 - The points hold on the walls, like any dimension's. Move a wall and the strings follow it.
 - Run it again on a room to make its strings anew, for example after adding a door. The old strings are replaced, not doubled.
 - Very short sides, under 30 cm, are left out. Edit or delete any string as you would one you drew.
+- Rooms in a row can share one chain across the walls between them, carried through the exterior walls at its ends, and a length said twice (across a shared wall, or on a room's opposite side) is left out: **Chain rooms in a row**, **Wall thickness at the ends** and **No duplicate strings** in the dimension rules (the last one on in new projects).
+- A finished room can be measured to its finishes instead of its walls: **Measure to → The finished faces** in the dimension rules' Room dimensions tab. Each side then reads as the room's area does, the walls' finish at the floor taken in (a 4 × 5 m room tiled 1.5 cm: 3.97 × 4.97); a room without a finish keeps the walls' faces.
 - Which strings are made, their order, offset, spacing and style are set in **Annotate → Dimension rules…**; see [Exterior dimensions and dimension rules](drafting.md#exterior-dimensions-and-dimension-rules). The outside of the building has its own tool, **Exterior dimensions**.
 
 ![Two rooms dimensioned inside: each side's string with the door and windows on it](shots/room-dimensions.webp)
@@ -215,7 +250,9 @@ A finish lines what the room's walls already have: if the wall types carry their
 
 Room finishes line rooms whole. The **finish painter** paints faces: a wall's sides, inside and **outside** (a facade's ETICS, a plinth of stone), a floor's top and its underside (a ceiling), a floor's edges, a column's sides, each whole or in parts you divide it into. **Interior → Finish painter** (<kbd>FP</kbd>), or **Finish painter…** in **Room finishes**, enters it as an edit mode: walls, floors, columns, beams and what is painted stay, the rest is faded, and **Done** (<kbd>Esc</kbd>) leaves it. Its panel holds the tools and the **palette**:
 
-- **Surface finishes**: the project's own, each its layers from the face outward. The **Library** brings in ready-made ones (indicative build-ups): ETICS EPS 100 (adhesive, 10 cm EPS, render), ETICS mineral wool 100, Lime plaster 25, Wall tiles, Stone cladding 30, Paint, Floor tiles, Gypsum board ceiling.
+- **Surface finishes**: the project's own, each its layers from the face outward. The **Library** brings in ready-made ones (indicative build-ups): ETICS EPS 100 (adhesive, 10 cm EPS, render), ETICS mineral wool 100, Lime plaster 25, Wall tiles, Stone cladding 30, Paint, Floor tiles, Gypsum board ceiling. **+** beside the palette's filter (**New surface finish…**) makes one of your own: its name, what it is for (walls, floors, ceilings or any face, which only orders the palette) and its layers, one a line from the face outward, a material and its thickness in millimetres (*EPS insulation 100*). The pencil beside a finish of the project changes it the same way, and every face painted with it follows. Each is one step to undo.
+
+  ![New surface finish…: its name, what it is for and its layers, one a line](shots/surface-finish-new.webp)
 - **Room finishes**: each room finish of the project split into its walls, floor and ceiling (the floor's layers turned over, from the slab up). Change the room finish and the faces painted with it follow. Its pieces up the height (tiles to 2100) are not used on a face: split the face instead.
 - **Wall finishes**: each wall type's finish outside its core (**exterior**) and inside it (**interior**), from the core outward, read from the type every time: a floor's edge or a parapet takes the facade's render and plasters, and follows the wall type when it changes. A floor's edges and soffit are finished all at once with **Finish edges…** (see [A finish on a floor's edge](floors-roofs.md#a-finish-on-a-floors-edge)).
 - **A material**: one material and a thickness in millimetres, **Paint with it**.

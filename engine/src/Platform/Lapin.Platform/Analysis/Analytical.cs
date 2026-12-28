@@ -77,7 +77,19 @@ public sealed record AnalyticalShell(
     /// (docs/plan-fem.md §11.10). <see cref="LoadBearing"/> is false for it.
     /// </summary>
     public bool Unsaid { get; init; }
+    /// <summary>
+    /// A slab built as ribs under a flange (a joist-and-block floor): the numbers its rib checks need (EN 1992-1-1 5.3.1(6)), which the
+    /// owner's own design values on the slab win over one at a time. The slab's weight and stiffness are still its solid core's.
+    /// </summary>
+    public AnalyticalRibs? Ribs { get; init; }
 }
+
+/// <summary>
+/// The ribs of a one-way ribbed slab: their <see cref="Spacing"/> axis to axis, the <see cref="Width"/> of one between the chords,
+/// the <see cref="Flange"/> over them, <see cref="Angle"/> (degrees from +x, 0 to 180) the way they run, and whether
+/// <see cref="PermanentBlocks"/> stay between them.
+/// </summary>
+public sealed record AnalyticalRibs(double Spacing, double Width, double Flange, double Angle, bool PermanentBlocks);
 
 /// <summary>An opening in a wall: its centre on the wall's axis in plan, the axis' direction there, half its width, its bottom and top (absolute).</summary>
 public sealed record AnalyticalOpening(string Id, Vec2 Centre, Vec2 Dir, double HalfWidth, double Bottom, double Top);
@@ -99,7 +111,23 @@ public sealed record AnalyticalSupport(
 {
     /// <summary>The piles that carry it (decision 1027): each its axis in plan and its axial stiffness; null or none: it rests on the ground.</summary>
     public IReadOnlyList<PileSpring>? Piles { get; init; }
+    /// <summary>A pile stands under it whose axial spring could not be worked out: the support is on piles all the same, never the ground's.</summary>
+    public bool PilesWithoutSpring { get; init; }
+    /// <summary>The footing's base as EN 1992-1-1 9.8 reads it (a pad or a strip footing, not a pile cap); null: nothing to check.</summary>
+    public AnalyticalFooting? Footing { get; init; }
+    /// <summary>Why a pad or strip footing has no <see cref="Footing"/> to check (a profile's base is no rectangle), said in the run's notes; null where it has one, or is no footing.</summary>
+    public string? FootingLeftOut { get; init; }
 }
+
+/// <summary>
+/// A footing's base as the footing checks read it (EN 1992-1-1 9.8.2): <see cref="Kind"/> "pad" or "strip"; the base's
+/// <see cref="Length"/> along its own x axis (a strip's is one metre of its run) and <see cref="Width"/> across, its
+/// <see cref="Height"/>, and what stands on it, <see cref="ColumnLength"/> by <see cref="ColumnWidth"/> along the same axes (a
+/// wall's thickness across a strip). <see cref="Angle"/> turns the x axis from the global X (radians); a strip's x runs along
+/// its axis. <see cref="MaterialId"/> is its concrete. <see cref="Volume"/> is the concrete it holds in m³ (a strip's, per
+/// metre of its run: its footing and its stem), whose weight presses on the soil beside the load the structure gives it.
+/// </summary>
+public sealed record AnalyticalFooting(string Kind, double Length, double Width, double Height, double ColumnLength, double ColumnWidth, double Angle = 0, string? MaterialId = null, double Volume = 0);
 
 /// <summary>
 /// A pile under a support (decision 1027): its axis in plan, its axial stiffness <see cref="Kz"/> (kN/m; the pile's body, E·A/L) and

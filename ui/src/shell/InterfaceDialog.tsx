@@ -14,12 +14,18 @@ import { WorkspacePicker } from './WorkspacePicker';
 import { QUICK_CONTROLS, setQuickShown, useStatusQuick, type QuickControl } from '../app/statusQuick';
 import { turnOnFlowExtras } from '../app/prefs';
 import { ribbonTabs } from '../platform/modules';
-import { setPrefs, usePrefs } from '../app/prefs';
+import { setRibbonOpen, useRibbonOpen } from '../app/ribbonOpen';
+import { setPrefs, usePrefs, UI_TEXT_DEFAULT, UI_TEXT_MAX, UI_TEXT_MIN, UI_TEXT_STEP } from '../app/prefs';
+import { resetUiText, setUiTextSize } from '../app/uiTextSize';
 import { resetLearned } from '../app/toolSuggest';
-import { RIBBON_PLACES, barOf, clearFloatingBar, placeOf, setRibbonPlace, useRibbonDock, type RibbonPlace } from '../app/ribbonDock';
+import { RAIL_PLACES, RIBBON_PLACES, allBarTools, barOf, clearFloatingBar, placeOf, railPlaceOf, setRailPlace, setRibbonPlace, useRibbonDock, type RailPlace, type RibbonPlace } from '../app/ribbonDock';
 import { bindingText } from '../app/commands';
 import { useDialogFrames } from './dialogFrameState';
+import { setProjectMapOpen, useProjectMapShown } from './projectMapState';
+import { setToolColumnOpen, useToolColumnShown } from './toolColumnState';
 import { LAYOUTS, layoutName, setLayout, usePanels, type LayoutName } from '../app/panels';
+import { LayoutStyleChoice } from './layoutParts';
+import { DialogFooter } from './Dialog';
 
 const PRESET_LABELS: Record<InterfacePreset, { label: string; note: string }> = {
   comfortable: { label: 'Comfortable', note: 'The ribbon with names, a command line under each drawing, the HUD over the view.' },
@@ -46,15 +52,20 @@ const SIDE_LABELS: Record<LayoutName, string> = {
   default: 'Browser left, Properties right', swapped: 'Browser right, Properties left', bothLeft: 'Both panels on the left', bothRight: 'Both panels on the right',
 };
 
-const QUICK_LABELS: Record<QuickControl, string> = { layers: 'Layers', graphics: 'Graphic overrides' };
+const QUICK_LABELS: Record<QuickControl, string> = { layers: 'Layers', graphics: 'Visibility / Graphics' };
+
+const RAIL_PLACE_LABELS: Record<RailPlace, string> = { right: 'At the right edge', left: 'Beside the quick tools' };
 
 const PLACE_LABELS: Record<RibbonPlace, string> = { top: 'At the top', left: 'On the left', right: 'On the right' };
 
 export function InterfaceDialog() {
   const s = useInterface();
+  const ribbonOpen = useRibbonOpen();
   const close = () => useUi.setState({ dialog: null });
   const keys = bindingText('app.interface');
   const sides = usePanels((p) => layoutName(p));
+  const mapOpen = useProjectMapShown();
+  const columnOpen = useToolColumnShown();
   const newFrame = useDialogFrames((f) => f.newFrame);
   const setNewFrame = useDialogFrames((f) => f.setNewFrame);
   const suggestOn = usePrefs((p) => p.suggestTools);
@@ -62,8 +73,10 @@ export function InterfaceDialog() {
   const iconColours = usePrefs((p) => p.iconColours);
   const compactProps = usePrefs((p) => p.compactProps);
   const iconPalette = usePrefs((p) => p.iconPalette);
+  const textSize = usePrefs((p) => p.uiTextSize);
   const place = useRibbonDock((d) => placeOf(d, s.workspace));
   const bar = useRibbonDock((d) => barOf(d, s.workspace));
+  const railPlace = useRibbonDock((d) => railPlaceOf(d, s.workspace));
   const quick = useStatusQuick();
   const all = ribbonTabs();
   const shownIds = visibleTabIds(s, all);
@@ -72,7 +85,7 @@ export function InterfaceDialog() {
       <div className="dialog interface-dialog">
         <header className="dialog-head">
           <span className="panel-title">Interface</span>
-          <button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body">
           <span className="part-label">Workspace</span>
@@ -98,6 +111,19 @@ export function InterfaceDialog() {
                 </div>
               </div>
             ))}
+            {s.parts.ribbon === 'dropdown' && (
+              <div className="part-row" data-testid="ribbon-opened">
+                <span className="part-label">Ribbon when it opens</span>
+                <div className="seg small" role="radiogroup" aria-label="Ribbon when it opens">
+                  {(['icons', 'large'] as const).map((v) => (
+                    <button type="button" key={v} role="radio" aria-checked={ribbonOpen.opened === v} className={`seg-item${ribbonOpen.opened === v ? ' on' : ''}`}
+                      onClick={() => setRibbonOpen({ opened: v })}>{v === 'icons' ? 'Icons only' : 'Large with names'}</button>
+                  ))}
+                  <button type="button" role="checkbox" aria-checked={ribbonOpen.pinned} className={`seg-item${ribbonOpen.pinned ? ' on' : ''}`}
+                    title="The pin beside the tabs does the same" onClick={() => setRibbonOpen({ pinned: !ribbonOpen.pinned })}>Pinned open</button>
+                </div>
+              </div>
+            )}
             <div className="part-row" data-testid="ribbon-place">
               <span className="part-label">Ribbon position</span>
               <div className="seg small" role="radiogroup" aria-label="Ribbon position">
@@ -106,11 +132,19 @@ export function InterfaceDialog() {
                 ))}
               </div>
             </div>
+            <div className="part-row" data-testid="rail-place">
+              <span className="part-label">General tools position</span>
+              <div className="seg small" role="radiogroup" aria-label="General tools position">
+                {RAIL_PLACES.map((v) => (
+                  <button type="button" key={v} role="radio" aria-checked={railPlace === v} className={`seg-item${railPlace === v ? ' on' : ''}`} onClick={() => setRailPlace(s.workspace, v)}>{RAIL_PLACE_LABELS[v]}</button>
+                ))}
+              </div>
+            </div>
             <div className="part-row" data-testid="floating-bar-row">
               <span className="part-label">Floating toolbar</span>
               <div className="seg small" role="group" aria-label="Floating toolbar">
                 <span className="muted small">{bar && bar.tools.length > 0 ? '' : 'Right-click a ribbon tool → Add to the floating toolbar'}</span>
-                {bar && bar.tools.length > 0 && <button type="button" className="btn" onClick={() => clearFloatingBar(s.workspace)}>Remove</button>}
+                {bar && allBarTools(bar).length > 0 && <button type="button" className="btn" onClick={() => clearFloatingBar(s.workspace)}>Remove</button>}
               </div>
             </div>
             <div className="part-row" data-testid="compact-props-row">
@@ -158,6 +192,16 @@ export function InterfaceDialog() {
               </div>
               <span className="muted small">Tabs, groups with a summary, a preview that answers a click, and a fixed Pick and Edit column. Doors and windows first; the old layout is kept until you choose.</span>
             </div>
+            <div className="part-row" data-testid="ui-text-size-row">
+              <span className="part-label">Interface text size</span>
+              <div className="ui-text-size">
+                <input type="range" data-field="ui-text-size" aria-label="Interface text size" min={UI_TEXT_MIN} max={UI_TEXT_MAX} step={UI_TEXT_STEP} value={textSize} onChange={(e) => setUiTextSize(Number(e.target.value))} />
+                <output data-no-i18n>{textSize} %</output>
+                <button type="button" className="btn" data-action="ui-text-size-reset" disabled={textSize === UI_TEXT_DEFAULT} onClick={resetUiText}>100 %</button>
+              </div>
+              <span className="muted small">Scales the ribbon, panels, rails, tool column, dialogs and status bar, not the drawing itself. Ctrl+= bigger, Ctrl+- smaller, Ctrl+0 back to 100 %.</span>
+            </div>
+            <LayoutStyleChoice />
             <div className="part-row" data-testid="panel-sides">
               <span className="part-label">Panel sides</span>
               <div className="seg small" role="radiogroup" aria-label="Panel sides">
@@ -166,6 +210,20 @@ export function InterfaceDialog() {
                 ))}
                 {sides === 'custom' && <button type="button" role="radio" aria-checked className="seg-item on" disabled>Custom</button>}
               </div>
+            </div>
+            <div className="part-row" data-testid="tool-column-row">
+              <span className="part-label">Tool column</span>
+              <div className="seg small" role="group" aria-label="Tool column">
+                <label className="check small"><input type="checkbox" data-field="tool-column" checked={columnOpen} onChange={(e) => setToolColumnOpen(e.target.checked)} /> <span>Show the tool column</span></label>
+              </div>
+              <span className="muted small">The ribbon's tools by function in a column at the left edge: a group opens to show its tools. The ribbon stays as it is.</span>
+            </div>
+            <div className="part-row" data-testid="project-map-row">
+              <span className="part-label">Project map</span>
+              <div className="seg small" role="group" aria-label="Project map">
+                <label className="check small"><input type="checkbox" data-field="project-map" checked={mapOpen} onChange={(e) => setProjectMapOpen(e.target.checked)} /> <span>Show the project map</span></label>
+              </div>
+              <span className="muted small">The levels, views and sheets as one tree in a window over the view: double-click opens, F2 renames, a view drags onto an open sheet.</span>
             </div>
           </div>
           <div className="interface-tabs">
@@ -181,8 +239,8 @@ export function InterfaceDialog() {
                       <input type="checkbox" checked={at >= 0} disabled={fixed} onChange={(e) => showTab(id, e.target.checked, all)} /> <span data-i18n-ctx={t.i18nCtx}>{t.label}</span>
                     </label>
                     {at >= 0 && <>
-                      <button type="button" className="icon mini" title="Move left" disabled={at === 0} onClick={() => moveTab(id, -1, all)}><ChevronLeft size={12} /></button>
-                      <button type="button" className="icon mini" title="Move right" disabled={at === shownIds.length - 1} onClick={() => moveTab(id, 1, all)}><ChevronRight size={12} /></button>
+                      <button type="button" className="icon mini" title="Move left" aria-label="Move left" disabled={at === 0} onClick={() => moveTab(id, -1, all)}><ChevronLeft size={12} /></button>
+                      <button type="button" className="icon mini" title="Move right" aria-label="Move right" disabled={at === shownIds.length - 1} onClick={() => moveTab(id, 1, all)}><ChevronRight size={12} /></button>
                     </>}
                   </span>
                 );
@@ -192,13 +250,13 @@ export function InterfaceDialog() {
           </div>
           <p className="muted small"><span>The side panels fold in every mode: the button on their header, a double-click on their edge, or the keyboard.</span> <kbd data-no-i18n>{bindingText('app.toggleBrowser') || '—'}</kbd> <kbd data-no-i18n>{bindingText('app.toggleProps') || '—'}</kbd></p>
         </div>
-        <footer className="dialog-foot">
+        <DialogFooter>
           <button type="button" className="btn" onClick={() => useUi.setState({ dialog: 'shortcuts' })}>Keyboard shortcuts…</button>
           <button type="button" className="btn" onClick={() => useUi.setState({ dialog: 'quickTools' })}>Quick tools…</button>
           <span className="grow" />
           {keys && <span className="muted small"><span>This dialog:</span> <kbd data-no-i18n>{keys}</kbd></span>}
           <button type="button" className="btn primary" onClick={close}>Done</button>
-        </footer>
+        </DialogFooter>
       </div>
     </div>
   );

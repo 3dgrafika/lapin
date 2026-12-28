@@ -276,30 +276,43 @@ public sealed class DxfWriter(double patternScale)
     /// </summary>
     public void Curve(PenCurve k, double from, double to, string layer, string? color = null, double? width = null, double[]? dash = null)
     {
+        if (Principal(k, from, to) is not { } c) return;
+        if (c.Circle)
+        {
+            if (c.Whole) { Circle(c.C, c.Major.Length, layer, color, width, dash); return; }
+            var a0 = Math.Atan2(c.Major.Y, c.Major.X);
+            Arc(c.C, c.Major.Length, Deg(a0 + c.S0), Deg(a0 + c.S1), layer, color, width, dash);
+            return;
+        }
+        if (c.Whole) { Ellipse(c.C, c.Major, c.Ratio, 0, 2 * Math.PI, layer, color, width, dash); return; }
+        Ellipse(c.C, c.Major, c.Ratio, c.S0, c.S1, layer, color, width, dash);
+        static double Deg(double rad) { var d = rad * 180 / Math.PI % 360; return d < 0 ? d + 360 : d; }
+    }
+
+    /// <summary>
+    /// A curve's piece (<paramref name="from"/> to <paramref name="to"/> in its parameter, increasing) by its principal axes, as DXF and
+    /// Lapin's drafting hold a circle, an arc or an ellipse: its centre, its major semi-axis (a vector), the minor's ratio to it (the
+    /// minor a quarter turn anticlockwise), and the anticlockwise parameters it runs between along them (a mirrored curve, its N
+    /// clockwise from M, runs the other way: the ends swap); <c>S0</c> in [0, 2π). Whether it is whole, and a circle (its axes equal).
+    /// Null when it has no size.
+    /// </summary>
+    public static (Vec2 C, Vec2 Major, double Ratio, double S0, double S1, bool Whole, bool Circle)? Principal(PenCurve k, double from, double to)
+    {
         // The principal axes: where |M cos t + N sin t| is longest.
         var (m, n) = (k.M, k.N);
         var ts = 0.5 * Math.Atan2(2 * Vec2.Dot(m, n), Vec2.Dot(m, m) - Vec2.Dot(n, n));
         var p = m * Math.Cos(ts) + n * Math.Sin(ts);
         var q = n * Math.Cos(ts) - m * Math.Sin(ts);
         if (q.Length > p.Length) { ts += Math.PI / 2; (p, q) = (q, p * -1); }
-        if (p.Length < 1e-12) return;
+        if (p.Length < 1e-12) return null;
         var ccw = Vec2.Cross(p, q) > 0;
         var whole = to - from >= 2 * Math.PI - 1e-9;
-        // In P, Q's parameter s = t - ts; anticlockwise in DXF: s, or −s when mirrored (the ends swap).
+        // In P, Q's parameter s = t - ts; anticlockwise: s, or −s when mirrored (the ends swap).
         var (s0, s1) = ccw ? (from - ts, to - ts) : (ts - to, ts - from);
         var ratio = q.Length / p.Length;
-        if (Math.Abs(ratio - 1) < 1e-7)
-        {
-            if (whole) { Circle(k.C, p.Length, layer, color, width, dash); return; }
-            var a0 = Math.Atan2(p.Y, p.X);
-            Arc(k.C, p.Length, Deg(a0 + s0), Deg(a0 + s1), layer, color, width, dash);
-            return;
-        }
-        if (whole) { Ellipse(k.C, p, ratio, 0, 2 * Math.PI, layer, color, width, dash); return; }
         var e0 = Norm(s0);
-        Ellipse(k.C, p, ratio, e0, e0 + (s1 - s0), layer, color, width, dash);
+        return (k.C, p, ratio, e0, e0 + (s1 - s0), whole, Math.Abs(ratio - 1) < 1e-7);
         static double Norm(double a) { a %= 2 * Math.PI; return a < 0 ? a + 2 * Math.PI : a; }
-        static double Deg(double rad) { var d = rad * 180 / Math.PI % 360; return d < 0 ? d + 360 : d; }
     }
 
     /// <summary>
@@ -429,6 +442,31 @@ public sealed class DxfWriter(double patternScale)
         }
         Target.AddRange(["98", "0"]);
         static double Deg(double d) { d %= 360; return d < 0 ? d + 360 : d; }
+    }
+
+    /// <summary>The WIPEOUTVARIABLES object's handle once a wipeout is written (in-app report #310); null: none written.</summary>
+    string? _wipeoutVars;
+
+    /// <summary>
+    /// A WIPEOUT (in-app report #310), the standard masking entity of AutoCAD and BricsCAD: an image of one pixel stretched over the
+    /// loop's box (its insertion point the box's lower left corner, its u and v vectors the box's width and height), clipped to the
+    /// loop as a polygon in the image's own coordinates (−0.5…0.5, v pointing down). Its frame is left to the receiving program's
+    /// WIPEOUTFRAME, written off: a frame Lapin printed comes as its own polyline, so the file shows what Lapin printed.
+    /// </summary>
+    public void Wipeout(IReadOnlyList<Vec2> loop, string layer)
+    {
+        var pts = loop.ToList();
+        if (pts.Count > 1 && (pts[0] - pts[^1]).Length < 1e-12) pts.RemoveAt(pts.Count - 1);
+        if (pts.Count < 3) return;
+        var (x0, y0) = (pts.Min(p => p.X), pts.Min(p => p.Y));
+        var (w, h) = (pts.Max(p => p.X) - x0, pts.Max(p => p.Y) - y0);
+        if (w < 1e-12 || h < 1e-12) return;
+        _wipeoutVars ??= Next();
+        Head("WIPEOUT", layer);
+        Target.AddRange(["100", "AcDbWipeout", "90", "0", "10", Fmt6(x0), "20", Fmt6(y0), "30", "0", "11", Fmt6(w), "21", "0", "31", "0",
+            "12", "0", "22", Fmt6(h), "32", "0", "13", "1", "23", "1", "340", "0", "70", "7", "280", "1", "281", "50", "282", "50", "283", "0",
+            "360", "0", "71", "2", "91", (pts.Count + 1).ToString(CultureInfo.InvariantCulture)]);
+        foreach (var p in pts.Append(pts[0])) Target.AddRange(["14", Fmt6((p.X - x0) / w - 0.5), "24", Fmt6(0.5 - (p.Y - y0) / h)]);
     }
 
     static (long, long) PointKey(Vec2 p) => ((long)Math.Round(p.X * 1e6), (long)Math.Round(p.Y * 1e6));
@@ -749,6 +787,21 @@ public sealed class DxfWriter(double patternScale)
             text = text.Replace(head, head[..^2] + "4\n").Replace(tail, "EZDXF\n 70\n0\n" + Pairs(["0", "APPID", "5", Next(), "330", "3", "100", "AcDbSymbolTableRecord", "100", "AcDbRegAppTableRecord", "2", AppId, "70", "0"]) + "  0\nENDTAB\n");
             text = System.Text.RegularExpressions.Regex.Replace(text, "(\\$HANDSEED\n  5\n)[0-9A-F]+", m => m.Groups[1].Value + _handle.ToString("X"));
         }
+        // Wipeouts (in-app report #310): their classes, and the drawing's WIPEOUTFRAME as the ACAD_WIPEOUT_VARS object (off, see Wipeout).
+        if (_wipeoutVars != null)
+        {
+            const string tool = "WipeOut|AutoCAD Express Tool|expresstools@autodesk.com";
+            var classes = text.IndexOf("  2\nCLASSES\n", StringComparison.Ordinal);
+            var classesEnd = classes < 0 ? -1 : text.IndexOf("  0\nENDSEC\n", classes, StringComparison.Ordinal);
+            if (classesEnd >= 0)
+                text = text[..classesEnd] + Pairs(["0", "CLASS", "1", "WIPEOUT", "2", "AcDbWipeout", "3", tool, "90", "127", "280", "0", "281", "1",
+                    "0", "CLASS", "1", "WIPEOUTVARIABLES", "2", "AcDbWipeoutVariables", "3", tool, "90", "0", "280", "0", "281", "0"]) + text[classesEnd..];
+            const string root = "  0\nDICTIONARY\n  5\nA\n330\n0\n100\nAcDbDictionary\n281\n1\n";
+            text = text.Replace(root, root + Pairs(["3", "ACAD_WIPEOUT_VARS", "350", _wipeoutVars]));
+            var end = text.LastIndexOf("  0\nENDSEC\n", StringComparison.Ordinal);
+            text = text[..end] + Pairs(["0", "WIPEOUTVARIABLES", "5", _wipeoutVars, "102", "{ACAD_REACTORS", "330", "A", "102", "}", "330", "A",
+                "100", "AcDbWipeoutVariables", "70", "0"]) + text[end..];
+        }
         // The elements' groups (decision 1516): unnamed (*A1, *A2…) in the ACAD_GROUP dictionary, each GROUP before the OBJECTS' end.
         if (_groups.Count > 0)
         {
@@ -814,7 +867,11 @@ public sealed class DxfWriter(double patternScale)
                 var failed = new List<Vec2[]>();
                 // A filled shape's or a solid hatch's loops, all there: one solid HATCH on its boundary (decision 1054); the rest as triangles.
                 var (solids, loops) = Filled(pen.Loops, pen.Hatches);
-                foreach (var h in solids) if (h.Map(P) is { } mapped) w.Hatch(mapped, layer, pen.Fill); else loops.AddRange(h.Loops);
+                // A wipeout's fill as a WIPEOUT, loop by loop (in-app report #310).
+                foreach (var h in solids)
+                    if (h.Map(P) is not { } mapped) loops.AddRange(h.Loops);
+                    else if (h.IsWipeout) foreach (var l in mapped.Loops) w.Wipeout(l, layer);
+                    else w.Hatch(mapped, layer, pen.Fill);
                 foreach (var (a, b, c) in Triangles(loops, failed)) w.Solid(P(a), P(b), P(c), layer, pen.Fill);
                 // A fill that would not triangulate: its outline and holes, in its colour, rather than nothing.
                 foreach (var loop in failed) w.Polyline(loop.Select(P).ToList(), layer, true, pen.Fill);
@@ -945,7 +1002,7 @@ public sealed class DxfWriter(double patternScale)
             var ang = Math.Atan2(dir.Y, dir.X) * 180 / Math.PI;
             if (ang < 0) ang += 360;
             var mapped = d.D with { P1 = p1, P2 = P(d.D.P2), Dir = dir };
-            w.Dimension(name, layer, P(d.D.OnLine), P(d.D.TextAt), p1, mapped.P2, ang, d.D.Text, mapped.Measure);
+            w.Dimension(name, layer, P(d.D.OnLine), P(d.D.TextAt), p1, mapped.P2, ang, d.D.Raised ? RaisedDigits.ForMText(d.D.Text) : d.D.Text, mapped.Measure);
         }
         foreach (var b in blockInserts)
         {

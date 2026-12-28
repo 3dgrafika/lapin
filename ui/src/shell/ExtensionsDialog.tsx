@@ -18,20 +18,23 @@
  */
 
 import { confirmAction } from './prompts';
+import { t } from '../i18n';
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Download, ExternalLink, KeyRound, RefreshCw, Search, ShieldAlert, ShieldCheck, ShoppingCart, Trash2, X } from 'lucide-react';
+import { Check, Download, ExternalLink, FileUp, FolderOpen, FolderUp, KeyRound, RefreshCw, Search, ShieldAlert, ShieldCheck, ShoppingCart, Trash2, X } from 'lucide-react';
 import { notify, useUi } from '../app/store';
 import { engine, engineInBrowser, useSession } from '../engine/session';
 import { CATEGORY_ORDER, countByKind, filterCatalogue, sizeText, updatesOf, type InstalledExtension } from '../platform/extensions/install';
 import { compareVersions, compatibility, isNonCommercial, isPaid, isPermissive, KIND_INFO, PERMISSION_LABELS, PROVIDERS, runnable, type ExtensionKind, type FormatCapability, type Manifest } from '../platform/extensions/manifest';
 import { cleanKey, isRevoked, LICENCE_MESSAGES } from '../platform/extensions/licence';
-import { FULL_ACCESS, isModuleKind, moduleStatus, refreshEngineModules, restartNow, setModuleEnabled, useEngineModules } from '../platform/extensions/moduleKind';
+import { FULL_ACCESS, isModuleKind, type EngineExtension, moduleStatus, refreshEngineModules, restartNow, setModuleEnabled, sideloadOff, useEngineModules } from '../platform/extensions/moduleKind';
 import { takeExtensionsEntry, takeExtensionsTab } from '../platform/extensions/absent';
 import { usePluginReport } from '../platform/extensions/plugins';
 import { revocationOf } from '../platform/extensions/revoked';
 import { formatCount, formatRows } from '../platform/extensions/formats';
-import { saveProject } from '../engine/files';
+import { isDesktop, saveProject } from '../engine/files';
+import { installFromFile, removePythonTools, revealExtension } from '../platform/extensions/sideload';
 import { appFacts, contentInstallers, DEFAULT_INDEX, forgetLicence, install, loadCatalogue, setCatalogueAddress, uninstall, useExtensions } from '../platform/extensions/runtime';
+import { DialogFooter } from './Dialog';
 
 const close = () => useUi.setState({ dialog: null });
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -291,11 +294,38 @@ function ModuleState({ x }: { x: InstalledExtension }) {
   );
 }
 
+/** An extension installed from a file or a folder: Not verified, with Update from file… (unless the edition says "sideload": false), Open folder and its On switch. */
+function SideloadedRow({ e }: { e: EngineExtension }) {
+  const status = moduleStatus(e, undefined);
+  const off = useEngineModules(sideloadOff);
+  const remove = async () => {
+    if (!(await confirmAction('Uninstall {name}? What it added to your libraries is taken away; what you made with it in your projects stays.', { name: e.name ?? e.id }))) return;
+    try { await engine.call('extensions.uninstall', { id: e.id }); await removePythonTools(e.id); await refreshEngineModules(); notify(`${e.name ?? e.id}: ${t('Uninstalled.')}`); } catch (err) { notify(message(err)); }
+  };
+  const toggle = async (on: boolean) => { try { await setModuleEnabled(e.id, on); } catch (err) { notify(message(err)); } };
+  return (
+    <div className="recent ext-installed-row" data-installed-extension={e.id} data-source="sideload">
+      <span className="recent-body">
+        <span className="recent-name"><span data-no-i18n>{e.name ?? e.id}</span> <span className="chip warn" data-testid="sideload-badge" title="Installed from a file or a folder: Lapin Extensions did not review or sign it">Not verified</span></span>
+        <span className="muted small"><span>{e.folder ? 'From a folder' : 'From a file'}</span><span data-no-i18n> · {e.version}{e.author ? ` · ${e.author}` : ''}{e.license ? ` · ${e.license}` : ''}</span></span>
+        {!e.folder ? null : <span className="muted small" data-no-i18n title={e.path}>{e.path}</span>}
+        <span className="small ext-full-access" role="note"><ShieldAlert size={12} /> {FULL_ACCESS}</span>
+        {status && <span className={`small${status.problem ? ' ext-revoked' : ' muted'}`} role="note" data-testid="module-status">{status.text}{status.detail && <span data-no-i18n> {status.detail}</span>}</span>}
+        <label className="small ext-module-switch"><input type="checkbox" checked={e.enabled} onChange={(ev) => void toggle(ev.target.checked)} /> On</label>
+      </span>
+      {isDesktop() && <button type="button" className="icon" title="Show the folder in the file manager" aria-label="Open folder" data-action="extension-reveal" onClick={() => void revealExtension(e.id)}><FolderOpen size={14} /></button>}
+      {!off && <button type="button" className="btn small" data-action="sideload-update" onClick={() => void installFromFile({ folder: e.folder, update: e.id })}><FileUp size={12} />Update from file…</button>}
+      <button type="button" className="icon" title="Uninstall" aria-label="Uninstall" data-action="extension-uninstall" onClick={() => void remove()}><Trash2 size={14} /></button>
+    </div>
+  );
+}
+
 function Installed() {
   const { installed, list, busy, licences, revoked } = useExtensions();
   const restart = useEngineModules((s) => s.restart);
   const hasModules = installed.some((x) => isModuleKind(x.kind));
-  useEffect(() => { if (hasModules && !engineInBrowser) void refreshEngineModules(); }, [hasModules]);
+  useEffect(() => { if (!engineInBrowser) void refreshEngineModules(); }, [hasModules]);
+  const sideloaded = useEngineModules((s) => s.installed).filter((e) => e.source === 'sideload' && !e.pendingRemoval);
   const updates = new Set(updatesHere(installed, list).map((m) => m.id));
   const app = appFacts();
   const forget = async (x: InstalledExtension) => {
@@ -306,7 +336,7 @@ function Installed() {
     if (!(await confirmAction('Uninstall {name}? What it added to your libraries is taken away; what you made with it in your projects stays.', { name: x.name }))) return;
     try { await uninstall(x.id); notify(`${x.name} uninstalled.`); } catch (e) { notify(message(e)); }
   };
-  if (!installed.length) return <p className="muted small">No extension is installed on this computer yet: Browse lists what the catalogue has.</p>;
+  if (!installed.length && !sideloaded.length) return <p className="muted small">No extension is installed on this computer yet: Browse lists what the catalogue has.</p>;
   const restartLapin = async () => { try { await restartNow(letWorkGo); } catch (e) { notify(message(e)); } };
   return (
     <div className="ext-installed">
@@ -316,6 +346,7 @@ function Installed() {
           <button type="button" className="btn small primary" data-action="extensions-restart" onClick={() => void restartLapin()}><RefreshCw size={12} />Restart now</button>
         </div>
       )}
+      {sideloaded.map((e) => <SideloadedRow key={e.id} e={e} />)}
       {[...installed].sort((a, b) => a.name.localeCompare(b.name)).map((x) => {
         const open = contentInstallers().get(x.kind)?.open;
         const next = list.find((m) => m.id === x.id);
@@ -335,7 +366,7 @@ function Installed() {
             {licences[x.id] && <button type="button" className="btn small" data-action="extension-forget-key" onClick={() => void forget(x)}><KeyRound size={12} />Forget licence key</button>}
             {open && <button type="button" className="btn small" data-action="extension-open" onClick={() => open.run(x)}>{open.label}</button>}
             {updates.has(x.id) && next && <button type="button" className="btn small primary" disabled={busy === x.id} onClick={() => void installIt(next, true)}>Update to <span data-no-i18n>{next.version}</span></button>}
-            <button type="button" className="icon" title="Uninstall" data-action="extension-uninstall" disabled={busy === x.id} onClick={() => void remove(x)}><Trash2 size={14} /></button>
+            <button type="button" className="icon" title="Uninstall" aria-label="Uninstall" data-action="extension-uninstall" disabled={busy === x.id} onClick={() => void remove(x)}><Trash2 size={14} /></button>
           </div>
         );
       })}
@@ -353,14 +384,19 @@ export function ExtensionsDialog() {
   const [address, setAddress] = useState(chosen ?? '');
   const [editing, setEditing] = useState(false);
   useEffect(() => { if (connected) void loadCatalogue(); }, [connected, chosen]);
+  // The edition's "sideload" comes with the engine's list (decision 3580): read it once, so Install from file… shows only where it works.
+  const modulesRead = useEngineModules((s) => s.read);
+  useEffect(() => { if (connected && !engineInBrowser && !modulesRead) void refreshEngineModules(); }, [connected, modulesRead]);
+  const editionOff = useEngineModules(sideloadOff);
+  const canSideload = !engineInBrowser && !editionOff;
   useExtensions((s) => s.licences);
   const updates = updatesHere(installed, list).length;
   return (
     <div className="dialog-backdrop" role="dialog" aria-label="Extensions" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
-      <div className="dialog extensions-dialog" data-dialog="extensions" style={{ width: 860 }}>
+      <div data-enter="own" className="dialog extensions-dialog" data-dialog="extensions" style={{ width: 860 }}>
         <header className="dialog-head">
           <span className="panel-title">Extensions</span>
-          <button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body">
           <div className="tabs-inline">
@@ -370,8 +406,8 @@ export function ExtensionsDialog() {
           </div>
           {tab === 'browse' ? <Browse key={opened?.n ?? 0} opened={opened?.id} /> : tab === 'installed' ? <Installed /> : <Formats onOpen={openInBrowse} />}
         </div>
-        <footer className="dialog-foot">
-          {editing ? (
+        <DialogFooter mode="live" onClose={close} extra={<>
+{editing ? (
             <>
               <input className="grow ext-address" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={DEFAULT_INDEX} data-field="extensions-index" aria-label="Catalogue address" />
               <button type="button" className="btn" data-action="extensions-index-set" onClick={() => { setCatalogueAddress(address); setEditing(false); }}>Apply</button>
@@ -379,12 +415,13 @@ export function ExtensionsDialog() {
           ) : (
             <>
               <button type="button" className="btn" title={from ?? undefined} onClick={() => setEditing(true)} data-action="extensions-catalogue">Catalogue…</button>
-              <button type="button" className="icon" title="Read the catalogue again" onClick={() => void loadCatalogue()}><RefreshCw size={14} /></button>
+              {canSideload && <button type="button" className="btn" data-action="extensions-install-file" title="Install a .lapinext or .zip package from this computer" onClick={() => void installFromFile()}><FileUp size={13} />Install from file…</button>}
+              {canSideload && <button type="button" className="btn" data-action="extensions-install-folder" title="Install an extension from a folder, read again at each start" onClick={() => void installFromFile({ folder: true })}><FolderUp size={13} />From a folder…</button>}
+              <button type="button" className="icon" title="Read the catalogue again" aria-label="Read the catalogue again" onClick={() => void loadCatalogue()}><RefreshCw size={14} /></button>
               <span className="muted small grow">Made by their authors and checked by the catalogue&apos;s review; Lapin checks each file&apos;s SHA-256 and installs content only.</span>
             </>
           )}
-          <button type="button" className="btn primary" onClick={close}>Done</button>
-        </footer>
+</>} />
       </div>
     </div>
   );

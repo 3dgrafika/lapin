@@ -8,14 +8,34 @@ using Lapin.Platform;
 
 namespace Lapin.Mesh;
 
-/// <summary>One mesh of a plant prototype (its bark or its foliage): Z up, metres, its foot at the origin; colours rgb 0–1 (linear, as the view takes them).</summary>
-public sealed record MeshPlantMesh(float[] Positions, float[] Normals, float[] Uvs, float[] Colors, int[] Indices);
+/// <summary>
+/// One mesh of a plant prototype (its bark or its foliage): Z up, metres, its foot at the origin; colours rgb 0–1 (linear, as the view
+/// takes them); a plant provider's its tangents too (xyz and the handedness w, four a vertex) for its normal map.
+/// </summary>
+public sealed record MeshPlantMesh(float[] Positions, float[] Normals, float[] Uvs, float[] Colors, int[] Indices)
+{
+    public float[]? Tangents { get; init; }
+}
+
+/// <summary>
+/// A plant provider's pictures for one part of its prototype (docs/plan-plant-providers.md S6): its albedo (the colour, and the
+/// leaves' alpha), its normal map and its ORM picture (glTF's packing: occlusion red, roughness green, metalness blue), as PNG; the
+/// alpha its leaves are cut at.
+/// </summary>
+public sealed record MeshPlantSkin(MeshTexture? Albedo, MeshTexture? Normal, MeshTexture? Orm, float? Cutoff);
 
 /// <summary>
 /// A plant prototype as the realistic view grows it (ui/src/viewport/vegetation.ts, its level 0): its key (<c>prototypeKey</c>),
-/// its bark (none for grass) and its foliage, drawn with the foliage atlas (<c>foliage</c>) or in its colours alone (<c>plain</c>).
+/// its bark (none for grass) and its foliage, drawn with the foliage atlas (<c>foliage</c>) or in its colours alone (<c>plain</c>);
+/// or a plant provider's (<c>own</c>, SDK 1.5, docs/plan-plant-providers.md S6): its geometry in the plant's frame as the view
+/// draws it, its own pictures (<see cref="LeafSkin"/>, <see cref="WoodSkin"/>) and, with <see cref="OwnColour"/>, no tint.
 /// </summary>
-public sealed record MeshPlantPrototype(string Key, MeshPlantMesh? Wood, MeshPlantMesh Leaves, string Look);
+public sealed record MeshPlantPrototype(string Key, MeshPlantMesh? Wood, MeshPlantMesh Leaves, string Look)
+{
+    public MeshPlantSkin? LeafSkin { get; init; }
+    public MeshPlantSkin? WoodSkin { get; init; }
+    public bool OwnColour { get; init; }
+}
 
 /// <summary>
 /// One plant of a planting in a scene: its node's name, its prototype (an index in <see cref="MeshScene.Prototypes"/>), where its foot
@@ -105,7 +125,14 @@ public sealed class RealisticLook
             {
                 var key = (string?)x["key"] ?? throw new CommandException("A plant prototype needs its key.");
                 var leaves = MeshOf(x["leaves"] as JsonObject) ?? throw new CommandException($"The plant prototype {key} has no foliage.");
-                _prototypes[key] = new MeshPlantPrototype(key, MeshOf(x["wood"] as JsonObject), leaves, (string?)x["look"] == "plain" ? "plain" : "foliage");
+                var look = (string?)x["look"] switch { "plain" => "plain", "own" => "own", _ => "foliage" };
+                var skins = x["skins"] as JsonObject;
+                _prototypes[key] = new MeshPlantPrototype(key, MeshOf(x["wood"] as JsonObject), leaves, look)
+                {
+                    LeafSkin = look == "own" ? SkinOf(skins?["leaves"] as JsonObject, key, "leaves") : null,
+                    WoodSkin = look == "own" ? SkinOf(skins?["wood"] as JsonObject, key, "bark") : null,
+                    OwnColour = look == "own" && x["ownColour"] is JsonValue oc && oc.TryGetValue<bool>(out var own) && own,
+                };
             }
             foreach (var x in (p["plantings"] as JsonArray ?? []).OfType<JsonObject>())
             {
@@ -230,12 +257,25 @@ public sealed class RealisticLook
         var b = Bytes(m["indices"], "indices");
         var indices = new int[b.Length / 4];
         for (var i = 0; i < indices.Length; i++) indices[i] = (int)BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(i * 4));
-        var mesh = new MeshPlantMesh(Floats(m["positions"], "positions"), Floats(m["normals"], "normals"), Floats(m["uvs"], "uvs"), Floats(m["colors"], "colours"), indices);
+        var mesh = new MeshPlantMesh(Floats(m["positions"], "positions"), Floats(m["normals"], "normals"), Floats(m["uvs"], "uvs"), Floats(m["colors"], "colours"), indices)
+        {
+            Tangents = m["tangents"] != null ? Floats(m["tangents"], "tangents") : null,
+        };
         var n = mesh.Positions.Length / 3;
         if (indices.Length == 0) return null;
-        if (mesh.Normals.Length != n * 3 || mesh.Uvs.Length != n * 2 || mesh.Colors.Length != n * 3 || indices.Any(i => i < 0 || i >= n) || indices.Length % 3 != 0)
-            throw new CommandException("A plant's mesh is not whole (its positions, normals, uvs, colours and triangles disagree).");
+        if (mesh.Normals.Length != n * 3 || mesh.Uvs.Length != n * 2 || mesh.Colors.Length != n * 3 || indices.Any(i => i < 0 || i >= n) || indices.Length % 3 != 0
+            || mesh.Tangents is { } tg && tg.Length != n * 4)
+            throw new CommandException("A plant's mesh is not whole (its positions, normals, uvs, colours, tangents and triangles disagree).");
         return mesh;
+    }
+
+    /// <summary>A provider's pictures for a part (<c>{albedo?, normal?, orm?, cutoff?}</c>, each image as <see cref="Png"/> reads it); null for none.</summary>
+    static MeshPlantSkin? SkinOf(JsonObject? o, string key, string part)
+    {
+        if (o == null) return null;
+        MeshTexture? Tex(string name) => o[name] is JsonObject img ? new MeshTexture($"{key} {part} {name}", "image/png", Png(img), 1, 1) : null;
+        var cut = Json.Number(o["cutoff"]);
+        return new MeshPlantSkin(Tex("albedo"), Tex("normal"), Tex("orm"), cut is > 0 and < 1 ? (float)cut : null);
     }
 
     /// <summary>An image given as its pixels (<c>{width, height, rgba}</c>, rows top first) made PNG.</summary>
@@ -264,6 +304,84 @@ public static class MeshPng
             t[n] = c;
         }
         return t;
+    }
+
+    /// <summary>
+    /// An 8-bit RGBA PNG's pixels (rows top first): the images this class writes, and any RGBA PNG of filters 0–4, not interlaced;
+    /// null for another kind (the caller keeps the image as it is).
+    /// </summary>
+    public static (int Width, int Height, byte[] Rgba)? Decode(byte[] png)
+    {
+        if (png.Length < 33 || png[0] != 0x89 || png[1] != 0x50) return null;
+        int width = 0, height = 0;
+        using var idat = new MemoryStream();
+        for (var at = 8; at + 8 <= png.Length;)
+        {
+            var len = (int)BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(at));
+            var type = System.Text.Encoding.ASCII.GetString(png, at + 4, 4);
+            if (at + 12 + len > png.Length) return null;
+            var data = png.AsSpan(at + 8, len);
+            if (type == "IHDR")
+            {
+                width = (int)BinaryPrimitives.ReadUInt32BigEndian(data); height = (int)BinaryPrimitives.ReadUInt32BigEndian(data[4..]);
+                if (data[8] != 8 || data[9] != 6 || data[12] != 0) return null;
+            }
+            else if (type == "IDAT") idat.Write(data);
+            else if (type == "IEND") break;
+            at += 12 + len;
+        }
+        if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return null;
+        idat.Position = 0;
+        using var z = new ZLibStream(idat, CompressionMode.Decompress);
+        var stride = width * 4;
+        var raw = new byte[(stride + 1) * height];
+        var read = 0;
+        for (int n; read < raw.Length && (n = z.Read(raw, read, raw.Length - read)) > 0;) read += n;
+        if (read < raw.Length) return null;
+        var rgba = new byte[stride * height];
+        for (var y = 0; y < height; y++)
+        {
+            var f = raw[y * (stride + 1)];
+            var src = y * (stride + 1) + 1;
+            var dst = y * stride;
+            for (var x = 0; x < stride; x++)
+            {
+                int a = x >= 4 ? rgba[dst + x - 4] : 0, b = y > 0 ? rgba[dst - stride + x] : 0, c = x >= 4 && y > 0 ? rgba[dst - stride + x - 4] : 0;
+                int v = raw[src + x];
+                v += f switch
+                {
+                    0 => 0, 1 => a, 2 => b, 3 => (a + b) / 2,
+                    4 => Paeth(a, b, c),
+                    _ => 0,
+                };
+                rgba[dst + x] = (byte)v;
+            }
+        }
+        return (width, height, rgba);
+    }
+
+    static int Paeth(int a, int b, int c)
+    {
+        int p = a + b - c, pa = Math.Abs(p - a), pb = Math.Abs(p - b), pc = Math.Abs(p - c);
+        return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+    }
+
+    /// <summary>
+    /// A PNG's colours multiplied by linear factors <paramref name="r"/>, <paramref name="g"/>, <paramref name="b"/> (as a renderer
+    /// multiplies a picture by its material's colour: in linear light, the picture's sRGB decoded and encoded again), its alpha
+    /// kept; null when it cannot be read.
+    /// </summary>
+    public static byte[]? Tinted(byte[] png, float r, float g, float b)
+    {
+        if (Decode(png) is not { } img) return null;
+        static float Lin(int v) { var c = v / 255f; return c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f); }
+        static byte Srgb(float l) { l = Math.Clamp(l, 0, 1); var c = l <= 0.0031308f ? l * 12.92f : 1.055f * MathF.Pow(l, 1 / 2.4f) - 0.055f; return (byte)Math.Clamp(c * 255 + 0.5f, 0, 255); }
+        var lut = new byte[3][];
+        float[] k = [r, g, b];
+        for (var ch = 0; ch < 3; ch++) { lut[ch] = new byte[256]; for (var v = 0; v < 256; v++) lut[ch][v] = Srgb(Lin(v) * k[ch]); }
+        var o = img.Rgba;
+        for (var i = 0; i + 3 < o.Length; i += 4) { o[i] = lut[0][o[i]]; o[i + 1] = lut[1][o[i + 1]]; o[i + 2] = lut[2][o[i + 2]]; }
+        return Rgba(img.Width, img.Height, o);
     }
 
     public static byte[] Rgba(int width, int height, byte[] rgba)

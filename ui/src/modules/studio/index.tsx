@@ -8,13 +8,17 @@
  * LOFT are also command-line commands.
  */
 
-import { pulldownTool } from '../../shell/pulldown';
+import { path3dGrips, path3dGrips3d } from './path3dGrips';
+import { setPartEditor } from '../../platform/partEditorBridge';
+import { editPartOfType } from './parts/partEditing';
+import { pulldownTool, splitTool as splitButton } from '../../shell/pulldown';
 import { confirmAction } from '../../shell/prompts';
 import {
-  Boxes, PackagePlus, PencilRuler, ArrowUpDown, ArrowUpToLine, ArrowRightToLine, Eraser, Keyboard, Rainbow, Ruler, Spline, CopyPlus, CornerUpRight, Slash, Redo2, ScanEye, SquarePen, CircleCheckBig, Circle, Hexagon, RectangleHorizontal, Blocks, Box, BrickWall, CircleDot, Cone, Container, Cylinder, Eye, FlipHorizontal2, Frame, Grid3x3, Layers2, Move3d, Octagon, PackageOpen, PenTool, Pyramid,
-  ClipboardList, MousePointer2, RefreshCcw, Rotate3d, ScanSearch, RotateCw, Scissors, Slice, SquareMinus, SquarePlus, SquareRoundCorner, SquareSplitHorizontal, SquareSquare, SquareStack, Torus, TriangleRight, Unlink, Waypoints,
+  Boxes, PackagePlus, PackageCheck, PackageMinus, PencilRuler, ArrowUpDown, ArrowUpToLine, ArrowRightToLine, Eraser, Keyboard, Rainbow, Ruler, Spline, CopyPlus, CornerUpRight, Slash, Redo2, ScanEye, SquarePen, CircleCheckBig, Circle, Hexagon, RectangleHorizontal, Blocks, Box, BrickWall, CircleDot, Cone, Container, Cylinder, Eye, FlipHorizontal2, Frame, Grid3x3, Layers2, Move3d, Octagon, PackageOpen, PenTool, Pyramid,
+  ClipboardList, MousePointer2, MousePointerClick, RefreshCcw, Rotate3d, ScanSearch, RotateCw, Scissors, Slice, SquareMinus, SquarePlus, SquareRoundCorner, SquareSplitHorizontal, SquareSquare, SquareStack, Torus, TriangleRight, Unlink, Waypoints,
+  Lightbulb,
 } from 'lucide-react';
-import type { Grip, LapinModule, PlaceEntry, RefLine, ToolDef, ToolInput } from '../../platform/module';
+import type { Grip, LapinModule, PlaceEntry, RefLine, RibbonGroupDef, ToolDef, ToolInput } from '../../platform/module';
 import type { NodeDto } from '../../engine/protocol';
 import { activate, findTool, gripsOf } from '../../platform/modules';
 import { useFamilies, usePlaceFamily } from './families/familyApi';
@@ -29,25 +33,33 @@ import { editSketch } from './sketch';
 import { FeatureCard, featureFieldKeys, takeUpTo } from './FeatureCard';
 import { OperationsCard, hasTools } from './OperationsCard';
 import { RefPlaneSection } from './RefPlaneSection';
+import { HostedSection, showsHosting } from './HostedSection';
+// DISSOCIATE and REHOST, the words of hosted or free (decision 3802).
+import '../../viewport/hosting';
 import { editPart, finishPart, isEditable, partPanels, registerEditMode } from './editMode';
 import { EditPartSection, PartPlane3D, PartTreePanel } from './PartTree';
 import { PartFlex3D, PartParamsPanel, PublishedParamsSection } from './PartParams';
 import { PartsEditorBar } from './PartsEditorBar';
 import { addStep, editedPlacedPart, stepRequest } from './partStepCalls';
 import { panelTools } from './panelTools';
+import { lightStringSelection } from './lightStringTool';
 import { faceDrag, faceOrRegion, regionDrag } from './directTools';
 import { SubPick3D } from './SubPick3D';
+import { SubMove3D } from './SubMove3D';
+import { SubGizmo3D } from './SubGizmo3D';
 import { setFilter } from '../../viewport/subPick';
 import { registerPartsCatalog } from './parts/PartsCatalog';
 import { PartSketch3D } from './PartSketchEdit';
 import { ConstraintOverlay } from './ConstraintOverlay';
 import { SketchChip } from './SketchChip';
 import { constraintTool, DIMENSIONS, GEOMETRIC } from './constraintTools';
+import { eqTool, makeDrivenTool, makeDrivingTool, recordConstraintsTool } from './draftConstraints';
 import { SketchBar2D } from './SketchBar';
 import { Board3D } from './Board3D';
 import { SubDCard } from './SubDCard';
 import { SubDEdit3D } from './SubDEdit3D';
 import { SweepPath3D, followMeTool, path3dTool } from './followMe';
+import { EdgePick3D } from './edgePick3d';
 import { Path3D } from '../../viewport/Path3D';
 import { enterCage, registerSubDEditMode } from './subdStore';
 import { isSubD } from './subdModel';
@@ -57,10 +69,16 @@ import { DOME_CLASS, domeTool, pickDomeCells, placeDome } from './domes/domeTool
 import './boards';
 import { COMMAND, DEFAULT_JUSTIFY, JUSTIFY, frontViewId, makesNative, nativeArgs, convertArgs, shapeFits, solidArgs, threePoints, viewOf, type ThickChoice, type ThickOp } from './thick';
 import { cadLog, registerCommand, startCommand, type Step } from '../../viewport/cad/session';
+import { solidBoolean } from '../../viewport/cad/vocabulary';
+import { solidPlace, type SolidPlace } from './solidPlace';
+import { booleanInPart, extrudeInPart, loftInPart, revolveInPart, sweepAlongEdges, sweepInPart } from './partSolidCommands';
+import { usePartSketch } from './partSketchStore';
 import { useCamera, type Vec3 } from '../../viewport/camera';
 import { XYZ, beginAxisDrag, middleOf } from '../../viewport/axisDrag';
 import { beginFaceSketch, frameOf, roundOnFace, snapPoints, type FaceShape } from '../../viewport/faceSketch';
 import { startDirect, type DirectTool } from '../../viewport/sketch/direct';
+import { directInputOn, switchDirectInput } from '../../viewport/sketch/directInput';
+import { refreshRibbon } from '../../platform/ribbonTick';
 import { finishSketch, lookAtPlane, setWorkPlane, useWorkPlane } from '../../viewport/sketch/sketch3d';
 import { frameOfView } from '../../viewport/workPlane';
 import { cancel as cancelCommand } from '../../viewport/cad/session';
@@ -77,6 +95,8 @@ import { PartsDialog } from './parts/PartsDialog';
 import { BimifyDialog } from './BimifyDialog';
 import { PartMemberSection } from './PartMembersSection';
 import { addToPartRequest } from './partMembersModel';
+import { SavePartDialog } from './SavePartDialog';
+import './savePart';
 import { partOf, isPlacedPart, PartFromSketchDialog, PartSection, placeFamilyTool, startPartFromSketch } from './families/FamilyTools';
 
 /** The thickness and height last used, the next command's defaults. */
@@ -161,7 +181,7 @@ const planeOnFace: ToolDef = {
   gesture: { kind: 'face', types: ['*'] },
   complete: async ({ entity, face }) => {
     if (!face?.normal || face.point.length < 3) { notify('Pick a face in the 3D view.'); return; }
-    openPlane(await execute('view.create', { kind: 'plane', point: face.point, normal: face.normal, ...(entity ? { elementId: entity.id } : {}) }));
+    openPlane(await execute('view.create', { kind: 'plane', reuse: true, point: face.point, normal: face.normal, ...(entity ? { elementId: entity.id } : {}) }));
   },
 };
 
@@ -178,7 +198,7 @@ const planeBy3: ToolDef = {
     const pts = threePicked;
     threePicked = [];
     if (problem) { notify(problem); return; }
-    openPlane(await execute('view.create', { kind: 'plane', points: pts }));
+    openPlane(await execute('view.create', { kind: 'plane', reuse: true, points: pts }));
   },
 };
 
@@ -199,30 +219,40 @@ const selectedElements = (): string[] => {
 
 /**
  * EXTRUDE: pick a closed outline, then a depth. At any step a class word (SLAB, WALL…), Symmetric (both ways
- * from the sketch), Taper (the sides lean in by an angle), Cut (the solid cuts the elements selected before
- * EXTRUDE and is not drawn itself).
+ * from the sketch), Taper (the sides lean in by an angle), TWist (the section turns by the far end, about its
+ * middle) and SCale (its size at the far end), as a part's extrusion (decision 4349), Cut (the solid cuts the
+ * elements selected before EXTRUDE and is not drawn itself).
  */
-function extrude(): Step {
+/** Where a 3D command runs (decision 3803): the model, or the part being edited (its open sketch, when one is). */
+const solidWhere = (): SolidPlace => solidPlace(editedPlacedPart(), usePartSketch.getState().viewId);
+
+function extrude(): Step | Promise<Step | null> {
+  const where = solidWhere();
+  if (where.kind === 'part') return extrudeInPart(where);
   let cls = 'PROXY';
   let symmetric = false;
   let taper = 0;
+  let twist = 0;
+  let scaleEnd = 1;
   const cut = selectedElements();
   let cutting = false;
-  const opts = () => [`class ${cls}`, symmetric ? 'symmetric' : null, taper ? `taper ${taper}°` : null, cutting ? `cuts ${cut.length}` : null].filter(Boolean).join(', ');
+  const opts = () => [`class ${cls}`, symmetric ? 'symmetric' : null, taper ? `taper ${taper}°` : null, twist ? `twist ${twist}°` : null, scaleEnd !== 1 ? `scale ${scaleEnd}` : null, cutting ? `cuts ${cut.length}` : null].filter(Boolean).join(', ');
   const kw = (next: () => Step): Record<string, () => Step> => ({
     ...Object.fromEntries(CLASSES.map((c) => [c, () => { cls = c; cadLog(`Class ${c}.`); return next(); }])),
     S: () => { symmetric = !symmetric; cadLog(symmetric ? 'Both ways from the sketch.' : 'One way from the sketch.'); return next(); },
     T: () => ({ prompt: 'Taper angle (°; positive leans in)', want: 'none', scalar: (v) => { taper = v; return next(); } }),
+    TW: () => ({ prompt: 'Twist by the far end (°)', want: 'none', scalar: (v) => { twist = v; return next(); } }),
+    SC: () => ({ prompt: 'Scale at the far end (1: as drawn)', want: 'none', scalar: (v) => { if (v > 0) scaleEnd = v; else cadLog('The scale at the end is more than 0.'); return next(); } }),
     CUT: () => {
       if (!cut.length) { cadLog('Select the elements to cut before EXTRUDE, then Cut.'); return next(); }
       cutting = !cutting; cadLog(cutting ? `It cuts the ${cut.length} element(s) selected, and is not drawn.` : 'It is a solid of its own.'); return next();
     },
   });
   const run = (profileId: string, depth: number) => execute('studio.extrude', {
-    profileId, depth, class: cls, ...(symmetric ? { symmetric: true } : {}), ...(taper ? { taper } : {}), ...(cutting ? { cut } : {}),
+    profileId, depth, class: cls, ...(symmetric ? { symmetric: true } : {}), ...(taper ? { taper } : {}), ...(twist ? { twist } : {}), ...(scaleEnd !== 1 ? { scaleEnd } : {}), ...(cutting ? { cut } : {}),
   }).then((r) => (cutting ? r : selectMade(r)));
   const pick = (): Step => ({
-    prompt: `Pick a closed outline [${opts()}; Symmetric/Taper${cut.length ? '/Cut' : ''}]`, want: 'pick', keywords: kw(pick),
+    prompt: `Pick a closed outline [${opts()}; Symmetric/Taper/TWist/SCale${cut.length ? '/Cut' : ''}]`, want: 'pick', keywords: kw(pick),
     pick: (hit) => {
       const depth = (): Step => ({
         prompt: `Depth (${unitName()}; negative: away from you) [${opts()}] <${formatLength(1)}>`, want: 'none', keywords: kw(depth),
@@ -252,7 +282,9 @@ function byRole(): Record<string, string> {
   for (const id of useUi.getState().selected) { const r = nodes.get(id)?.props.role; if (typeof r === 'string' && !out[r]) out[r] = id; }
   return out;
 }
-function sweep(): Step | null | Promise<null> {
+function sweep(): Step | null | Promise<Step | null> {
+  const where = solidWhere();
+  if (where.kind === 'part') return sweepInPart(where);
   const roles = byRole();
   if (roles.path && roles.profile) {
     return execute('studio.sweep', { profileId: roles.profile, pathId: roles.path, ...(roles.endProfile ? { endProfileId: roles.endProfile } : {}), ...(roles.rail ? { railId: roles.rail } : {}) })
@@ -271,11 +303,11 @@ function sweep(): Step | null | Promise<null> {
   const length = (key: string, prompt: string, path: { id: string }): Step => ({ prompt, want: 'none', value: (v) => { shape[key] = v; return pickProfile(path); } });
   const extras = () => Object.entries(shape).map(([k, v]) => `${k} ${k === 'rise' ? lengthText(v) : v}`).join(', ');
   const pickProfile = (path: { id: string }): Step => ({
-    prompt: `Pick the closed profile [Centre/Right/Left/Outside/Inside: ${place}; gap ${lengthText(gap)}; End profile${endId ? ' ✓' : ''}; RAil${railId ? ' ✓' : ''}; TWist/SCale/RIse/TUrns${extras() ? ': ' + extras() : ''}]`, want: 'pick',
+    prompt: `Pick the closed profile [Centre/Right/Left/Outside/Inside: ${place}; gap ${lengthText(gap)}; End profile${endId ? ' ✓' : ''}; RAil${railId ? ' ✓' : ''}; TWist/SCale/RIse/TUrns${extras() ? ': ' + extras() : ''}]`, want: 'pick', draftsIn3d: true,
     keywords: {
       ...Object.fromEntries(Object.entries(PLACES).map(([k, v]) => [k, () => { place = v; return pickProfile(path); }])),
-      E: () => ({ prompt: 'Pick the profile it ends with', want: 'pick', pick: (h) => { endId = h.id; railId = null; return pickProfile(path); } }),
-      RA: () => ({ prompt: 'Pick the second rail', want: 'pick', pick: (h) => { railId = h.id; endId = null; return pickProfile(path); } }),
+      E: () => ({ prompt: 'Pick the profile it ends with', want: 'pick', draftsIn3d: true, pick: (h) => { endId = h.id; railId = null; return pickProfile(path); } }),
+      RA: () => ({ prompt: 'Pick the second rail', want: 'pick', draftsIn3d: true, pick: (h) => { railId = h.id; endId = null; return pickProfile(path); } }),
       TW: () => number('twist', 'Twist by the end of the path (°)', path),
       SC: () => number('scaleEnd', 'Scale at the end (1: as drawn)', path),
       RI: () => length('rise', `Rise by the end of the path (${unitName()})`, path),
@@ -284,32 +316,47 @@ function sweep(): Step | null | Promise<null> {
     value: (v) => { gap = v; return pickProfile(path); },
     pick: (profile) => run(path, profile),
   });
-  return { prompt: 'Pick the path (a line, polyline, arc or circle)', want: 'pick', pick: (path) => pickProfile(path) };
+  // Edges of other elements clicked in 3D (decision 3803): the sweep follows them, or Copy sweeps along a 3D path of its own.
+  return { prompt: 'Pick the path (a line, polyline, arc or circle) [Edges: of an element, in 3D]', want: 'pick', draftsIn3d: true, keywords: { E: () => sweepAlongEdges(selectMade), EDGES: () => sweepAlongEdges(selectMade) }, pick: (path) => pickProfile(path) };
 }
 
 /**
  * LOFT: through the closed shapes selected, in the order they were selected (each on its own view: a plan of
  * another level, a section further on); a shape selected with the role rail bends it as a guide. Enter lofts
- * straight from one profile to the next, Smooth on a curve through them.
+ * straight from one profile to the next, Smooth on a curve through them; Corners and Length choose how the profiles are lined up (corner i to corner i as drawn, or by length;
+ * neither: corner to corner when every profile has as many corners, decision 4354).
  */
-function loft(): Step | null {
+function loft(): Step | null | Promise<Step | null> {
+  const where = solidWhere();
+  if (where.kind === 'part') return loftInPart(where);
   const nodes = useSession.getState().nodes;
   const sel = useUi.getState().selected.filter((id) => nodes.get(id)?.props.predefinedType === 'DRAFT');
   const rail = sel.find((id) => nodes.get(id)?.props.role === 'rail');
   const ids = sel.filter((id) => id !== rail);
   if (ids.length < 2) { cadLog('Select two closed shapes at least, one on each view (a plan of each level, or sections), in order; a line with the role rail bends it; then LOFT.'); return null; }
-  const run = (smooth: boolean) => execute('studio.loft', { profileId: ids[0], profileIds: ids, ...(rail ? { railId: rail } : {}), ...(smooth ? { smooth: true } : {}) })
-    .then((r) => { if (r) selectMade(r); if (r) cadLog(`Lofted through ${ids.length} profiles${rail ? ' along the guide' : ''}${smooth ? ', smooth' : ''}.`); return null; });
-  return { prompt: `Loft through ${ids.length} profiles${rail ? ' along the guide' : ''} [Smooth] <straight>`, want: 'none', keywords: { S: () => run(true) }, enter: () => run(false) };
+  let match: 'index' | 'length' | null = null;
+  const run = (smooth: boolean) => execute('studio.loft', { profileId: ids[0], profileIds: ids, ...(rail ? { railId: rail } : {}), ...(smooth ? { smooth: true } : {}), ...(match ? { match } : {}) })
+    .then((r) => { if (r) selectMade(r); if (r) cadLog(`Lofted through ${ids.length} profiles${rail ? ' along the guide' : ''}${smooth ? ', smooth' : ''}${match === 'index' ? ', corner to corner' : match === 'length' ? ', by length' : ''}.`); return null; });
+  const step = (): Step => ({
+    prompt: `Loft through ${ids.length} profiles${rail ? ' along the guide' : ''} [Smooth/Corners${match === 'index' ? ' ✓' : ''}/Length${match === 'length' ? ' ✓' : ''}] <straight>`, want: 'none',
+    keywords: {
+      S: () => run(true),
+      C: () => { match = match === 'index' ? null : 'index'; return step(); },
+      L: () => { match = match === 'length' ? null : 'length'; return step(); },
+    }, enter: () => run(false),
+  });
+  return step();
 }
 registerCommand({ names: ['LOFT', 'LO'], label: 'Loft', start: loft });
 
 /** REVOLVE: pick the closed profile, then the axis line, then the angle (Enter: all the way round). */
-function revolve(): Step {
+function revolve(): Step | Promise<Step | null> {
+  const where = solidWhere();
+  if (where.kind === 'part') return revolveInPart(where);
   return {
-    prompt: 'Pick the closed profile', want: 'pick',
+    prompt: 'Pick the closed profile', want: 'pick', draftsIn3d: true,
     pick: (profile) => ({
-      prompt: 'Pick the axis (a line)', want: 'pick',
+      prompt: 'Pick the axis (a line)', want: 'pick', draftsIn3d: true,
       pick: (axis) => ({
         prompt: 'Angle (degrees) <360>', want: 'none',
         scalar: async (a) => { selectMade(await execute('studio.revolve', { profileId: profile.id, axisId: axis.id, angle: a })); return null; },
@@ -333,6 +380,17 @@ const boolean = (op: 'subtract' | 'union' | 'intersect'): ToolDef['run'] => () =
       : op === 'union' ? 'United into the first selected element. The others stay editable: Show operands, edit them, and the union follows.'
       : 'Only what the elements share is left, in the first selected element. The others stay editable through Show operands.');
   });
+};
+
+// UNION, SUBTRACT, INTERSECT and Rhino's Boolean words take the selection's Studio solids to the live boolean (drafted shapes keep theirs).
+solidBoolean.run = (op) => {
+  // In the Parts editor the bodies of the part (decision 3803): each tool becomes a Cut, Join or Intersect of the target.
+  const part = editedPlacedPart();
+  if (part) return booleanInPart(part, op);
+  // Two at least (the target and a tool): one alone lets SUBTRACT ask for them by picking (in-app report #376).
+  if (!selectedSolids().length || useUi.getState().selected.length < 2) return false;
+  boolean(op)?.();
+  return true;
 };
 
 const cmd = (id: string, label: string, icon: ToolDef['icon'], command: string): ToolDef => ({ id: `studio.${id}`, label, icon, run: () => void startCommand(command) });
@@ -426,7 +484,7 @@ const selectFilter: ToolDef = {
   run: () => {
     useUi.setState({ view: '3d', tool: null });
     setFilter({ open: true });
-    notify('Faces, edges and boundaries: switch a mode on in the bar over the 3D view, then click what lights up.');
+    notify('Faces, edges, vertices and boundaries: switch a mode on in the bar over the 3D view, then click what lights up.');
   },
 };
 
@@ -480,18 +538,27 @@ const onFace = (shape: FaceShape, label: string, icon: ToolDef['icon'], shortcut
 // ─── The 3D sketch (docs/plan-studio-sketch.md, decision 374) ──────────────
 
 /**
- * Line, Rectangle, Circle: with a work plane active (Sketch on face), the command line's own command on it (the CAD
- * way); otherwise the direct tool, SketchUp's, drawing right on the face under the cursor (in the 3D view).
+ * Line, Rectangle, Circle, Offset: the command of that name (decision 3800), the same word the command line and Draft's button
+ * start, in the view in front. In the 3D view with Direct input on (the switch below) the command is drawn SketchUp's way, by
+ * the cursor's inference and the typed value (`viewport/sketch/directInput.ts` decides, on the word); off, it is the CAD command.
  */
 const sketchTool = (direct: DirectTool, command: string, label: string, icon: ToolDef['icon'], shortcut: string): ToolDef => ({
   id: `studio.sketch.${direct}`, label, icon, shortcut,
-  run: () => {
-    if (useWorkPlane.getState().plane) { void startCommand(command); return; }
-    useUi.setState({ view: '3d', tool: null });
-    cancelCommand(true);
-    startDirect(direct);
-  },
+  run: () => { void startCommand(command); },
 });
+
+/** Direct input (decision 3800): SketchUp's inference and typed value on the four drawing commands, in the view in front; kept for this computer. */
+const directInputTool: ToolDef = {
+  id: 'studio.directInput', label: 'Direct input', icon: MousePointerClick,
+  lit: () => directInputOn(useUi.getState().view),
+  run: () => {
+    const on = switchDirectInput(useUi.getState().view);
+    refreshRibbon();
+    notify(on
+      ? 'Direct input is on: Line, Rectangle, Circle and Offset take SketchUp\'s inference and typed values (1200,600 · r300 · 1200<30) as well as the command line\'s.'
+      : 'Direct input is off: Line, Rectangle, Circle and Offset take the command line\'s snaps and typed values (@width,height).');
+  },
+};
 
 /** A direct tool with no command line twin: the tape measure. */
 const directTool = (direct: DirectTool, label: string, icon: ToolDef['icon'], shortcut: string): ToolDef => ({
@@ -518,7 +585,7 @@ const sketchupKeys: ToolDef = {
 /** A command line edit on the sketch's work plane in 3D (or the storey's level when none is active): TRIM, EXTEND, FILLET. */
 const sketchCad = (id: string, command: string, label: string, icon: ToolDef['icon']): ToolDef => ({
   id: `studio.sketch.${id}`, label, icon,
-  run: () => { useUi.setState({ view: '3d', tool: null }); void startCommand(command); },
+  run: () => { void startCommand(command); },
 });
 
 /** Sketch on face: the face's plane (the same one the direct tools store on) made the active work plane, lit. */
@@ -685,6 +752,9 @@ const solidsAndOthers = (): { solids: string[]; others: string[] } => {
     others: selected.filter((id) => { const n = nodes.get(id); return !!n && !isSolid(n) && (!!n.storeyId || n.type === 'IfcGroup') && n.props.predefinedType !== 'DRAFT'; }),
   };
 };
+
+/** Copies of a placed part hung along a line: a light string (the Christmas model's gap 3; lightStringTool.ts). */
+const lightStringTool: ToolDef = { id: 'studio.lightString', label: 'Light string', icon: Lightbulb, run: () => void lightStringSelection() };
 
 const array: ToolDef = {
   id: 'studio.array', label: 'Array', icon: Grid3x3,
@@ -867,12 +937,40 @@ const addToPart: ToolDef = {
   },
 };
 
+/**
+ * Save as part (decision 3805, stage U7; Rhino's Block): the selection made in place becomes one placed part. Part from sketch and
+ * Add to part sit under its arrow (their ids stay, and Part from sketch stays on the Draft tab too); Explode part is the way back.
+ */
+const savePartTool: ToolDef = {
+  id: 'studio.savePart', label: 'Save as part', icon: PackageCheck,
+  tooltip: 'Save the selection as one placed part: solids become bodies, closed drafts bodies or cuts, elements members (SAVEPART)', run: () => void startCommand('SAVEPART'),
+};
+const explodePartTool: ToolDef = {
+  id: 'studio.explodePart', label: 'Explode part', icon: PackageMinus,
+  tooltip: 'Break a placed part into plain Studio solids and elements; the part stays in the project (EXPLODEPART)', run: () => void startCommand('EXPLODEPART'),
+};
+const savePartSplit: ToolDef = splitButton('studio.more.savePart', [savePartTool, partFromSketch, addToPart]);
+
 registerSubDEditMode();
 registerEditMode();
+// Other modules open a part in the Parts editor through the platform (the shell's Edit body, decision 3752).
+setPartEditor(editPartOfType);
 registerPartsCatalog();
 Object.assign(partPanels, { browser: PartTreePanel, properties: PartParamsPanel, head: PartsEditorBar });
 const editPartTool: ToolDef = { id: 'studio.editPart', label: 'Parts editor', icon: PencilRuler, run: () => { useUi.setState({ view: '3d' }); editPart(); } };
 const finishPartTool: ToolDef = { id: 'studio.finishPart', label: 'Finish part', icon: CircleCheckBig, run: () => void finishPart() };
+
+/** One Constraints group for the Draft and Studio tabs (decision 3804): constraints, dimensions, Make driving/driven, EQ, Record constraints. */
+function constraintsGroup(): RibbonGroupDef {
+  return {
+    label: 'Constraints',
+    tools: [
+      pulldownTool('studio.more.geometric', 'Geometric', constraintTool(GEOMETRIC[0]).icon, GEOMETRIC.map(constraintTool)),
+      pulldownTool('studio.more.dimensions', 'Dimensions', constraintTool(DIMENSIONS[0]).icon, DIMENSIONS.map(constraintTool)),
+    ],
+    small: [makeDrivingTool, makeDrivenTool, eqTool, recordConstraintsTool],
+  };
+}
 
 const studio: LapinModule = {
   id: 'studio',
@@ -880,7 +978,8 @@ const studio: LapinModule = {
   summary: 'Free-form solids: sketches on any face, extrude, sweep, loft, revolve, primitives, push/pull, fillets, shells, arrays and live booleans.',
   tabs: [
     // Beside Save as symbol: closed drafting made a family.
-    { id: 'draft', label: 'Draft', order: 10, groups: [{ label: 'Part', tools: [partFromSketch] }] },
+    // The Constraints group on the Draft tab too (decision 3804): the same tools as Studio's, on a plan's, section's, elevation's drafts.
+    { id: 'draft', label: 'Draft', order: 10, groups: [{ label: 'Part', tools: [partFromSketch] }, constraintsGroup()] },
     // Rotate grain beside the furniture (decision 2880), where the cabinetmaker works: the Interior tab, when the edition has it.
     ...(hasModule('furniture') ? [{ id: 'interior', label: 'Interior', order: 25, i18nCtx: 'furniture', groups: [{ label: 'Boards', tools: [rotateGrainTool] }] }] : []),
     {
@@ -888,26 +987,28 @@ const studio: LapinModule = {
     groups: [
       // Fewer groups than the tools (audit S14: about eighty on one tab): the tools used most stay buttons, the rest gathered under
       // pulldowns; each keeps its id, letters and place in My tools.
+      // The Draw group is Draft's vocabulary (decision 3800): the same four buttons, one switch (Direct input) for their SketchUp way;
+      // the Work plane group is where a sketch's plane is chosen (decision 3801).
       {
-        label: 'Sketch',
+        label: 'Draw',
         tools: [sketchTool('line', 'LINE', 'Line', Slash, 'KL'), sketchTool('rect', 'RECTANGLE', 'Rectangle', RectangleHorizontal, 'KR'), sketchTool('circle', 'CIRCLE', 'Circle', Circle, 'KC'),
           // Two arcs, each one thing whatever the work plane (decision 377): SketchUp's by its chord and bulge, CAD's ARC through three points.
           pulldownTool('studio.more.arcs', 'Arcs', Rainbow, [directTool('arc', '2-point arc', Rainbow, 'KA'),
-            { id: 'studio.sketch.arc3', label: '3-point arc', icon: Redo2, run: () => { useUi.setState({ view: '3d', tool: null }); void startCommand('ARC'); } }]),
+            { id: 'studio.sketch.arc3', label: '3-point arc', icon: Redo2, run: () => { void startCommand('ARC'); } }]),
           sketchTool('offset', 'OFFSET', 'Offset', CopyPlus, 'KO')],
-        small: [sketchOnFace, sketchOnPlane, finishSketchTool, lookAtPlaneTool,
+        small: [directInputTool, sketchCad('pline', 'PLINE', 'Polyline', Waypoints),
           pulldownTool('studio.more.sketchEdits', 'Sketch edits', Scissors, [sketchCad('trim', 'TRIM', 'Trim', Scissors), sketchCad('extend', 'EXTEND', 'Extend', ArrowRightToLine), sketchCad('fillet', 'FILLET', 'Fillet', CornerUpRight),
-            directTool('tape', 'Tape measure', Ruler, 'KM'), eraseGuides, followMe, path3d, sketchupKeys]),
-          pulldownTool('studio.more.workPlanes', 'Work planes', SquareStack, [cmd('refPlane', 'Plane from view', SquareStack, 'REFPLANE'), planeOnFace, planeBy3]),
-          pulldownTool('studio.more.onFace', 'On face', Hexagon, [onFace('rect', 'Rectangle on face', RectangleHorizontal, 'FRE'), onFace('circle', 'Circle on face', Circle, 'FCI'), onFace('polygon', 'Polygon on face', Hexagon, 'FPL')])],
+            directTool('tape', 'Tape measure', Ruler, 'KM'), eraseGuides, followMe, path3d, sketchupKeys])],
       },
       {
-        label: 'Constraints',
-        tools: [
-          pulldownTool('studio.more.geometric', 'Geometric', constraintTool(GEOMETRIC[0]).icon, GEOMETRIC.map(constraintTool)),
-          pulldownTool('studio.more.dimensions', 'Dimensions', constraintTool(DIMENSIONS[0]).icon, DIMENSIONS.map(constraintTool)),
-        ],
+        label: 'Work plane',
+        tools: [],
+        small: [sketchOnFace, sketchOnPlane, finishSketchTool, lookAtPlaneTool,
+          pulldownTool('studio.more.workPlanes', 'Work planes', SquareStack, [cmd('cplane', 'Work plane (CPLANE)', SquareStack, 'CPLANE'), cmd('refPlane', 'Plane from view', SquareStack, 'REFPLANE'), planeOnFace, planeBy3,
+            { id: 'studio.purgePlanes', label: 'Purge unused planes', icon: Eraser, run: () => useUi.setState({ dialog: 'purgePlanes' }) }]),
+          pulldownTool('studio.more.onFace', 'On face', Hexagon, [onFace('rect', 'Rectangle on face', RectangleHorizontal, 'FRE'), onFace('circle', 'Circle on face', Circle, 'FCI'), onFace('polygon', 'Polygon on face', Hexagon, 'FPL')])],
       },
+      constraintsGroup(),
       {
         label: 'Solids',
         tools: [cmd('extrude', 'Extrude', Box, 'EXTRUDE'), cmd('sweep', 'Sweep', Waypoints, 'SWEEP'), cmd('revolve', 'Revolve', RefreshCcw, 'REVOLVE'), cmd('loft', 'Loft', Layers2, 'LOFT')],
@@ -919,7 +1020,7 @@ const studio: LapinModule = {
           // Domes and panelled shells (decision 1138): the configurator, its place tool, and the cells picked on a dome.
           pulldownTool('studio.more.domes', 'Domes', domeTool.icon, [domeTool, placeDome, pickDomeCells])],
       },
-      { label: 'Parts', tools: [placeFamilyTool, partsDialogTool, addToPart, editPartTool, finishPartTool], small: [partFromSketch, partListTool, rotateGrainTool,
+      { label: 'Parts', tools: [placeFamilyTool, partsDialogTool, savePartSplit, editPartTool, finishPartTool], small: [explodePartTool, partListTool, rotateGrainTool,
         // Panels from the edited part's driving body (decisions 3182, 3183; forum topics 491, 493).
         pulldownTool('studio.more.panels', 'Panels', panelTools[0].icon, panelTools)] },
       // Free solids made BIM (decision 1193; in-app idea #232).
@@ -928,7 +1029,7 @@ const studio: LapinModule = {
         label: 'Modify',
         tools: [pushPull, dme, pulldownTool('studio.more.round', 'Fillet', roundTool('fillet').icon, [roundTool('fillet'), roundTool('chamfer')]), shell],
         small: [upTo, selectFilter, pulldownTool('studio.more.splitSlice', splitTool('split').label, splitTool('split').icon, [splitTool('split'), splitTool('slice')]), makeSolid,
-          pulldownTool('studio.more.arrays', 'Arrays', Grid3x3, [array, polarArray]),
+          pulldownTool('studio.more.arrays', 'Arrays', Grid3x3, [array, polarArray, lightStringTool]),
           pulldownTool('studio.more.transform', 'Move, rotate, mirror', Move3d, [move3d, rotate3d, mirror3d])],
       },
       {
@@ -945,7 +1046,9 @@ const studio: LapinModule = {
       },
     ],
   }],
-  dialogs: { parts: PartsDialog, families: PartsDialog, partFromSketch: PartFromSketchDialog, familyFromSketch: PartFromSketchDialog, dome: DomeDialog, bimify: BimifyDialog },
+  // File → Import → Import STEP… (docs/plan-studio-parametric.md X2): a STEP file's solids as Studio body solids.
+  fileActions: [{ id: 'studio.importStep', section: 'import', label: 'Import STEP…', run: () => { void import('./stepImport').then((m) => m.importStep()); } }],
+  dialogs: { savePart: SavePartDialog, parts: PartsDialog, families: PartsDialog, partFromSketch: PartFromSketchDialog, familyFromSketch: PartFromSketchDialog, dome: DomeDialog, bimify: BimifyDialog },
   legacyTools: legacyFamilyTools,
   propertySections: [
     { id: 'studioFamily', label: 'Part', classes: SOLID_CLASSES, shows: isPlacedPart, component: PartSection },
@@ -960,13 +1063,22 @@ const studio: LapinModule = {
     { id: 'studioDome', label: 'Dome', classes: [DOME_CLASS], component: DomeSection },
     { id: 'studioFeature', label: 'Studio', classes: SOLID_CLASSES, component: FeatureCard, fieldKeys: featureFieldKeys },
     { id: 'studioRefPlane', label: 'Reference plane', classes: ['LapinView'], component: RefPlaneSection },
+    // Hosted or free (decision 3802): what it follows, Let go, Host on…; a drafted shape, a solid, a plane, a linked element.
+    { id: 'studioHosted', label: 'Hosted on', classes: ['*'], shows: showsHosting, component: HostedSection },
     // Any element some solid cuts, unites or intersects: those solids listed, selectable even when never drawn.
     { id: 'studioOperations', label: 'Boolean', classes: ['*'], shows: hasTools, component: OperationsCard },
   ],
   overlays: [SketchChip, SketchBar2D],
   planOverlays: [ConstraintOverlay],
   drawingOverlays: [ConstraintOverlay],
-  overlays3d: [SubPick3D, PartPlane3D, PartFlex3D, PartSketch3D, Board3D, SubDEdit3D, Path3D, SweepPath3D],
+  overlays3d: [SubPick3D, SubMove3D, SubGizmo3D, PartPlane3D, PartFlex3D, PartSketch3D, Board3D, SubDEdit3D, Path3D, SweepPath3D, EdgePick3D],
+  // The 3D view's gizmo (in-app idea #322, forum topic 541): a Studio solid turns about any axis and scales, each a step of
+  // its own (`rotate`, `scale`; given in the model, `world`), all the selected solids in the one step.
+  gizmo3d: {
+    owns: isSolid,
+    turn: (ids, centre, axis, degrees) => execute('studio.addFeature', { ids, feature: { op: 'rotate', centre: [centre.x, centre.y, centre.z], axis: [axis.x, axis.y, axis.z], angle: degrees, world: true } }),
+    scale: (ids, centre, factor, axis) => execute('studio.addFeature', { ids, feature: { op: 'scale', centre: [centre.x, centre.y, centre.z], factor, ...(axis ? { axis: [axis.x, axis.y, axis.z] } : {}), world: true } }),
+  },
   // Create similar: a placed part's Part tool with its part, values, turn and hand; a primitive's tool of its shape.
   placeSources: [{ id: 'parts', label: 'Parts', order: 40, useEntries: usePartEntries, manage: { label: 'Parts…', run: () => useUi.setState({ dialog: 'parts' }) } }],
   similarFor: (n) => {
@@ -982,7 +1094,9 @@ const studio: LapinModule = {
     const tool = n.props.operation === 'primitive' && typeof n.props.shape === 'string' ? findTool(`studio.primitive.${n.props.shape}`) : null;
     return tool ? () => activate(tool) : null;
   },
-  grips: Object.fromEntries(SOLID_CLASSES.map((c) => [c, solidGrips])),
+  // A 3D path's points (studio.updatePath3d): in plan across, in 3D up and across; a solid swept along it follows.
+  grips: { ...Object.fromEntries(SOLID_CLASSES.map((c) => [c, solidGrips])), LapinPath3D: path3dGrips },
+  grips3d: { LapinPath3D: path3dGrips3d },
   references: Object.fromEntries(SOLID_CLASSES.map((c) => [c, solidRefs])),
 };
 

@@ -9,6 +9,9 @@ import { PT, PT_PATTERNS } from './pt';
 import { LANGUAGES, translate, type Lang, type Language } from './index';
 import { LO, LO_PATTERNS } from './lo';
 import { LT, LT_PATTERNS } from './lt';
+import { JA, JA_PATTERNS } from './ja';
+import { HE, HE_PATTERNS } from './he';
+import { VI, VI_PATTERNS } from './vi';
 import { EL, EL_PATTERNS } from './el';
 import { SV, SV_PATTERNS } from './sv';
 import { TH, TH_PATTERNS } from './th';
@@ -17,9 +20,21 @@ import { UK, UK_PATTERNS } from './uk';
 import { RO, RO_PATTERNS } from './ro';
 import { ZH, ZH_PATTERNS } from './zh';
 import { loadAllLanguages } from './index';
+import { PROJECT_FIELDS } from '../modules/analysis/checks';
 
 // The languages are loaded on demand in the app; the tests compare them all.
 await loadAllLanguages();
+
+// The notes CoverDesign.Describe adds to a run, as the engine words them; engine/tests CoverDesignTests asserts the same text.
+const COVER_NOTES = {
+  derived: "Cover (EN 1992-1-1 4.4.1): cmin,dur 25 mm (Table 4.4N, XC2, structural class S4 of Table 4.3N: fck 25 MPa, 50 years); cmin,b 8 mm (the greater of the 16 mm bar less its 8 mm stirrup and the stirrup's own diameter); cmin 25 mm; Δcdev 10 mm; cnom 35 mm, taken as 35 mm to the stirrups (the project's cover setting is not used). Fire resistance is not read.",
+  given: "Cover (EN 1992-1-1 4.4.1): cmin,dur 20 mm (the project's); cmin,b 8 mm (the greater of the 16 mm bar less its 8 mm stirrup and the stirrup's own diameter); cmin 20 mm; Δcdev 5 mm; cnom 25 mm, taken as 25 mm to the stirrups (the project's cover setting is not used). Fire resistance is not read.",
+  // The same with an aggregate over 32 mm (4.4.1.2(3)): cmin,b 8 + 5 = 13 mm, which the note says.
+  derivedAggregate: "Cover (EN 1992-1-1 4.4.1): cmin,dur 25 mm (Table 4.4N, XC2, structural class S4 of Table 4.3N: fck 25 MPa, 50 years); cmin,b 13 mm (the greater of the 16 mm bar less its 8 mm stirrup and the stirrup's own diameter, plus 5 mm for an aggregate over 32 mm); cmin 25 mm; Δcdev 10 mm; cnom 35 mm, taken as 35 mm to the stirrups (the project's cover setting is not used). Fire resistance is not read.",
+  givenAggregate: "Cover (EN 1992-1-1 4.4.1): cmin,dur 20 mm (the project's); cmin,b 13 mm (the greater of the 16 mm bar less its 8 mm stirrup and the stirrup's own diameter, plus 5 mm for an aggregate over 32 mm); cmin 20 mm; Δcdev 5 mm; cnom 25 mm, taken as 25 mm to the stirrups (the project's cover setting is not used). Fire resistance is not read.",
+  noOwnTable: "Cover (EN 1992-1-1 4.4.1) not derived: Código Estructural, Anejo 19 (Spain) reads cmin,dur from a table of its own that Lapin does not hold: give cmin,dur (coverDurability). The project's cover 30 mm is taken.",
+  noColumn: "Cover (EN 1992-1-1 4.4.1) not derived: Table 4.4N has no column for XA1: give cmin,dur (coverDurability). The project's cover 30 mm is taken.",
+};
 
 describe('the Romanian interface', () => {
   it('puts known phrases into Romanian, keeping their spaces, and leaves the others', () => {
@@ -34,7 +49,137 @@ describe('the Romanian interface', () => {
 describe('the start screen\'s Back button', () => {
   it('says "Back to" in every language, the project name staying as it is', () => {
     expect(translate('Back to', 'ro')).toBe('Înapoi la');
-    for (const l of ['da', 'de', 'el', 'es', 'fr', 'it', 'lo', 'lt', 'pl', 'pt', 'ro', 'ru', 'sv', 'th', 'uk', 'zh'] as const) expect(translate('Back to', l), l).not.toBeNull();
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'it', 'lo', 'lt', 'pl', 'pt', 'ro', 'ru', 'sv', 'th', 'uk', 'zh', 'ja', 'he', 'vi'] as const) expect(translate('Back to', l), l).not.toBeNull();
+  });
+});
+
+describe('Spain\'s factor set, in the combinations tab and its notes (issue #120)', () => {
+  const note = '„G3” is earth pressure: γ 1.35 unfavourable and 0.7 favourable (CTE DB SE (Spain)).';
+  const plain = '„G3” is water pressure and EN 1990 Annex A1, recommended gives it no factors of its own: it takes γG.';
+  const own = 'Indicative: CTE DB SE (Spain), with the project\'s own factors: γG,sup 1.4, γG,inf 0.8, γQ 1.5.';
+  it('reads the set, the two kinds of permanent case and the notes the engine writes in Romanian and Spanish', () => {
+    expect(translate('CTE DB SE (Spain)', 'ro')).toBe('CTE DB SE (Spania)');
+    expect(translate('Earth pressure', 'ro')).toBe('Împingerea pământului');
+    expect(translate(note, 'ro')).toBe('„G3” este împingerea pământului: γ 1.35 nefavorabil și 0.7 favorabil (CTE DB SE (Spania)).');
+    expect(translate(plain, 'ro')).toBe('„G3” este presiunea apei, iar EN 1990 Anexa A1, valori recomandate nu îi dă coeficienți proprii: ia γG.');
+    expect(translate('CTE DB SE (Spain)', 'es')).toBe('CTE DB SE (España)');
+    expect(translate(note, 'es')).toBe('„G3” es empuje del terreno: γ 1.35 desfavorable y 0.7 favorable (CTE DB SE (España)).');
+    // The note the engine writes when the project overrides the set's γ keeps the three values.
+    expect(translate(own, 'ro')).toBe('Orientativ: CTE DB SE (Spania), cu coeficienții proprii ai proiectului: γG,sup 1.4, γG,inf 0.8, γQ 1.5.');
+    expect(translate(own, 'es')).toMatch(/γG,sup 1\.4, γG,inf 0\.8, γQ 1\.5\.$/);
+  });
+
+  it('is in every language', () => {
+    const sentence = 'Indicative: CTE DB SE (Spain), its Tables 4.1 and 4.2: γG 1.35 unfavourable and 0.80 favourable, γQ 1.5, ψ by its table (snow for sites up to 1000 m; wind 0.6, 0.5, 0); earth pressure 1.35 and 0.70 and water pressure 1.20 and 0.90 for the permanent cases of those kinds.';
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const)
+      for (const phrase of ['CTE DB SE (Spain)', 'Earth pressure', 'Water pressure', sentence, note, plain, own]) expect(translate(phrase, l), `${l}: ${phrase.slice(0, 40)}`).not.toBeNull();
+  });
+
+  it('names the set in each language inside its notes too, never „(Spain)” left in English', () => {
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const) {
+      const label = translate('CTE DB SE (Spain)', l)!;
+      for (const phrase of [note, own]) {
+        expect(translate(phrase, l), `${l}: ${phrase.slice(0, 40)}`).toContain(label);
+        expect(translate(phrase, l), `${l}: ${phrase.slice(0, 40)}`).not.toContain('(Spain)');
+      }
+    }
+  });
+});
+
+describe('the part list\'s grain led by a panel edge (decision 3188)', () => {
+  it('names the edge in every language, as the engine writes it', () => {
+    expect(translate('Along its left edge', 'ro')).toBe('În lungul laturii din stânga');
+    for (const side of ['left', 'right', 'front', 'back', 'bottom', 'top'])
+      for (const l of ['da', 'de', 'el', 'es', 'fr', 'it', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'zh'] as const) expect(translate(`Along its ${side} edge`, l), `${l} ${side}`).not.toBeNull();
+  });
+});
+
+describe('the footing checks\' run notes and bar counts (EN 1992-1-1 9.8.2)', () => {
+  const list = 'Pad F1 (on piles), Pad F2 (no fck: Gravel), Strip S1 (a profile footing: its base is not a rectangle) ×2';
+  const notChecked = (names: string) => `Footings not checked: ${names}. A footing is checked when its concrete has a compressive strength (Manage → Materials → Data, or a class in its name) and it stands on the ground without piles or springs, whose pressure is theirs.`;
+  const ACI = "Footings: ACI 318-25's (Chapter 13) are not in this stage: not verified.";
+  const COVERAGE = "Footings: the bottom steel and its anchorage by EN 1992-1-1 9.8.2 (a stepped pad by its lowest step), from the reactions as the soil pressure, indicative; the soil's bearing capacity (EN 1997), the footing's shear and punching (6.2, 6.4) and its top steel are not checked.";
+
+  it('puts them into Romanian, the footings\' names staying as they are and each reason in Romanian', () => {
+    expect(translate('10 bars · 19.6 cm² required', 'ro')).toBe('10 bare · 19.6 cm² necesari');
+    expect(translate('4 bars/m · 4.48 cm²/m required', 'ro')).toBe('4 bare/m · 4.48 cm²/m necesari');
+    expect(translate(notChecked(list), 'ro')).toBe(
+      'Fundații neverificate: Pad F1 (pe piloți), Pad F2 (fără fck: Gravel), Strip S1 (o fundație de profil: baza ei nu e dreptunghi) ×2. O fundație se verifică dacă betonul ei are o rezistență la compresiune (Gestionare → Materiale → Date, sau o clasă în nume) și stă pe teren, fără piloți sau arcuri, care iau ele presiunea.');
+    expect(translate(ACI, 'ro')).toBe('Fundații: cele din ACI 318-25 (capitolul 13) nu sunt în această etapă: neverificate.');
+  });
+
+  it('leaves a footing\'s own name as it is when the name reads like a reason (review of the footing pull request)', () => {
+    // The names are the model's: "F1 (on piles)" is a footing's name whose reason is "(not concrete)", and the note keeps it.
+    const names = 'F1 (on piles) (not concrete), F2 (on springs) (on piles) ×2, F3 (not concrete) (on springs)';
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const) {
+      const note = translate(notChecked(names), l)!;
+      expect(note, l).toContain('F1 (on piles) (');
+      expect(note, l).toContain('F2 (on springs) (');
+      expect(note, l).toContain('F3 (not concrete) (');
+      expect(note, l).toContain('×2');
+      // The three reasons are the ones left to translate: none of them stands in English after its name.
+      expect(note.match(/\((?:not concrete|on piles|on springs)\)/g), l).toHaveLength(3);
+    }
+  });
+
+  it('puts a footing\'s name into the note as it was typed when the name holds a dollar sign (fourth review of the footing pull request)', () => {
+    // String.replace reads $&, $$, $` and $' in a replacement string: the translated note was put into the text as such, so a name
+    // like "P$&1" came out as the whole English note in its place.
+    const names = "P$&1 (on piles), P$$2 (on springs), P$'3 (not concrete), P$`4 (on piles)";
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const) {
+      const note = translate(notChecked(names), l)!;
+      for (const name of ['P$&1 (', 'P$$2 (', "P$'3 (", 'P$`4 (']) expect(note, `${l} ${name}`).toContain(name);
+      expect(note, l).not.toContain('Footings not checked');
+    }
+  });
+
+  it('counts the bars in the plural of Russian, Ukrainian, Polish and Lithuanian (third review of the footing pull request)', () => {
+    const bars = (count: number, l: 'ru' | 'uk' | 'pl' | 'lt') => translate(`${count} bars/m · 4.48 cm²/m required`, l)!;
+    // Russian and Ukrainian: 1 and 21 take the singular, 2–4 and 22–24 the few form, 5, 11–14 and 20 the many form.
+    expect(bars(21, 'ru')).toContain('21 стержень/m');
+    expect(bars(4, 'ru')).toContain('4 стержня/m');
+    expect(bars(12, 'ru')).toContain('12 стержней/m');
+    expect(bars(21, 'uk')).toContain('21 стрижень/m');
+    expect(bars(4, 'uk')).toContain('4 стрижні/m');
+    expect(bars(11, 'uk')).toContain('11 стрижнів/m');
+    // Polish: 1 pręt, 2–4 pręty, 5–21 prętów, 22–24 pręty.
+    expect(bars(1, 'pl')).toContain('1 pręt/m');
+    expect(bars(3, 'pl')).toContain('3 pręty/m');
+    expect(bars(10, 'pl')).toContain('10 prętów/m');
+    // Lithuanian: 1 strypas, 2–9 strypai, 10–20 strypų.
+    expect(bars(1, 'lt')).toContain('1 strypas/m');
+    expect(bars(3, 'lt')).toContain('3 strypai/m');
+    expect(bars(10, 'lt')).toContain('10 strypų/m');
+  });
+
+  it('translates the reason whole when a material\'s name has a bracket or a footing\'s name has a dash (third review of the footing pull request)', () => {
+    // The engine writes "(no fck: <material's name>)": a material named "Concrete (old)" closes its bracket before the reason's own,
+    // and a footing named "A — West" reads like a title and its subtitle to the pattern that splits those.
+    const names = 'A — West (no fck: Concrete (old)), B (no fck: Beton (Fundament)) ×2, C (on piles), D (a curved strip footing)';
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const) {
+      const note = translate(notChecked(names), l)!;
+      expect(note, l).not.toBeNull();
+      expect(note, l).toContain('A — West (');
+      expect(note, l).toContain('Concrete (old))');
+      expect(note, l).toContain('Beton (Fundament))');
+      expect(note, l).not.toMatch(/no fck|on piles|curved strip|Footings not checked|A footing is checked/);
+    }
+  });
+
+  it('puts them into every language', () => {
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const) {
+      const bars = translate('10 bars · 19.6 cm² required', l);
+      expect(bars, `${l} bars`).not.toBeNull();
+      expect(bars, `${l} bars`).not.toMatch(/bars|required/);
+      expect(bars, `${l} bars`).toContain('19.6 cm²');
+      const note = translate(notChecked('Pad F1 (on piles), Pad F2 (no fck: Gravel)'), l);
+      expect(note, `${l} not checked`).not.toBeNull();
+      expect(note, `${l} not checked`).toContain('Pad F1');
+      expect(note, `${l} not checked`).toContain('Gravel');
+      expect(note, `${l} not checked`).not.toMatch(/\(on piles\)|\(no fck/);
+      expect(translate(ACI, l), `${l} ACI`).not.toBeNull();
+      expect(translate(COVERAGE, l), `${l} coverage`).not.toBeNull();
+    }
   });
 });
 
@@ -92,7 +237,7 @@ describe('the Spanish interface', () => {
 
 describe('the languages', () => {
   it('are offered each named in itself, English first', () => {
-    expect(LANGUAGES.map((l) => l.name)).toEqual(['English', 'Română', 'Español', 'Deutsch', 'Français', 'Dansk', 'Italiano', 'Polski', 'Português (Brasil)', 'Português (Portugal)', 'ພາສາລາວ', '简体中文', 'Ελληνικά', 'Svenska', 'ไทย', 'Русский', 'Українська', 'Lietuvių']);
+    expect(LANGUAGES.map((l) => l.name)).toEqual(['English', 'Română', 'Español', 'Deutsch', 'Français', 'Dansk', 'Italiano', 'Polski', 'Português (Brasil)', 'Português (Portugal)', 'ພາສາລາວ', '简体中文', 'Ελληνικά', 'Svenska', 'ไทย', 'Русский', 'Українська', 'Lietuvių', '日本語', 'עברית', 'Tiếng Việt']);
   });
 
   it('English is the interface as written', () => {
@@ -206,6 +351,8 @@ describe('the languages', () => {
     '38.2 % of 45 % · 3 cables',
     'Layer face: Insulation | Brick',
     'Global sway imperfections (EN 1993-1-1 5.3.2; the same form for concrete, EN 1992-1-1 5.2; timber by EN 1995-1-1 5.4.4): each ultimate combination solved four times, ±X and ±Y, with φ·NEd at the top and −φ·NEd at the foot of each compressed column, NEd of its first-order result; h = 6.5 m, αh = 0.785, φ up to 1/231 along X (m = 4), no column along Y. A combination\'s results are the envelope of its four.',
+    'The seismic analysis does not run in Plane (2D) mode: the frame has no Y motion, so its Y drift would pass with nothing checked. Clear Plane (2D) to run it.',
+    'Global sway imperfections (EN 1993-1-1 5.3.2; the same form for concrete, EN 1992-1-1 5.2; timber by EN 1995-1-1 5.4.4): each ultimate combination solved twice, ±X only (Plane (2D) runs no ±Y variant), with φ·NEd at the top and −φ·NEd at the foot of each compressed column, NEd of its first-order result; h = 6.5 m, αh = 0.785, φ up to 1/231 along X (m = 4). A combination\'s results are the envelope of its two.',
     'EN 1993-1-1 5.3.2(4): in 2 ultimate combinations the horizontal loads are at least 0.15 of the vertical ones along X and Y: the sway imperfections could be left out there; they are kept, on the safe side.',
     '3 members braced by their sheeting: held straight across in the sheeting\'s plane (along their section\'s width) between the members they rest on, at 5 nodes; the sheeting ties no member to another (no stressed skin). The members\' own buckling checks keep their lengths.',
     'Sheeting left without effect on Rafter 1: not straight, Rafter 2: not straight.',
@@ -230,6 +377,7 @@ describe('the languages', () => {
     '3 model health issues: click to inspect',
     '4 issues',
     'Very short wall (20 mm)',
+    'Walls on top of each other over 6.00 m',
     'Save camera bookmark 2',
     'Jump to camera bookmark 3',
     'Camera bookmark 1 saved: Alt+1 jumps back to it.',
@@ -271,6 +419,13 @@ describe('the languages', () => {
     // A wall scanned from one side only (decision 1695).
     'Scanned from one side only: the exterior face is 100 % covered, the interior face 0 %.',
     'Scanned from one side only: the -y face is 97 % covered, the +y face 3 %.',
+    // The cover design's run notes (EN 1992-1-1 4.4.1, issue #120).
+    COVER_NOTES.derived,
+    COVER_NOTES.given,
+    COVER_NOTES.derivedAggregate,
+    COVER_NOTES.givenAggregate,
+    COVER_NOTES.noOwnTable,
+    COVER_NOTES.noColumn,
   ];
   const first =(patterns: [RegExp, unknown][], s: string) => patterns.findIndex(([re]) => re.test(s));
 
@@ -283,16 +438,25 @@ describe('the languages', () => {
     }
   });
 
+  it('translates the shear note in every language, with its exact key kept', () => {
+    // The engine's exact note (no pattern): it was English in 19 locales until this entry.
+    const note = "Shear deformation neglected (Euler\u2013Bernoulli): the bars' shear areas are nought, as the analysis options say.";
+    for (const { id } of LANGUAGES.filter((l) => l.id !== 'en')) {
+      expect(translate(note, id), id).not.toBe(note);
+      expect(translate(note, id), id).not.toBeNull();
+    }
+  });
+
   // German, French, Danish, Italian, Polish, Portuguese and Lao: the same phrases and patterns as Romanian and Spanish.
-  const others: [Lang, string, Language['dict'], Language['patterns']][] = [['de', 'German', DE, DE_PATTERNS], ['fr', 'French', FR, FR_PATTERNS], ['da', 'Danish', DA, DA_PATTERNS], ['it', 'Italian', IT, IT_PATTERNS], ['pl', 'Polish', PL, PL_PATTERNS], ['pt', 'Portuguese', PT, PT_PATTERNS], ['lo', 'Lao', LO, LO_PATTERNS], ['el', 'Greek', EL, EL_PATTERNS], ['sv', 'Swedish', SV, SV_PATTERNS], ['th', 'Thai', TH, TH_PATTERNS], ['ru', 'Russian', RU, RU_PATTERNS], ['uk', 'Ukrainian', UK, UK_PATTERNS], ['lt', 'Lithuanian', LT, LT_PATTERNS], ['zh', 'Chinese', ZH, ZH_PATTERNS]];
+  const others: [Lang, string, Language['dict'], Language['patterns']][] = [['de', 'German', DE, DE_PATTERNS], ['fr', 'French', FR, FR_PATTERNS], ['da', 'Danish', DA, DA_PATTERNS], ['it', 'Italian', IT, IT_PATTERNS], ['pl', 'Polish', PL, PL_PATTERNS], ['pt', 'Portuguese', PT, PT_PATTERNS], ['lo', 'Lao', LO, LO_PATTERNS], ['el', 'Greek', EL, EL_PATTERNS], ['sv', 'Swedish', SV, SV_PATTERNS], ['th', 'Thai', TH, TH_PATTERNS], ['ru', 'Russian', RU, RU_PATTERNS], ['uk', 'Ukrainian', UK, UK_PATTERNS], ['lt', 'Lithuanian', LT, LT_PATTERNS], ['zh', 'Chinese', ZH, ZH_PATTERNS], ['ja', 'Japanese', JA, JA_PATTERNS], ['he', 'Hebrew', HE, HE_PATTERNS], ['vi', 'Vietnamese', VI, VI_PATTERNS]];
   const ends = (s: string) => s.trim().match(/[…:.?]$/)?.[0] ?? '';
   for (const [lang, name, dict, patterns] of others) {
     it(`${name} has every phrase Romanian has, and no other, each ending as the English does`, () => {
       expect(Object.keys(RO).filter((k) => !(k in dict))).toEqual([]);
       expect(Object.keys(dict).filter((k) => !(k in RO))).toEqual([]);
       expect(Object.entries(dict).filter(([, v]) => !v.trim())).toEqual([]);
-      // Chinese ends a phrase with its own marks (。：？……) and drops an abbreviation's full stop: its phrases are compared, not their endings.
-      if (lang !== 'zh') expect(Object.entries(dict).filter(([k, v]) => ends(k) && ends(k) !== ends(v)).map(([k]) => k)).toEqual([]);
+      // Chinese and Japanese end a phrase with its own marks (。：？……) and drops an abbreviation's full stop: its phrases are compared, not their endings.
+      if (lang !== 'zh' && lang !== 'ja') expect(Object.entries(dict).filter(([k, v]) => ends(k) && ends(k) !== ends(v)).map(([k]) => k)).toEqual([]);
     });
 
     it(`${name} has the same patterns, each matching the same phrases and keeping their numbers`, () => {
@@ -343,7 +507,7 @@ describe('labels the guide found in English', () => {
     'Import DXF', 'Import DXF…', 'Link IFC…', 'IFC properties', 'Placed', "by the map's coordinates", 'As a link', 'Units', 'Units:',
     'Roof window', 'Dormer', 'Side', 'Hand', 'Reassign', 'Underlay', 'Execution', 'detach', 'Planning', 'Engineering', 'Assist',
     'Buildable volume', 'Sun study', 'Send the question', 'Ask Lapin', 'Your question…', 'Ask', 'Custom', 'Ends', 'Top and bottom',
-    'Radiator', 'Wash basin', 'Layer', 'Architectural', 'Structural', 'hip', 'gable', 'shed', 'mansard', 'barrel', 'flat',
+    'Radiator', 'Wash basin', 'Layer', 'Architectural', 'Structural', 'hip', 'gable', 'halfhip', 'shed', 'mansard', 'barrel', 'flat',
     'Width: how wide one copy of the picture lies on the model', 'Height: how high one copy of the picture lies on the model',
     'Gantt', 'Critical path', 'Work calendar', 'Import MS Project…',
     'Add to task…', 'Elements without a task', 'Rule', 'Whole elements', 'Core (structure)', 'Finishes (layers but the core)', 'Add the selection', 'Rule from the selection',
@@ -416,7 +580,7 @@ describe('a word with two meanings', () => {
 describe('a view\'s level of development (decision 404)', () => {
   it('names each level and what it adds in every language, the style\'s level too', async () => {
     const { LOD_HELP, LODS } = await import('../modules/core/viewStyles');
-    for (const lang of ['ro', 'es', 'de', 'fr', 'da', 'it', 'pl', 'pt', 'lo', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt'] as Lang[]) {
+    for (const lang of ['ro', 'es', 'de', 'fr', 'da', 'it', 'pl', 'pt', 'lo', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt', 'ja', 'he', 'vi'] as Lang[]) {
       expect(translate(LOD_HELP, lang)).not.toBeNull();
       for (const [, label] of LODS) expect(translate(label, lang)).not.toBeNull();
     }
@@ -432,7 +596,7 @@ describe('the Script panel’s messages (decision 489, stage 3)', () => {
     '„walls.py” came with the project „house.lapin”.',
   ];
   it('are translated in Romanian, German and Chinese', () => {
-    for (const lang of ['ro', 'de', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt'] as Lang[]) {
+    for (const lang of ['ro', 'de', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt', 'ja', 'he', 'vi'] as Lang[]) {
       for (const s of samples) expect(translate(s, lang), `${lang}: ${s}`).not.toBeNull();
     }
     expect(translate('Done in 0.12 s: one undo step.', 'ro')).toContain('0.12');
@@ -480,12 +644,106 @@ describe('a timber-frame header fitted to its core (report #150, decision 2122)'
   it('says the fitted plies and the wide header in every language', () => {
     const fit = 'Window 1: 2 plies of 45 mm (90 mm) do not fit in the 89 mm core; laid as 1. Pick a narrower header section or fewer plies.';
     const wide = 'Window 1: the 115 mm header is wider than the 89 mm core. Pick a narrower header section.';
-    for (const lang of ['ro', 'es', 'de', 'fr', 'da', 'it', 'pl', 'pt', 'lo', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt'] as Lang[]) {
+    for (const lang of ['ro', 'es', 'de', 'fr', 'da', 'it', 'pl', 'pt', 'lo', 'zh', 'el', 'sv', 'th', 'ru', 'uk', 'lt', 'ja', 'he', 'vi'] as Lang[]) {
       expect(translate(fit, lang)).toContain('Window 1');
       expect(translate(fit, lang)).toContain('89');
       expect(translate(wide, lang)).toContain('115');
       expect(translate('Pick a preset or type any W×D mm section (e.g. 38x184 mm)', lang)).toContain('38x184');
     }
     expect(translate(fit, 'ro')).toBe('Window 1: 2 straturi de 45 mm (90 mm) nu încap în miezul de 89 mm; s-au pus 1. Alege o secțiune de buiandrug mai îngustă sau mai puține straturi.');
+  });
+});
+
+describe('the macOS menu bar\'s words (decision 3945)', () => {
+  it('are in every language, Cut, Copy and Paste with the menu meaning', () => {
+    expect(translate('Hide others', 'ro')).toBe('Ascunde celelalte');
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const)
+      for (const phrase of ['Services', 'Hide Lapin', 'Hide others', 'Quit Lapin', 'Use the macOS menu bar for the menus', "The macOS menu bar could not be set up; Lapin's menus stay in the window. You can try again in Preferences.", 'Zoom'])
+        expect(translate(phrase, l), `${l}: ${phrase}`).not.toBeNull();
+    for (const l of ['da', 'de', 'el', 'es', 'fr', 'he', 'it', 'ja', 'lo', 'lt', 'pl', 'pt', 'pt-PT', 'ro', 'ru', 'sv', 'th', 'uk', 'vi', 'zh'] as const)
+      for (const word of ['Cut', 'Copy', 'Paste']) expect(translate(word, l, 'menu'), `${l}: ${word}`).not.toBeNull();
+    expect(translate('Cut', 'ro', 'menu')).toBe('Taie');
+    expect(translate('Cut', 'ro')).toBe('Tăietură');
+  });
+});
+
+describe('the cover design\'s settings (EN 1992-1-1 4.4.1, issue #120)', () => {
+  // Cover from, Execution control and Concrete quality control are selects in the Design values of the project row (ChecksSection.tsx);
+  // the working life, aggregate and cmin,dur fields come from PROJECT_FIELDS, so a new field is read here as it is added.
+  const selects = [
+    'Cover from',
+    "Where the concrete checks take the cover to the stirrups from: the Cover field above, or EN 1992-1-1 4.4.1's cnom = cmin + Δcdev worked out from the exposure class, the strength, the bar and the working life (rounded up to 5 mm; fire resistance is not read). The run's notes give the working",
+    'Default (the Cover field)', 'The Cover field', 'The design (EN 1992-1-1 4.4.1)',
+    'Execution control',
+    'The execution control that sets the allowance for deviation Δcdev when the cover comes from the design (4.4.1.3): the recommended 10 mm normally, 5 mm in situ under a quality system that measures the cover, 0 for precast with accurate measurement where members out of tolerance are rejected; the concrete NDP profile can give other values',
+    'Default (normal control)', 'Normal control', 'In situ, cover measured', 'Precast, measured, out-of-tolerance rejected',
+    'Concrete quality control',
+    "The concrete's quality control (EN 1992-1-1 Table 4.3N): special quality control of the production takes the structural class one lower",
+    'Special control',
+  ];
+  const fields = PROJECT_FIELDS.filter((f) => ['workingLife', 'aggregate', 'coverDurability'].includes(f.key));
+
+  it('reads its fields from the project\'s own list: the working life, the aggregate and cmin,dur', () => {
+    expect(fields.map((f) => f.key)).toEqual(['workingLife', 'aggregate', 'coverDurability']);
+  });
+
+  it('puts the selects, their options and the three fields into every language', () => {
+    for (const { id } of LANGUAGES.filter((l) => l.id !== 'en')) {
+      // cmin,dur (mm) is a symbol and a unit, so its label stays as it is; its title is text.
+      const phrases = [...selects, ...fields.flatMap((f) => (f.key === 'coverDurability' ? [f.title] : [f.label, f.title]))];
+      for (const phrase of phrases) expect(translate(phrase, id), `${id}: ${phrase}`).not.toBeNull();
+    }
+  });
+
+  it('translates the run\'s notes in every language, keeping every number and the exposure and structural class', () => {
+    for (const { id } of LANGUAGES.filter((l) => l.id !== 'en')) {
+      const derived = translate(COVER_NOTES.derived, id);
+      expect(derived, `${id}: derived`).not.toBeNull();
+      // The symbols stay as they are; the exposure class, structural class, strength and every length and year are the note's own.
+      for (const kept of ['cmin,dur 25', 'XC2', 'S4', 'fck 25', '50', 'cmin,b 8', '16', 'cmin 25', 'Δcdev 10', 'cnom 35', '35'])
+        expect(derived, `${id}: ${kept}`).toContain(kept);
+      const given = translate(COVER_NOTES.given, id);
+      expect(given, `${id}: given`).not.toBeNull();
+      for (const kept of ['cmin,dur 20', 'cmin 20', 'Δcdev 5', 'cnom 25']) expect(given, `${id}: ${kept}`).toContain(kept);
+      // The aggregate's allowance is said in the language of the note, with the 5 mm it adds and the 32 mm it starts over.
+      const derivedAggregate = translate(COVER_NOTES.derivedAggregate, id);
+      expect(derivedAggregate, `${id}: derived with aggregate`).not.toBeNull();
+      expect(derivedAggregate, `${id}: derived with aggregate`).not.toBe(derived);
+      for (const kept of ['cmin,b 13', 'cmin 25', 'cnom 35']) expect(derivedAggregate, `${id}: ${kept}`).toContain(kept);
+      // 5 and 32 stand alone only in the clause, so finding them as whole numbers finds the clause.
+      for (const alone of [5, 32]) expect(derivedAggregate, `${id}: ${alone}`).toMatch(new RegExp(`(^|[^\\d.])${alone}([^\\d]|$)`));
+      const givenAggregate = translate(COVER_NOTES.givenAggregate, id);
+      expect(givenAggregate, `${id}: given with aggregate`).not.toBeNull();
+      expect(givenAggregate, `${id}: given with aggregate`).not.toBe(given);
+      for (const kept of ['cmin,b 13', 'cmin 20', 'cnom 25']) expect(givenAggregate, `${id}: ${kept}`).toContain(kept);
+      for (const alone of [32]) expect(givenAggregate, `${id}: ${alone}`).toMatch(new RegExp(`(^|[^\\d.])${alone}([^\\d]|$)`));
+      const own = translate(COVER_NOTES.noOwnTable, id);
+      expect(own, `${id}: own table`).toContain('Código Estructural, Anejo 19 (Spain)');
+      expect(own, `${id}: own table`).toContain('30');
+      expect(own, `${id}: own table`).toContain('coverDurability');
+      expect(own, `${id}: own table`).not.toBe(COVER_NOTES.noOwnTable);
+      const column = translate(COVER_NOTES.noColumn, id);
+      expect(column, `${id}: column`).toContain('XA1');
+      expect(column, `${id}: column`).toContain('30');
+      expect(column, `${id}: column`).not.toBe(COVER_NOTES.noColumn);
+    }
+  });
+
+  it('says the derived note in Romanian and German as the engineers there name the parts', () => {
+    expect(translate(COVER_NOTES.derived, 'ro')).toBe('Acoperire (EN 1992-1-1 4.4.1): cmin,dur 25 mm (Tabelul 4.4N, XC2, clasa structurală S4 din Tabelul 4.3N: fck 25 MPa, 50 ani); cmin,b 8 mm (cea mai mare dintre bara de 16 mm minus etrierul de 8 mm și diametrul propriu al etrierului); cmin 25 mm; Δcdev 10 mm; cnom 35 mm, luată ca 35 mm până la etrieri (setarea de acoperire a proiectului nu se folosește). Rezistența la foc nu se citește.');
+    expect(translate(COVER_NOTES.noColumn, 'de')).toBe('Betondeckung (EN 1992-1-1 4.4.1) nicht ermittelt: Tabelle 4.4N hat keine Spalte für XA1: cmin,dur angeben (coverDurability). Die Betondeckung des Projekts von 30 mm wird verwendet.');
+  });
+
+  it('says what the aggregate adds to cmin,b in Romanian and German', () => {
+    expect(translate(COVER_NOTES.derivedAggregate, 'ro')).toBe('Acoperire (EN 1992-1-1 4.4.1): cmin,dur 25 mm (Tabelul 4.4N, XC2, clasa structurală S4 din Tabelul 4.3N: fck 25 MPa, 50 ani); cmin,b 13 mm (cea mai mare dintre bara de 16 mm minus etrierul de 8 mm și diametrul propriu al etrierului, plus 5 mm pentru un agregat peste 32 mm); cmin 25 mm; Δcdev 10 mm; cnom 35 mm, luată ca 35 mm până la etrieri (setarea de acoperire a proiectului nu se folosește). Rezistența la foc nu se citește.');
+    expect(translate(COVER_NOTES.givenAggregate, 'de')).toContain('cmin,b 13 mm (der größere Wert aus dem Stab von 16 mm abzüglich seines Bügels von 8 mm und dem eigenen Durchmesser des Bügels, zuzüglich 5 mm für ein Größtkorn über 32 mm); cmin 20 mm');
+  });
+
+  it('says them in Romanian and Spanish as the engineers there name them', () => {
+    expect(translate('Cover from', 'ro')).toBe('Sursa acoperirii');
+    expect(translate('Special control', 'ro')).toBe('Control special');
+    expect(translate('Working life (years)', 'ro')).toBe('Durata de viață (ani)');
+    expect(translate('Cover from', 'es')).toBe('Origen del recubrimiento');
+    expect(translate('Execution control', 'es')).toBe('Control de ejecución');
   });
 });

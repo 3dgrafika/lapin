@@ -31,7 +31,8 @@ namespace Lapin.Host;
 /// <para>
 /// Stage 4: a script's tools (<c>script.run {tool, source}</c>: what the run calls, <see cref="ToolOf"/>; the kernel says
 /// back the tools a script registers, <c>lapin.ui.tool</c>), its questions to the user (<c>script.ask</c>, answered by a
-/// window with <c>script.answer</c>: <see cref="Ask"/>), trust taken back (<c>script.untrust</c>), and Mine listed with
+/// window with <c>script.answer</c>: <see cref="Ask"/>), what it shows without waiting (<c>script.show</c>, a shell followed
+/// as it is edited: <see cref="Show"/>, decision 3776), trust taken back (<c>script.untrust</c>), and Mine listed with
 /// each script's first lines and hash (its plug-in header).
 /// </para>
 /// Nothing of this runs where the edition has no <c>scripting</c> module.
@@ -110,6 +111,9 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
 
     /// <summary>What the computer's window has selected, as it last said (<c>script.selected {ids}</c>): <c>lapin.selection()</c> reads it.</summary>
     public IReadOnlyList<string> Selection => _selection;
+
+    /// <summary>The storey the window draws on now (its GlobalId, as <c>script.selected {storey}</c> says it): <c>lapinbim.easy</c> builds on it by default.</summary>
+    string? _storey;
 
     // ------------------------------------------------------------ the package and Python
 
@@ -222,7 +226,10 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
             {
                 var path = PathOf(p);
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllTextAsync(path, (string?)p["code"] ?? "", new UTF8Encoding(false));
+                // Written whole or not at all (audit E18): a full disk or a crash mid-write leaves the script as it was. A file the
+                // user may not write stays theirs (a rename would replace it): opened for writing first, so the refusal says why.
+                if (File.Exists(path)) using (File.Open(path, FileMode.Open, FileAccess.Write)) { }
+                Lapin.Platform.AtomicFile.WriteText(path, (string?)p["code"] ?? "");
                 return new JsonObject { ["name"] = Path.GetFileName(path), ["modified"] = File.GetLastWriteTimeUtc(path).ToString("O") };
             }
             case "script.delete":
@@ -234,8 +241,9 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
             case "script.reveal": return Reveal(PathOf(p), (string?)p["editor"]);
             case "script.selected":
                 _selection = (p["ids"] as JsonArray ?? []).Select(n => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null).OfType<string>().Take(100_000).ToArray();
+                _storey = p["storey"] is JsonValue sv && sv.TryGetValue<string>(out var st) && st.Length > 0 ? st : null;
                 return new JsonObject { ["count"] = _selection.Length };
-            case "script.selection": return new JsonObject { ["ids"] = new JsonArray(_selection.Select(i => (JsonNode)i).ToArray()) };
+            case "script.selection": return new JsonObject { ["ids"] = new JsonArray(_selection.Select(i => (JsonNode)i).ToArray()), ["storey"] = _storey };
             case "script.trusted": return new JsonObject { ["trusted"] = Trusted().Contains(Sha(p)) };
             case "script.trust":
             {
@@ -252,6 +260,7 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
                 return new JsonObject { ["trusted"] = false };
             }
             case "script.answer": return Answer(p);
+            case "script.show": return Show(p);
             default: throw new CommandException($"Unknown call „{method}”.");
         }
     }
@@ -292,6 +301,24 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
         // Stage 4: a script's tool (what its run calls) and where the script is (the window's key for it, said back with the tools it registers).
         var tool = console ? null : ToolOf(p["tool"] as JsonObject);
         var source = ((string?)p["source"])?.Trim() is { Length: > 0 and <= 300 } s ? s : null;
+        // A notebook's cell, or a Run all's cells (docs/plan-python-notebook-2.md §1.3): what their last runs made is replaced in the step.
+        var outputs = console || tool != null ? null : OutputsOf(p, source, code);
+        var cells = outputs != null && p["cells"] is JsonArray ? CellsOf(p) : null;
+        if (outputs != null && OutputsConflicts != null)
+        {
+            switch ((string?)p["confirm"])
+            {
+                case "keep": outputs["keep"] = true; break;
+                case "replace": break;
+                default:
+                {
+                    // Elements the cells made and someone changed since: the window asks (Replace / Keep mine / Stop) and runs again with its answer.
+                    var edited = await OutputsConflicts(outputs);
+                    if (edited.Count > 0) return new JsonObject { ["run"] = null, ["conflicts"] = edited };
+                    break;
+                }
+            }
+        }
         int id;
         await _lock.WaitAsync();
         try
@@ -306,12 +333,60 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
             id = ++_nextRun;
             _running = id;
             _stopping = false;
-            await Send(new JsonObject { ["op"] = "run", ["id"] = id, ["code"] = code, ["name"] = name, ["console"] = console, ["echo"] = echo, ["tool"] = tool?.DeepClone(), ["source"] = source });
+            await Send(new JsonObject
+            {
+                ["op"] = "run", ["id"] = id, ["code"] = code, ["name"] = name, ["console"] = console, ["echo"] = echo, ["tool"] = tool?.DeepClone(), ["source"] = source,
+                ["outputs"] = outputs?.DeepClone(), ["cells"] = cells,
+                // Where lapin.out writes by default (docs/plan-python-notebook-2.md §1.4): the result cell below the cell, or the one the window makes for it.
+                ["result"] = outputs != null && cells == null ? ResultOf(p["result"]) : null,
+            });
         }
         finally { _lock.Release(); }
         await output(new JsonObject { ["type"] = "start", ["id"] = id, ["name"] = name, ["console"] = console, ["tool"] = tool, ["source"] = source });
         return new JsonObject { ["run"] = id, ["version"] = _python?.Version.ToString() };
     }
+
+    /// <summary>
+    /// What the window's question before a cell's run asks the session (set by the hub): the elements the cells' last runs
+    /// made that were changed since (<c>scripting.cellConflicts</c>); none when nothing is set (the tests' host).
+    /// </summary>
+    public Func<JsonObject, Task<JsonArray>>? OutputsConflicts { get; set; }
+
+    /// <summary>
+    /// <c>script.run {cell, mode?} | {cells: [{id, code, mode?}]}</c> as <c>doc.begin</c>'s <c>outputs</c>: the notebook's key
+    /// (<c>source</c>; a notebook not saved anywhere is <c>new:</c>, kept for the session only), each cell's id, mode and
+    /// code's SHA-256. Null when the run is not a notebook cell's.
+    /// </summary>
+    public static JsonObject? OutputsOf(JsonObject p, string? source, string code)
+    {
+        var key = source ?? "new:";
+        if (p["cells"] is JsonArray list)
+        {
+            var cells = new JsonArray();
+            foreach (var n in list)
+            {
+                if (n is not JsonObject c || ((string?)c["id"])?.Trim() is not { Length: > 0 and <= ScriptOutputs.MaxCell } cid) throw new CommandException("Each cell of a run has its id.");
+                var cm = (string?)c["mode"] ?? "replace";
+                if (cm is not ("replace" or "append")) throw new CommandException("A cell's run replaces what it made, or appends to it.");
+                cells.Add(new JsonObject { ["id"] = cid, ["mode"] = cm, ["sha256"] = HashOf((string?)c["code"] ?? "") });
+            }
+            if (cells.Count == 0) return null;
+            if (cells.Count > ScriptOutputs.MaxCells) throw new CommandException($"A run has at most {ScriptOutputs.MaxCells} cells.");
+            return new JsonObject { ["source"] = key, ["cells"] = cells };
+        }
+        if (((string?)p["cell"])?.Trim() is not { Length: > 0 } cell) return null;
+        if (cell.Length > ScriptOutputs.MaxCell) throw new CommandException("A notebook cell's id is at most 100 characters.");
+        var mode = (string?)p["mode"] ?? "replace";
+        if (mode is not ("replace" or "append")) throw new CommandException("A cell's run replaces what it made, or appends to it.");
+        return new JsonObject { ["source"] = key, ["cells"] = new JsonArray(new JsonObject { ["id"] = cell, ["mode"] = mode, ["sha256"] = HashOf(code) }) };
+    }
+
+    /// <summary>A Run all's cells for the kernel, each its id and code, run one after the other in the one step (<c>doc.cell</c> before each).</summary>
+    static JsonArray CellsOf(JsonObject p) =>
+        new([.. (p["cells"] as JsonArray ?? []).OfType<JsonObject>().Select(c => (JsonNode)new JsonObject { ["id"] = ((string?)c["id"])?.Trim(), ["code"] = (string?)c["code"] ?? "", ["result"] = ResultOf(c["result"]) })]);
+
+    /// <summary>A cell's default result id (<c>lapin.out</c>'s target, decision 3503) when it is one: <c>[A-Za-z0-9_-]</c>, at most 100 characters.</summary>
+    static string? ResultOf(JsonNode? n) => (string?)n is { } id && NotebookResults.IsId(id) ? id : null;
 
     async Task<JsonObject> Inspect()
     {
@@ -379,6 +454,8 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
         if (Port > 0) psi.Environment["LAPIN_PORT"] = Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         else psi.Environment.Remove("LAPIN_PORT");
         psi.Environment["LAPIN_SCRIPT_KERNEL"] = "1";
+        // Never the window token (decision 4800): a script is a program, not the person at the window.
+        psi.Environment.Remove("LAPIN_WINDOW_TOKEN");
         // Its own connections show it with this (script.join): each one the script opens joins its run's step, nobody else's does.
         psi.Environment["LAPIN_SCRIPT_TOKEN"] = NewKernelToken();
         if (userDir != null) psi.Environment["LAPIN_USER_DIR"] = userDir;
@@ -626,6 +703,32 @@ public sealed class ScriptHost(bool enabled, string? userDir, Func<JsonObject, T
         if (((string?)p["ok"])?.Trim() is { Length: > 0 } ok) e["ok"] = ok[..Math.Min(ok.Length, 40)];
         _ = output(e);
         return q.Answer.Task;
+    }
+
+    /// <summary>What <c>script.show</c> shows in the window: a shell (<c>Shell.show()</c>, decision 3776).</summary>
+    public static readonly HashSet<string> ShowKinds = ["shell"];
+
+    /// <summary>The shell's steps a script may show (its stack's views; Adjust and Build are actions).</summary>
+    public static readonly HashSet<string> ShellSteps = ["body", "knives", "rooms", "roles", "style", "roof"];
+
+    /// <summary>
+    /// <c>script.show {what: "shell", id, step?, storey?}</c> (<c>Shell.show()</c>, decision 3776): sent to this computer's windows as
+    /// a <c>script.output</c> event <c>{type: "show", …}</c>, answered at once (the script goes on; nothing waits for the user). The
+    /// window opens the shell's edit mode on that step and storey and follows the shell's stored spec while the script edits it.
+    /// </summary>
+    JsonObject Show(JsonObject p)
+    {
+        if ((string?)p["what"] is not { } what || !ShowKinds.Contains(what)) throw new CommandException("The window shows a shell (what: \"shell\").");
+        var id = p["id"] is JsonValue iv && iv.TryGetValue<string>(out var i) && i.Trim() is { Length: > 0 and <= 200 } ti ? ti : throw new CommandException("Which shell?");
+        var e = new JsonObject { ["type"] = "show", ["what"] = what, ["id"] = id };
+        if (p["step"] is JsonValue sv && sv.TryGetValue<string>(out var step))
+        {
+            if (!ShellSteps.Contains(step)) throw new CommandException($"A shell shows no step „{step}”: {string.Join(", ", ShellSteps)}.");
+            e["step"] = step;
+        }
+        if (p["storey"] is JsonValue st && st.TryGetValue<string>(out var storey) && storey.Trim() is { Length: > 0 and <= 200 } ts) e["storey"] = ts;
+        _ = output(e);
+        return new JsonObject { ["shown"] = true };
     }
 
     /// <summary><c>script.answer {ask, values? | cancel}</c>: the first window's answer ends the question; the others close theirs.</summary>

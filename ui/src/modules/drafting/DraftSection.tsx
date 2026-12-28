@@ -26,14 +26,16 @@ import { useLineTypes } from '../core/lineTypes/lineTypes';
 import { lineTypeNames, withCurrent } from '../core/lineTypes/lineTypeModel';
 import { ptStrict } from '../../platform/vec';
 import { TagFields } from './tag';
+import { tp } from '../../viewport/cad/prompts';
 import { selectionWith } from '../../shell/params';
 import { CloudFields, KeyFields } from './sheetAnnotations';
 import { EXT_SUPPRESS, EXT_SUPPRESS_LABELS, extSuppressAttr } from '../core/dimensionLines';
 import { PatternOptions, UNITS_LABEL, effectiveUnits, scaleLabel, type HatchUnits, type PatternInfo } from '../core/hatchUnits';
-import { infillArgs, openFillArea, takesFill, type HatchField } from './draftHatch';
+import { closesShape, infillArgs, openFillArea, takesFill, type HatchField } from './draftHatch';
+import { FRAME_WORDS, type WipeoutFrame } from '../../viewport/cad/wipeout';
 import { edgeStep, hiddenEdgesOf, toggledEdges } from './draftEdges';
 import { DEFAULT_AREA_WORDS, defaultLengthWords, measuresArgs, measuresOf, toggledSide, writesAny, type Measures } from './draftMeasures';
-import { TEXT_ALIGNS, TEXT_ALIGN_LABELS, TEXT_ANCHORS, TEXT_ANCHOR_LABELS, TEXT_FORMATS, alignAttr, alignOf, anchorAttrs, anchorOf, formatToggle, styleOptions, type StyleEntry } from './textProps';
+import { LEADER_ENDS, LEADER_END_LABELS, TEXT_ALIGNS, TEXT_ALIGN_LABELS, TEXT_ANCHORS, TEXT_ANCHOR_LABELS, TEXT_FORMATS, alignAttr, hasLeader, leaderEndAttr, alignOf, anchorAttrs, anchorOf, formatToggle, styleOptions, type StyleEntry } from './textProps';
 
 /**
  * Who a style change goes to (a forum user's report, topic #29: a change with several selected reached only one): every
@@ -202,6 +204,33 @@ function ShapeFields({ node, shape }: { node: NodeDto; shape: Shape }) {
 }
 
 /**
+ * A wipeout's fields (in-app report #310): Wipeout (unticked: the fill it had before comes back), its frame (by the project's
+ * WIPEOUTFRAME, or Always on: shown and printed whatever that says), and WIPEOUTFRAME itself, for every wipeout of the project.
+ */
+function WipeoutFields({ node, infill }: { node: NodeDto; infill: Record<string, unknown> }) {
+  const ids = selectionWith(node, (n) => n.type === 'IfcAnnotation' && n.props.predefinedType === 'DRAFT' && (n.props.infill as Record<string, unknown> | undefined)?.wipeout === true);
+  const [global, setGlobal] = useState<WipeoutFrame | null>(null);
+  const version = useSession((s) => s.version);
+  useEffect(() => { void query<{ value?: number }>('drafting.wipeoutFrame').then((r) => setGlobal(r?.value === 0 || r?.value === 1 || r?.value === 2 ? r.value : null)); }, [version]);
+  const always = infill.frame === 'on';
+  return (
+    <>
+      <dt title="The shape masks what lies under it with the paper colour (the view's background, the sheet's paper); DXF writes a WIPEOUT">Wipeout</dt>
+      <dd><input type="checkbox" data-field="draft-wipeout" checked onChange={() => void execute('drafting.updateDraft', { ids, infill: { wipeout: false } })} /></dd>
+      <dt title="By global: as WIPEOUTFRAME says. Always on: the frame shows and prints whatever WIPEOUTFRAME says">Frame</dt>
+      <dd><select data-field="draft-wipeout-frame" value={always ? 'on' : 'global'} onChange={(e) => void execute('drafting.updateDraft', { ids, infill: { frame: e.target.value === 'on' ? 'on' : null } })}>
+        <option value="global">By global</option>
+        <option value="on">Always on</option>
+      </select></dd>
+      <dt title="Every wipeout's frame in the project: Off (hidden, not printed; shown while selected), On (shown and printed), Display only (shown, not printed)">WIPEOUTFRAME</dt>
+      <dd><select data-field="draft-wipeoutframe" value={global ?? 1} onChange={(e) => void execute('drafting.setWipeoutFrame', { value: Number(e.target.value) })}>
+        {([0, 1, 2] as const).map((v) => <option key={v} value={v}>{FRAME_WORDS[v]}</option>)}
+      </select></dd>
+    </>
+  );
+}
+
+/**
  * A drafted hatch: its pattern, its size (on paper, the same at every scale, or real, following the view's scale: report #157;
  * changed, the engine turns the scale by the view's so it looks as it did), scale and angle, and where its pattern starts
  * (the origin; empty: the view's).
@@ -243,7 +272,7 @@ function HatchFields({ node, hatch, field = 'hatch' }: { node: NodeDto; hatch: R
         {bg ? (
           <>
             <ColourField value={bg} onChange={(v) => set({ background: v })} />
-            <button type="button" className="icon mini" title={pattern.toUpperCase() === 'SOLID' ? "The line's colour" : 'Transparent background'} onClick={() => set({ background: null })}><X size={10} /></button>
+            <button type="button" className="icon mini" title={pattern.toUpperCase() === 'SOLID' ? "The line's colour" : 'Transparent background'} aria-label={pattern.toUpperCase() === 'SOLID' ? "The line's colour" : 'Transparent background'} onClick={() => set({ background: null })}><X size={10} /></button>
           </>
         ) : pattern.toUpperCase() === 'SOLID' ? (
           <button type="button" className="btn small" onClick={() => set({ background: '#ffffff' })}>Own colour</button>
@@ -342,14 +371,17 @@ function Drafted({ node }: { node: NodeDto }) {
       {/* A closed shape may be drawn as a revision cloud (decision 620). */}
       {!hatch && shape && (shape.type === 'circle' || (shape.type === 'polyline' && shape.closed)) && <CloudFields node={node} ids={drafted(node)} />}
       {/* A closed shape's own fill or hatch (in-app report #216, decision 1054): one object with its outline. */}
-      {!hatch && shape && takesFill(node.props.shape as Record<string, unknown>) && (infill
+      {/* A wipeout (in-app report #310): the paper's colour over what is under it, its frame by WIPEOUTFRAME or always on. */}
+      {!hatch && shape && infill?.wipeout === true && <WipeoutFields node={node} infill={infill} />}
+      {!hatch && shape && infill?.wipeout !== true && takesFill(node.props.shape as Record<string, unknown>) && (infill
         ? <><dt title="The shape's own fill or hatch: it moves and reshapes with the outline; DXF writes a polyline and a HATCH">Fill</dt><dd className="muted small">{shape.type === 'polyline' && !shape.closed ? 'closed back to its start' : 'with its outline'}</dd><HatchFields node={node} hatch={infill} field="infill" />
           {openFillArea(node.props.shape as Record<string, unknown>) != null && <Row label="Fill area" value={m2(openFillArea(node.props.shape as Record<string, unknown>)!)} />}</>
         : <><dt title="Fill the shape with a colour or a hatch pattern, kept with its outline as one object">Fill</dt>
-          <dd><select data-field="draft-infill" value="" onChange={(e) => { if (e.target.value) void execute('drafting.updateDraft', infillArgs(filled(node, true), e.target.value)); }}>
+          <dd><select data-field="draft-infill" value="" onChange={(e) => { if (e.target.value) void execute('drafting.updateDraft', e.target.value === 'WIPEOUT' ? { ids: filled(node, true), infill: { wipeout: true } } : infillArgs(filled(node, true), e.target.value)); }}>
             <option value="">none</option>
             <option value="SOLID">solid</option>
             <option value="LINES45">hatch</option>
+            {closesShape(node.props.shape as Record<string, unknown>) && <option value="WIPEOUT">wipeout</option>}
           </select></dd></>)}
       {/* A polyline's sides hidden one by one (in-app report #226, decision 1124); its fill stays whole. */}
       {!hatch && shape?.type === 'polyline' && <EdgeFields node={node} sides={shape.closed ? shape.pts.length : shape.pts.length - 1} />}
@@ -390,6 +422,7 @@ function TextFields({ node }: { node: NodeDto }) {
   const [body, setBody] = useState(text);
   useEffect(() => setBody(text), [text]);
   const styles = useStyleBook();
+  const modelScale = typeof node.props.modelScale === 'number' && node.props.modelScale > 0 ? node.props.modelScale : null;
   return (
     <dl className="fields">
       <dt>Text</dt>
@@ -423,6 +456,16 @@ function TextFields({ node }: { node: NodeDto }) {
       <dt title="On the paper; empty: the text style's">Text height</dt>
       <dd><NumberField value={typeof node.props.textHeight === 'number' ? node.props.textHeight : null} blank placeholder="by style" suffix="mm" min={0.5} max={50}
         onCommit={(h) => set({ textHeight: h })} /></dd>
+      {/* On the paper (annotative: the same printed height at any scale) or in the model (in-app report #377). */}
+      <dt title="On the paper (annotative), a text keeps its printed height whatever the view's scale; in the model, it grows and shrinks with the drawing, as at the scale it was set at">Size</dt>
+      <dd className="row">
+        <select className="cell" data-field="text-size" value={modelScale ? 'model' : 'paper'}
+          onChange={(e) => void execute('drafting.setTextSize', { ids: alike(node), size: e.target.value })}>
+          <option value="paper">on the paper (annotative)</option>
+          <option value="model">in the model</option>
+        </select>
+        {modelScale && <span className="muted small" data-field="text-size-scale">{tp('as at 1:{0}', String(modelScale))}</span>}
+      </dd>
       <dt>Angle</dt><dd><Num value={typeof node.props.angle === 'number' ? node.props.angle : 0} onCommit={(a) => set({ angle: a })} suffix="°" /></dd>
       <dt title="Wrap lines at this width; empty: no wrapping">Width</dt><dd data-field="text-width"><LengthCell metres={typeof node.props.width === 'number' ? node.props.width : null} placeholder="auto" onCommit={(w) => set({ width: w && w > 0 ? w : null })} /></dd>
       {/* Its box's frame and background mask (GitHub issue 95), with the margin round its lines. */}
@@ -442,7 +485,7 @@ function TextFields({ node }: { node: NodeDto }) {
         {typeof node.props.background === 'string' && node.props.background ? (
           <>
             <ColourField value={node.props.background} onChange={(v) => set({ background: v })} />
-            <button type="button" className="icon mini" title="Transparent background" onClick={() => set({ background: null })}><X size={10} /></button>
+            <button type="button" className="icon mini" title="Transparent background" aria-label="Transparent background" onClick={() => set({ background: null })}><X size={10} /></button>
           </>
         ) : <button type="button" className="btn small" data-testid="text-mask" onClick={() => set({ background: '#ffffff' })}>Mask</button>}
       </dd>
@@ -453,8 +496,15 @@ function TextFields({ node }: { node: NodeDto }) {
       )}
       {at && <Point label="Position" p={at} />}
       {/* A leader note's arrow (decision 620): taken off, the text stays. */}
-      {Array.isArray(node.props.leader) && node.props.leader.length > 0 && (
-        <><dt>Leader</dt><dd><button type="button" className="link" data-testid="text-leader-remove" onClick={() => void execute('element.update', { ids: [node.id], attrs: { leader: null } })}>remove</button></dd></>
+      {hasLeader(node.props) && (
+        <><dt>Leader</dt><dd><button type="button" className="link" data-testid="text-leader-remove" onClick={() => void execute('element.update', { ids: [node.id], attrs: { leader: null } })}>remove</button></dd>
+        {/* How it ends (forum topic 560, decision 3870): its own over its text style's; empty, as the style says. */}
+        <dt title="How the leader ends at the point it shows; empty: as its text style says (Manage → Drafting standards → Text)">Leader end</dt>
+        <dd><select className="cell" data-field="leaderEnd" value={leaderEndAttr(String(node.props.leaderEnd ?? '')) ?? ''}
+          onChange={(e) => void execute('element.update', { ids: selectionWith(node, (n) => n.type === 'IfcAnnotation' && hasLeader(n.props)), attrs: { leaderEnd: leaderEndAttr(e.target.value) } })}>
+          <option value="">as the style</option>
+          {LEADER_ENDS.map((x) => <option key={x} value={x}>{LEADER_END_LABELS[x]}</option>)}
+        </select></dd></>
       )}
     </dl>
   );

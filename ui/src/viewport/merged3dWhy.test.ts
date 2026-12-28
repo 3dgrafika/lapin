@@ -37,6 +37,9 @@ describe('why an element draws alone', () => {
     expect(why(lit)).toBe('lit');
     const hooked = element('d', 0); hooked.children[0].onBeforeRender = () => undefined;
     expect(why(hooked)).toBe('hook');
+    // A billboard (in-app idea #312) turns to the camera as it draws: its own reason, not a bare hook.
+    const card = element('d2', 0); card.children[0].userData.billboard = 'upright'; card.children[0].onBeforeRender = () => undefined;
+    expect(why(card)).toBe('billboard');
     const points = element('e', 0); points.add(new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial()));
     expect(why(points)).toBe('points');
     const multi = element('f', 0); (multi.children[0] as THREE.Mesh).material = [new THREE.MeshBasicMaterial(), new THREE.MeshBasicMaterial()];
@@ -106,5 +109,37 @@ describe('what the occlusion leaves out', () => {
     // The hidden element's own lines are not touched (they are not drawn anyway).
     expect(off.children[1].visible).toBe(true);
     expect(shown.children[0].visible).toBe(true);
+  });
+});
+
+describe('the occlusion\'s normals draw the instanced draws last (orbiting, step 4)', () => {
+  it('gives the groups of instances a later order for the pass, and puts the orders back after it', async () => {
+    const { INSTANCED_AO_ORDER, restoreOrder } = await import('./render3d');
+    const scene = new THREE.Scene();
+    const plain = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+    const batch = new THREE.Group();
+    batch.userData.instances = true;
+    const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 2);
+    batch.add(inst);
+    const hiddenBatch = new THREE.Group();
+    hiddenBatch.userData.instances = true;
+    hiddenBatch.visible = false;
+    scene.add(plain, batch, hiddenBatch);
+    const hidden: THREE.Object3D[] = [];
+    const ordered: [THREE.Object3D, number][] = [];
+    hideFromOcclusion(scene, hidden, ordered);
+    expect(batch.renderOrder).toBe(INSTANCED_AO_ORDER);
+    expect(hiddenBatch.renderOrder).toBe(0);
+    // As three gives each draw its group order (the nearest group's render order) and sorts by it first: the plain draws first,
+    // the instanced ones after (one program change for the pass's one material).
+    const items: { object: THREE.Object3D; groupOrder: number }[] = [];
+    const walk = (o: THREE.Object3D, go: number) => { if (!o.visible) return; const g = (o as THREE.Group).isGroup ? o.renderOrder : go; if ((o as THREE.Mesh).isMesh) items.push({ object: o, groupOrder: g }); for (const c of o.children) walk(c, g); };
+    scene.add(plain); // added last: drawn after the instances but for the order
+    walk(scene, 0);
+    items.sort((a, b) => a.groupOrder - b.groupOrder);
+    expect(items.map((x) => x.object)).toEqual([plain, inst]);
+    restoreOrder(ordered);
+    expect(batch.renderOrder).toBe(0);
+    expect(ordered.length).toBe(0);
   });
 });

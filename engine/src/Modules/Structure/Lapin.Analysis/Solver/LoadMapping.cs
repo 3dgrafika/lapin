@@ -59,6 +59,8 @@ public sealed partial class StructuralProblem
     public required Dictionary<AFrame, EndReleases> Releases { get; init; }
     /// <summary>The members working axially only (rods, ties: <see cref="FrameReleases.Axial"/>), by element id: their weight goes to their ends.</summary>
     public HashSet<string> Axial { get; init; } = [];
+    /// <summary>The solver's nodes of the walls not analysed as shells (S1: held in translation as a line support), whose own weight goes straight to what holds them, outside the loads; the mesh nodes the line support holds along the wall's edges join them when the shells are meshed.</summary>
+    public HashSet<int> LineWallNodes { get; init; } = [];
 
     sealed class Piece
     {
@@ -144,7 +146,7 @@ public sealed partial class StructuralProblem
         // What the analytical model says of the walls it took or left (§11.10: those that say nothing of their load).
         var notes = new List<string>(am.Notes);
         var settings = AnalysisSettings.Of(m);
-        var p = new FrameProblem();
+        var p = new FrameProblem { PlaneMode = settings.PlaneMode };
         var nodeIndex = new Dictionary<ANode, int>();
         var materials = new Dictionary<string, StructuralMaterial?>();
         StructuralMaterial? MaterialOf(string? id)
@@ -196,6 +198,12 @@ public sealed partial class StructuralProblem
                 linked++;
                 continue;
             }
+            // Plane (2D) holds uy, rx and rz: a bar whose ends differ in y is outside the x–z plane and would be analysed wrongly.
+            if (settings.PlaneMode && Math.Abs(pj.Y - pi.Y) > ZeroLength)
+            {
+                refused.Add(new(f, "plane (2D) takes bars in the vertical x–z plane only, so its two ends must be at the same y"));
+                continue;
+            }
             var u = (pj - pi).Normalized();
             var rotation = f.RotationDeg;
             if (props is { Geometric: not null } && Math.Abs(props.PrincipalDeg) > 1e-9)
@@ -208,6 +216,8 @@ public sealed partial class StructuralProblem
             var centroid = AnalyticalModel.CentroidOffset(f, props);
             if (centroid.Length > 1e-9) offCentre++;
             if (props.Av2 is not { } av2 || props.Av3 is not { } av3) { (av2, av3) = (0, 0); noShear.Add(f.Source.Section.Name); }
+            // Neglect shear deformation (LAPI-129): the shear areas are nought, so the bar is Euler–Bernoulli.
+            if (settings.NeglectShear) (av2, av3) = (0, 0);
             var rel = releases.GetValueOrDefault(f);
             // Releases that leave it a mechanism (an axial or shear release at both ends): refused by name, not a singular solve.
             if (rel?.Unstable is { } loose) { refused.Add(new(f, loose)); continue; }
@@ -234,6 +244,8 @@ public sealed partial class StructuralProblem
             notes.Add($"Bars of „{name}” (no class named): indicative Ecm of C25/30 = {(ie / 1e9).ToString("0.#", CultureInfo.InvariantCulture)} GPa, " +
                 $"ν = {inu.ToString("0.###", CultureInfo.InvariantCulture)}; name its class or give its fck in Manage → Materials → Data.");
         if (timberG.Count > 0) notes.Add($"Timber ({string.Join(", ", timberG)}): G = E0,mean / 16, as EN 338's tables give it (no Poisson ratio for an orthotropic material).");
+        if (settings.PlaneMode) notes.Add("Plane (2D) analysis: every node holds uy, rx and rz, so the bars work in the vertical x–z plane only; out-of-plane loads are not carried." + (shellOf.Count > 0 ? " A wall in the x–z plane loses its out-of-plane bending, and a horizontal slab keeps only part of its bending, with rx held." : ""));
+        if (settings.NeglectShear) notes.Add("Shear deformation neglected (Euler–Bernoulli): the bars' shear areas are nought, as the analysis options say.");
         if (linked > 0) notes.Add($"{linked} bar piece{(linked == 1 ? " has" : "s have")} {(linked == 1 ? "its" : "their")} two ends at one point (a bar meeting a node on its axis and an eccentric node beside it): joined by a rigid link instead.");
         if (armed > 0) notes.Add($"{armed} beam piece{(armed == 1 ? "" : "s")} under a slab analysed as a shell: on the slab's nodes, {(armed == 1 ? "its" : "their")} own axis below by rigid arms (the slab and the beam work as a T).");
         if (offCentre > 0) notes.Add($"{offCentre} bar{(offCentre == 1 ? "" : "s")} of an unsymmetric section (a T, a channel, an angle): {(offCentre == 1 ? "its" : "their")} axis through the centroid, joined to the box centre's nodes by rigid arms.");
@@ -243,7 +255,7 @@ public sealed partial class StructuralProblem
         var sp = new StructuralProblem
         {
             Problem = p, Model = am, Frames = frames, NodeIndex = nodeIndex, Refused = refused, Cases = [], Notes = notes, Releases = releases,
-            Axial = FrameReleases.AxialMembers(am, m), Settings = settings,
+            Axial = FrameReleases.AxialMembers(am, m), Settings = settings, LineWallNodes = wallNodes.Select(n => nodeIndex[n]).ToHashSet(),
         };
         if (sp.Axial.Count > 0)
             notes.Add($"{sp.Axial.Count} rod{(sp.Axial.Count == 1 ? " or tie works" : "s or ties work")} axially: pinned at {(sp.Axial.Count == 1 ? "its" : "their")} own ends, {(sp.Axial.Count == 1 ? "its" : "their")} weight carried to them (no bending under it); analysisAxial on an element changes it.");
@@ -251,6 +263,7 @@ public sealed partial class StructuralProblem
         for (var k = 0; k < p.Elements.Count; k++) sp.PieceMap.Add([new MemberPiece(k, 0, double.NaN)]);
         if (refused.Count > 0) return sp;
         sp.MeshShells(shellOf, MaterialOf);
+        sp.HoldFloatingFeet(id => SupportSettings.Of(m.Get(id)) is { Winkler: not null });
         sp.MapLoads(m, rep, densities, selfWeight);
         sp.SplitBars();
         sp.SupportSprings(m);
@@ -280,12 +293,53 @@ public sealed partial class StructuralProblem
 
         var actions = AnalysisModule.Actions(m, rep);
         var selfCase = rep.SelfWeightCase;
+        var zoneByLoad = rep.UserLoads.Where(l => l.Zone != null).ToDictionary(l => l.Entity.Id, l => l.Zone!);
         foreach (var c in rep.Cases)
         {
-            var mc = new MappedCase(new CaseLoads(c.Id)) { Snow = c.ActionSource == "SNOW_S" || c.Category == Categories.Snow };
-            Cases.Add(mc);
-            if (c.Id == selfCase?.Id)
+            var zones = rep.Zones(c);
+            // A zoned case's sub-cases: the case itself (its whole-case loads, the self weight) and one per zone; else the case alone.
+            var subs = new Dictionary<string, MappedCase>();
+            MappedCase Sub(string subId)
             {
+                if (subs.TryGetValue(subId, out var had)) return had;
+                var made = new MappedCase(new CaseLoads(subId)) { Snow = c.ActionSource == "SNOW_S" || c.Category == Categories.Snow };
+                subs[subId] = made;
+                Cases.Add(made);
+                return made;
+            }
+            MappedCase For(string? zone) => zones.Count == 0 ? Sub(c.Id) : Sub(zone == null ? c.Id : SubCases.Of(c.Id, zone));
+            var own = actions.Where(a => a.CaseId == c.Id).ToList();
+            // A variable case with a moving point load: one sub-case per listed position (caseId:@1, …), each the whole case with
+            // the moving load at that position; the positions are one action's alternatives, never summed.
+            var moving = c.Variable ? own.FirstOrDefault(a => a.Moving && a.Positions.Count > 0) : null;
+            List<MappedCase> targets = moving == null ? [Sub(c.Id)] : moving.Positions.Select((_, i) => Sub(SubCases.OfPosition(c.Id, i))).ToList();
+            if (c.Id == selfCase?.Id)
+                foreach (var mc in targets)
+                    SelfWeightInto(mc);
+            if (moving != null)
+            {
+                for (var i = 0; i < targets.Count; i++)
+                    foreach (var a in own)
+                        Map(targets[i], ReferenceEquals(a, moving) ? a with { Points = [moving.Positions[i]] } : a);
+                continue;
+            }
+            foreach (var a in own)
+                Map(For(a.Derived ? null : zoneByLoad.GetValueOrDefault(a.Id)), a);
+        }
+
+        void Map(MappedCase target, StructuralActionData a)
+        {
+            var source = a.Derived ? a.SourceId ?? a.Id : a.Id;
+            switch (a.Kind)
+            {
+                case "planar" when a.Points.Count >= 3: Planar(target, a, source); break;
+                case "curve" when a.Points.Count >= 2: Curve(target, a, source); break;
+                case "point": PointLoad(target, a, source); break;
+            }
+        }
+
+        void SelfWeightInto(MappedCase mc)
+        {
                 var down = new Vec3(0, 0, -1);
                 var rods = new Dictionary<string, double>();
                 foreach (var (k, q) in selfWeight)
@@ -320,17 +374,6 @@ public sealed partial class StructuralProblem
                         if (_faces.TryGetValue(w, out var faces)) { foreach (var face in faces) mc.Loads.Surface.Add((face.Shell, down * q)); continue; }
                         mc.WallsOwn += VecMath.NewellNormal(w.Nodes.Select(n => n.At).ToList()).Length * q;
                     }
-            }
-            foreach (var a in actions.Where(a => a.CaseId == c.Id))
-            {
-                var source = a.Derived ? a.SourceId ?? a.Id : a.Id;
-                switch (a.Kind)
-                {
-                    case "planar" when a.Points.Count >= 3: Planar(mc, a, source); break;
-                    case "curve" when a.Points.Count >= 2: Curve(mc, a, source); break;
-                    case "point": PointLoad(mc, a, source); break;
-                }
-            }
         }
     }
 

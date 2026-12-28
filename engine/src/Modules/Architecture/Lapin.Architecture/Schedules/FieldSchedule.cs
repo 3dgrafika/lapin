@@ -11,9 +11,9 @@ namespace Lapin.Architecture.Schedules;
 /// its unit and decimals; or, in place of the decimals, a number format of its own (<c>0.##</c>: at most two, as some of Lapin's
 /// tables write them; audit S1). <paramref name="Level"/>: its numbers are levels (model z), written as the drawings write them
 /// (decision 867): <c>project</c> (the project's datum), <c>relative</c> (to ±0.00), <c>absolute</c> (altitudes) or <c>both</c>;
-/// none, a number as before.
+/// none, a number as before. <paramref name="Merge"/>: its repeated values merge (forum topic 121, <see cref="ScheduleMerge"/>).
 /// </summary>
-public sealed record FieldColumn(string? Field, string? Formula, string? Heading, string? Aggregate, string? Unit, int? Decimals, string? Format = null, string? Level = null)
+public sealed record FieldColumn(string? Field, string? Formula, string? Heading, string? Aggregate, string? Unit, int? Decimals, string? Format = null, string? Level = null, bool Merge = false)
 {
     /// <summary>The level formats a column takes.</summary>
     public static readonly string[] Levels = [LevelDatum.Project, .. LevelDatum.Modes];
@@ -34,6 +34,7 @@ public sealed record FieldColumn(string? Field, string? Formula, string? Heading
         if (Decimals != null) o["decimals"] = Decimals;
         if (Format != null) o["format"] = Format;
         if (Level != null) o["level"] = Level;
+        if (Merge) o["merge"] = true;
         return o;
     }
 }
@@ -51,11 +52,16 @@ public sealed record FieldSort(string Field, bool Desc = false)
 /// <paramref name="GroupColumns"/>, whether the grouping fields are shown first (false: only the columns, a group's value in a
 /// column with <c>first</c>); <paramref name="Sort"/>, the fields the rows are put in order by (none: by their cells, left to
 /// right), equal ones in the model's order; <paramref name="Subtotals"/>, a totals line per value of these fields after the
-/// rows; <paramref name="TotalsAlways"/>, the totals line under a single row too (<c>"totals": "always"</c>).
+/// rows (or, with <paramref name="SubtotalsUnder"/>, each one under the rows of its value: a footer for each group, forum topic 121); <paramref name="TotalsAlways"/>, the totals line under a single row too (<c>"totals": "always"</c>);
+/// <paramref name="MergeGroups"/>, the grouping fields' columns merge their repeated values (forum topic 121).
 /// </summary>
 public sealed record FieldScheduleOptions(ElementFilter? Filter, IReadOnlyList<string> GroupBy, IReadOnlyList<FieldColumn> Columns, bool Totals = true, bool Count = true,
-    string? Source = null, bool GroupColumns = true, IReadOnlyList<FieldSort>? Sort = null, IReadOnlyList<string>? Subtotals = null, bool TotalsAlways = false)
+    string? Source = null, bool GroupColumns = true, IReadOnlyList<FieldSort>? Sort = null, IReadOnlyList<string>? Subtotals = null, bool TotalsAlways = false, bool MergeGroups = false,
+    bool Links = false, bool SubtotalsUnder = false)
 {
+    /// <summary>The field a linked element's row names its link by (its name); empty on the project's own rows.</summary>
+    public const string LinkField = "link";
+
     public const string Key = "fields";
     public const int MaxColumns = 64, MaxGroups = 8;
 
@@ -85,7 +91,7 @@ public sealed record FieldScheduleOptions(ElementFilter? Filter, IReadOnlyList<s
         if (field == null && formula == null) return null;
         var aggregate = Text(o["aggregate"]) is { } ag ? FieldColumn.Aggregates.FirstOrDefault(x => string.Equals(x, ag, StringComparison.OrdinalIgnoreCase)) : null;
         return new(field, formula, Text(o["heading"]), aggregate, Text(o["unit"]), Int(o["decimals"]), Text(o["format"]) is { } fmt && IsFormat(fmt) ? fmt : null,
-            Text(o["level"]) is { } lv && FieldColumn.Levels.Contains(lv) ? lv : null);
+            Text(o["level"]) is { } lv && FieldColumn.Levels.Contains(lv) ? lv : null, Flag(o["merge"], false));
     }
 
     /// <summary>Whether a column's format is a plain number format: zeros, hashes, one point, a thousands comma (nothing else is taken).</summary>
@@ -107,7 +113,7 @@ public sealed record FieldScheduleOptions(ElementFilter? Filter, IReadOnlyList<s
         var subtotals = Fields(o["subtotals"]);
         var always = Text(o["totals"]) is { } t && t.Equals("always", StringComparison.OrdinalIgnoreCase);
         return new(ElementFilter.Read(o["filter"]), groups, columns.Count > 0 ? columns : DefaultColumns, always || Flag(o["totals"], true), Flag(o["count"], true),
-            Text(o["source"]), Flag(o["groupColumns"], true), sort.Count > 0 ? sort : null, subtotals.Count > 0 ? subtotals : null, always);
+            Text(o["source"]), Flag(o["groupColumns"], true), sort.Count > 0 ? sort : null, subtotals.Count > 0 ? subtotals : null, always, Flag(o["mergeGroups"], false), Flag(o["links"], false), Flag(o["subtotalsUnder"], false));
     }
 
     /// <summary>The options as a command gives them, checked: each column a field or a formula that reads, an aggregate Lapin knows.</summary>
@@ -126,6 +132,7 @@ public sealed record FieldScheduleOptions(ElementFilter? Filter, IReadOnlyList<s
         if (o["totals"] is JsonValue tv && !tv.TryGetValue<bool>(out _) && !string.Equals(Text(tv), "always", StringComparison.OrdinalIgnoreCase))
             throw new CommandException("totals is true, false or \"always\".");
         if (o["source"] is not null && Text(o["source"]) == null) throw new CommandException("source names the parts a schedule lists (timber, plants…).");
+        if (o["links"] is not null and not JsonValue || o["links"] is JsonValue lk && !lk.TryGetValue<bool>(out _)) throw new CommandException("links is true or false: whether the schedule lists the elements of links held apart.");
         var columns = o["columns"] as JsonArray ?? [];
         if (o["columns"] is not null and not JsonArray) throw new CommandException("columns is a list: [{field | formula, heading, aggregate, unit, decimals}].");
         if (columns.Count > MaxColumns) throw new CommandException($"A schedule has at most {MaxColumns} columns.");
@@ -155,11 +162,14 @@ public sealed record FieldScheduleOptions(ElementFilter? Filter, IReadOnlyList<s
         if (GroupBy.Count > 0) o["groupBy"] = new JsonArray([.. GroupBy.Select(x => (JsonNode)x)]);
         o["columns"] = new JsonArray([.. Columns.Select(c => (JsonNode)c.ToJson())]);
         if (!GroupColumns) o["groupColumns"] = false;
+        if (Links) o["links"] = true;
         if (SortBy.Count > 0) o["sort"] = new JsonArray([.. SortBy.Select(x => x.ToJson())]);
         if (SubtotalsBy.Count > 0) o["subtotals"] = new JsonArray([.. SubtotalsBy.Select(x => (JsonNode)x)]);
         if (TotalsAlways) o["totals"] = "always";
         else if (!Totals) o["totals"] = false;
+        if (SubtotalsUnder && SubtotalsBy.Count > 0) o["subtotalsUnder"] = true;
         if (!Count) o["count"] = false;
+        if (MergeGroups && GroupBy.Count > 0) o["mergeGroups"] = true;
         return o;
     }
 }
@@ -228,10 +238,12 @@ public sealed class FieldSchedule : IScheduleSource
     /// What the schedule's rows are read from: each element the filter takes, or, listing parts (<see cref="FieldScheduleOptions.Source"/>),
     /// each part of theirs, read through its element (<see cref="ElementFields.Own"/>), keyed by the element's id and the part's.
     /// </summary>
-    public static List<(string Id, ElementFields Fields)> Items(IQueryContext q, FieldScheduleOptions o, string units)
+    public static List<(string Id, ElementFields Fields)> Items(IQueryContext q, FieldScheduleOptions o, string units, Entity? schedule = null)
     {
         var elements = ElementFilter.Elements(q, o.Filter, units);
-        if (o.Source == null) return [.. elements.Select(e => (e.Id, new ElementFields(q, e, units)))];
+        // Of each design option set, the option the schedule shows (its primary on Automatic, or every option: docs/plan-design-options.md, O4).
+        if (DesignOptions.Any(q.Model)) elements.RemoveAll(e => !DesignOptions.ListedIn(q.Model, schedule, e));
+        if (o.Source == null) return [.. elements.Select(e => (e.Id, new ElementFields(q, e, units))), .. o.Links ? LinkedItems(q, o, units) : []];
         var sources = q.Services.All<IPartSource>().Where(p => p.Source == o.Source).ToList();
         var items = new List<(string, ElementFields)>();
         foreach (var e in elements)
@@ -242,9 +254,30 @@ public sealed class FieldSchedule : IScheduleSource
         var ctx = o.Filter != null ? new ElementFilter.Context(q, units: units) : null;
         foreach (var source in sources)
             foreach (var (owner, part) in source.LooseParts(q))
-                if (o.Filter == null || o.Filter.Matches(ctx!, owner, new ElementFields(q, owner, units)))
+                if ((o.Filter == null || o.Filter.Matches(ctx!, owner, new ElementFields(q, owner, units))) && (!DesignOptions.Any(q.Model) || DesignOptions.ListedIn(q.Model, schedule, owner)))
                     items.Add((owner.Id + "#" + part.Key, new ElementFields(q, owner, units) { Own = part.Fields }));
         return items;
+    }
+
+    /// <summary>
+    /// The elements of the project's links held apart that the filter takes (docs/plan-federation-chunks.md, S2b), read-only rows
+    /// read from each link's source, keyed by (linkId, GlobalId) as <c>linkId#GlobalId</c>, their link's name in
+    /// <see cref="FieldScheduleOptions.LinkField"/>; a source placed by many links listed once per link. Only when the schedule asks
+    /// (<see cref="FieldScheduleOptions.Links"/>).
+    /// </summary>
+    static IEnumerable<(string Id, ElementFields Fields)> LinkedItems(IQueryContext q, FieldScheduleOptions o, string units)
+    {
+        foreach (var link in Lapin.Platform.Links.All(q.Model).Where(LinkedModels.IsSeparate))
+        {
+            if (LinkedModels.Of(link, q.ProjectPath) is not { } s || LinkedModels.SeedOf(link) is not { } seed) continue;
+            var sq = s.Session.Reader;
+            var ids = LinkedModels.IdsOf(s, seed);
+            var own = new Dictionary<string, FieldValue>(StringComparer.OrdinalIgnoreCase) { [FieldScheduleOptions.LinkField] = FieldValue.OfText(link.Name) };
+            List<Entity> taken;
+            lock (s) taken = ElementFilter.Elements(sq, o.Filter, units);
+            foreach (var e in taken)
+                if (ids.Gids.TryGetValue(e.Id, out var gid)) yield return (LinkedModels.KeyOf(link.Id, gid), new ElementFields(sq, e, units) { Own = own });
+        }
     }
 
     static readonly IComparer<FieldValue> ValueOrder = Comparer<FieldValue>.Create((a, b) =>
@@ -258,11 +291,12 @@ public sealed class FieldSchedule : IScheduleSource
     {
         var o = FieldScheduleOptions.Of(schedule);
         var units = DraftingResources.Book(q.Model).Units;
-        var items = Items(q, o, units);
+        var items = Items(q, o, units, schedule);
         var columns = o.Columns;
         var grouped = o.GroupBy.Count > 0;
         var buckets = new Dictionary<string, Bucket>(StringComparer.Ordinal);
         var subtotals = new Dictionary<string, Bucket>(StringComparer.Ordinal);
+        var subOfRow = new Dictionary<string, string>(StringComparer.Ordinal);
         var all = Enumerable.Range(0, columns.Count).Select(_ => new List<FieldValue>()).ToArray();
         Bucket NewBucket(string[] cells) => new() { Cells = cells, Values = [.. Enumerable.Range(0, columns.Count).Select(_ => new List<FieldValue>())] };
         foreach (var (id, f) in items)
@@ -281,6 +315,7 @@ public sealed class FieldSchedule : IScheduleSource
                 var subKey = string.Join("\u001f", subCells);
                 if (!subtotals.TryGetValue(subKey, out sub)) subtotals[subKey] = sub = NewBucket(subCells);
                 sub.Ids.Add(id);
+                subOfRow.TryAdd(grouped ? string.Join("|", groupCells) : id, subKey);
             }
             b.Ids.Add(id);
             for (var i = 0; i < columns.Count; i++)
@@ -393,20 +428,40 @@ public sealed class FieldSchedule : IScheduleSource
         // A totals line per value of the subtotal fields (a section and grade of timber), after the rows: those fields' values in
         // their columns, the rest added up as the totals line adds them, „Total” in the first column that is none of them.
         bool IsSubtotal(string? field) => field != null && o.SubtotalsBy.Contains(field, StringComparer.OrdinalIgnoreCase);
-        if (rows.Count > 0)
-            foreach (var sub in subtotals.Values.OrderBy(x => x.Cells, Comparer<string[]>.Create((x, y) =>
-                     {
-                         for (var i = 0; i < x.Length; i++) { var c = ValueOrder.Compare(FieldValue.OfText(x[i]), FieldValue.OfText(y[i])); if (c != 0) return c; }
-                         return 0;
-                     })))
+        static int ByCells(Bucket x, Bucket y)
+        {
+            for (var i = 0; i < x.Cells.Length; i++) { var c = ValueOrder.Compare(FieldValue.OfText(x.Cells[i]), FieldValue.OfText(y.Cells[i])); if (c != 0) return c; }
+            return 0;
+        }
+        string[] SubLine(Bucket sub)
+        {
+            string SubValue(string field) => sub.Cells[o.SubtotalsBy.ToList().FindIndex(x => string.Equals(x, field, StringComparison.OrdinalIgnoreCase))];
+            var line = new List<(string Text, bool Value)>(o.GroupColumns ? o.GroupBy.Select(g => IsSubtotal(g) ? (SubValue(g), true) : ("", false)) : []);
+            if (count) line.Add((sub.Ids.Count.ToString(CultureInfo.InvariantCulture), false));
+            for (var i = 0; i < columns.Count; i++) line.Add(IsSubtotal(columns[i].Field) ? (SubValue(columns[i].Field!), true) : (Cell(i, sub.Values[i], true), false));
+            var label = line.FindIndex(x => !x.Value);
+            if (label >= 0) line[label] = ("Total", false);
+            return [.. line.Select(x => x.Text)];
+        }
+        if (rows.Count > 0 && o.SubtotalsUnder && o.SubtotalsBy.Count > 0)
+        {
+            // A footer under each group: the rows of a value of the subtotal fields together (in the order the rows are in), its totals line right after them.
+            var ordered = subtotals.OrderBy(x => x.Value, Comparer<Bucket>.Create(ByCells)).ToList();
+            var byKey = ordered.ToDictionary(x => x.Key, x => new List<int>(), StringComparer.Ordinal);
+            for (var r = 0; r < rows.Count; r++) if (subOfRow.TryGetValue(rows[r].Key, out var sk)) byKey[sk].Add(r);
+            var under = new List<IReadOnlyList<string>>();
+            var underKeys = new List<string?>();
+            foreach (var (sk, sub) in ordered)
             {
-                string SubValue(string field) => sub.Cells[o.SubtotalsBy.ToList().FindIndex(x => string.Equals(x, field, StringComparison.OrdinalIgnoreCase))];
-                var line = new List<(string Text, bool Value)>(o.GroupColumns ? o.GroupBy.Select(g => IsSubtotal(g) ? (SubValue(g), true) : ("", false)) : []);
-                if (count) line.Add((sub.Ids.Count.ToString(CultureInfo.InvariantCulture), false));
-                for (var i = 0; i < columns.Count; i++) line.Add(IsSubtotal(columns[i].Field) ? (SubValue(columns[i].Field!), true) : (Cell(i, sub.Values[i], true), false));
-                var label = line.FindIndex(x => !x.Value);
-                if (label >= 0) line[label] = ("Total", false);
-                grid.Add([.. line.Select(x => x.Text)]);
+                foreach (var r in byKey[sk]) { under.Add(grid[r]); underKeys.Add(keys[r]); }
+                under.Add(SubLine(sub)); underKeys.Add(null);
+            }
+            grid = under; keys = underKeys;
+        }
+        else if (rows.Count > 0)
+            foreach (var sub in subtotals.Values.OrderBy(x => x, Comparer<Bucket>.Create(ByCells)))
+            {
+                grid.Add(SubLine(sub));
                 keys.Add(null);
             }
 
@@ -419,7 +474,12 @@ public sealed class FieldSchedule : IScheduleSource
             grid.Add(total);
             keys.Add(null);
         }
-        return new ScheduleGrid(schedule?.Name ?? Title, headings, grid, keys);
+        // The columns whose repeated values merge (forum topic 121): the grouping fields' when asked, then each column that says so.
+        var merge = new List<int>();
+        if (o.MergeGroups) merge.AddRange(Enumerable.Range(0, shownGroups));
+        var first = shownGroups + (count ? 1 : 0);
+        merge.AddRange(columns.Select((c, i) => (c, i)).Where(x => x.c.Merge).Select(x => first + x.i));
+        return new ScheduleGrid(schedule?.Name ?? Title, headings, grid, keys) { Merge = merge.Count > 0 ? merge : null };
     }
 
     // ------------------------------------------------------------ templates (.lapinschedule)

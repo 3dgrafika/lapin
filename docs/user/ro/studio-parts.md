@@ -71,7 +71,7 @@ Punctele unui spline primesc constrângeri și cote; curba dintre ele nu. **Elip
 O coloană pătrată care se răsucește cu 90 de grade pe înălțime și se subțiază ușor spre vârf.
 
 1. Desenează pătratul într-o schiță și apasă **Extrudare**.
-2. Scrie adâncimea, deschide **Mai multe** și completează **Înclinare a laturilor (°)** și **Răsucire (°)**. Înclinarea strânge laturile cu acel unghi (un unghi negativ le desface). Răsucirea întoarce secțiunea cu acel unghi până la capătul îndepărtat, în jurul mijlocului ei. Amândouă primesc o valoare sau o formulă, ca `=A`.
+2. Scrie adâncimea, deschide **Mai multe** și completează **Înclinare a laturilor (°)** și **Răsucire (°)**. Înclinarea strânge laturile cu acel unghi (un unghi negativ le desface). Răsucirea întoarce secțiunea cu acel unghi până la capătul îndepărtat, în jurul mijlocului ei. Amândouă primesc o valoare sau o formulă, ca `=A`. **Dimensiunea la capăt** mărește sau micșorează secțiunea până la capătul îndepărtat (`0.5`: pe jumătate). **Se rotește în jurul lui u** și **Se rotește în jurul lui v** dau punctul în jurul căruia se rotește și crește, pe schiță: `0` și `0` rotește o pană desenată departe de origine în jurul ei, o rampă elicoidală care urcă în jurul unui stâlp. Lasă-le pe amândouă goale ca să se rotească în jurul mijlocului conturului. O răsucire e făcută la fel de fin ca orice curbă din Lapin, după cât de departe merg colțurile ei; **Pașii răsucirii** dau tu numărul de pași (mai puțini pentru un model mai ușor).
 
    ![Extrudare cu înclinare și răsucire sub Mai multe](shots/parts-shapes-twist-form.webp)
 
@@ -90,6 +90,14 @@ Un cerc care urcă, cu o țeavă rotundă de-a lungul lui.
    ![Măturare cu urcare și spire sub Mai multe](shots/parts-shapes-spiral-form.webp)
 
    ![Piesa plasată în model: o mână curentă în spirală](shots/parts-shapes-spiral.webp)
+
+### Lofturi: suprafețe riglate, colț cu colț
+
+Un **Loft** drept duce fiecare punct al unui profil drept la punctul lui de pe următorul. O latură ale cărei colțuri nu stau într-un plan e o față strâmbă, riglată (un paraboloid hiperbolic între două linii înclinate una față de alta), iar Lapin o așază în bucăți la fel de fine ca orice curbă, ca să urmeze suprafața; laturile plane rămân cum sunt.
+
+- **Potrivirea profilelor**, sub schițele loftului, spune cum se aliniază profilele. **Colț cu colț** unește colțul 1 al fiecărui profil cu colțul 1 al următorului și așa mai departe, așa cum sunt desenate: fiecare profil are nevoie de tot atâtea colțuri, desenate în același sens. Două poligoane egale, cel de sus rotit, dau astfel un hiperboloid riglat, iar benzile subțiri înclinate una față de alta (un paraboloid hiperbolic, un acoperiș din multe benzi) ies cum sunt desenate. **După lungime** face ca punctele profilelor să se întâlnească la aceeași fracțiune din lungimea fiecărui contur, numărată de unde o linie spre est din mijlocul lui îl taie, pentru profile cu număr diferit de colțuri. **Automat**, implicit, înseamnă colț cu colț când fiecare profil are tot atâtea colțuri desenate în același sens și după lungime în rest (și pentru un loft neted prin trei profile sau mai multe, ca să rămână suprafața lui exactă). Un proiect salvat de un Lapin mai vechi își păstrează lofturile cum erau: se deschid pe **După lungime**.
+- Un profil scris în definiția piesei (`profiles: [{points, plane, offset}]`) stă la decalajul corpului plus `offset`-ul lui: decalajul lui se măsoară de la al corpului, nu de la originea piesei. La fel și al unei schițe de profil.
+- Profilele vin unul după altul de-a lungul loftului. Un loft ale cărui profile se intersectează sau se întorc unul peste altul e refuzat, iar Lapin spune la ce profil, în loc să-l construiască deschis.
 
 ### Un corp liber
 
@@ -110,6 +118,10 @@ O pernă care rămâne atât de lată și de adâncă cât spune piesa, ridicat�
 
 Butonul **Fă o piesă** din fișa unui solid SubD (pagina Studio) face același lucru dintr-un corp pe care l-ai modelat deja în model.
 
+### Corpuri rotunde: Sferă și Tor
+
+Un bec, un glob, o coroniță: **Sferă** și **Tor** din uneltele editorului adaugă un corp rotund, fără schiță. Sfera are **Raza**; torul **Raza inelului** (până la mijlocul tubului), **Raza tubului** și **Axa** (verticală: culcat, sau pe x ori y: în picioare). **Centru x**, **y** și **z** îl așază față de originea piesei. Fiecare număr ia o lungime sau o formulă a parametrilor (`=R`), iar corpul se îmbină, taie sau intersectează cu celelalte ca orice corp. Amândouă sunt la fel de fine ca orice altă curbă a modelului și închise.
+
 ## Editorul de piese
 
 Selectează în 3D un solid Studio sau o piesă plasată și fă una dintre acestea: apasă **Tab**, dă **dublu clic** pe ea sau folosește **Editorul de piese** din **Studio → Piese** ori din Proprietățile ei. **Piesă nouă** și **Deschide în editorul de piese** din Bibliotecă îl deschid și ele, fără niciun obiect ales.
@@ -129,18 +141,25 @@ Restul modelului se estompează și nu poate fi selectat, dar te poți prinde de
 | Unealtă | Ce face |
 |---|---|
 | **Schiță** | O schiță pe un plan al originii piesei, cu o decalare opțională (o lungime sau `=formulă`). |
-| **Extrudare**, **Revoluție**, **Măturare**, **Loft** | Un corp dintr-o schiță: pe o adâncime (sau în ambele sensuri), în jurul unei axe cu un unghi, de-a lungul unei schițe-traseu sau prin mai multe schițe. Fiecare are **Operație**: **Nou**, **Îmbină** (îl unește cu corpul dinainte sau cu cel ales) sau **Tăiere** (îl scade din ele). **Găuri din contururile interioare** face gaură din orice contur închis din interiorul celui al corpului, și din unul desenat mai târziu. Un corp poate avea **Material** propriu. |
+| **Extrudare**, **Revoluție**, **Măturare**, **Loft** | Un corp dintr-o schiță: pe o adâncime (sau în ambele sensuri), în jurul unei axe cu un unghi, de-a lungul unei schițe-traseu sau prin mai multe schițe. Fiecare are **Operație**: **Nou**, **Îmbină** (îl unește cu corpul dinainte sau cu cel ales), **Tăiere** (îl scade din ele) sau **Intersectează** (păstrează doar ce are în comun cu el). **Găuri din contururile interioare** face gaură din orice contur închis din interiorul celui al corpului, și din unul desenat mai târziu. Un corp poate avea **Material** propriu. |
 | **Racordare**, **Teșire**, **Împinge/Trage**, **Coajă**, **Oglindește**, **Repetare** | Uneltele 3D ale Studio. În Editorul de piese ce fac ele e un **pas al piesei**, deci îl are fiecare obiect al piesei și urmează parametrii. |
+| **Sferă**, **Tor** | Un corp rotund fără schiță: raza (la tor razele inelului și tubului și axa) și centrul, fiecare o lungime sau `=formulă`. Vezi [Corpuri rotunde](#corpuri-rotunde-sferă-și-tor). |
 | **Panou dintr-o față**, **Panou vertical**, **Panou orizontal**, **Panou frontal** | Panouri făcute din fețele corpului director: vezi [Panouri dintr-un corp director](#panouri-dintr-un-corp-director). |
 
-Adâncimea, unghiul și decalările primesc o valoare în unitatea proiectului sau o formulă a parametrilor.
+Adâncimea, unghiul și decalările primesc o valoare în unitatea proiectului sau o formulă a parametrilor, cu sau fără `=` în față (`=W / 2` și `W / 2` sunt același lucru); la fel colțurile unei piese scrise de mână sau dintr-un script.
+
+**Aceleași comenzi ca în model.** EXTRUDE, REVOLVE, SWEEP și LOFT, scrise sau din fila Studio, cer în editorul de piese ce cer în model și fac un corp al piesei. Deschide o schiță a piesei, desenează profilul închis și rulează comanda: alege profilul, apoi scrie adâncimea (sau alege axa, traseul, celelalte schițe). Schița se termină singură și corpul se adaugă, într-un singur pas de anulare. Fără nicio schiță deschisă, comanda îți cere una dintre schițele piesei după nume (**S1**, **S2**…). Scrie **NEW**, **J** (**Join**, îmbină), **CUT** (tăiere) sau **INT** (**Intersect**, intersectează) la orice prompt ca să alegi operația; pornește ca Nou. O revoluție se poate roti în jurul axei proprii **U** sau **V** a schiței, o măturare poate merge de-a lungul altei schițe a piesei, iar un loft trece prin celelalte schițe ale piesei, în ordine. Booleenele fac la fel cu corpurile piesei: dă clic pe un corp în vederea 3D, apoi **SUBTRACT**, **UNION** sau **INTERSECT** (sau **BooleanDifference**, **BooleanUnion**, **BooleanIntersection**) îl face să taie, să se îmbine sau să se intersecteze cu corpul dinaintea lui, cum face un solid în model. Un corp are aceeași mărime oricum a fost făcut.
+
+**Un singur corp din mai multe.** Un corp pe care îl intersectează un corp de după el (secțiunea unui stâlp răsucită într-un sens și în celălalt, cele două păstrate doar unde se suprapun) nu poate fi pur și simplu îmbinat cu cel dinaintea lui: intersecția l-ar tăia apoi și pe acela. **UNION** pe un asemenea corp adaugă în schimb un pas **Unește** al piesei, după ce sunt făcute toate corpurile, iar corpurile ies ca un singur corp închis; alte corpuri unite cu același intră în același pas. Un pas de unire numește corpurile pe care le unește, sau toate corpurile piesei când nu numește niciunul; primul numit își păstrează materialul.
+
+![Editorul de piese: un profil desenat pe schița piesei, EXTRUDE pe linia de comandă cu cuvintele New/Join/Cut/Intersect](shots/parts-editor-commands.webp)
 
 ### Navigatorul
 
 ![Navigatorul: origine, corpuri cu schițele lor, pași](shots/studio-part-tree.webp)
 
 - **Origine**: cele trei planuri ale piesei, sus (xy), față (xz) și dreapta (yz). Du cursorul pe unul ca să-l vezi în 3D, sau dă clic ca să rămână afișat.
-- **Corpuri**, în ordine, fiecare cu schița lui dedesubt. Butoanele unui corp îl schimbă (operație, adâncime, material, nume), îl mută mai devreme sau mai târziu ori îl scot. Un corp făcut doar când se îndeplinește o condiție o arată (*făcut când HasShelf*) și e cenușiu cât timp e oprit. Un clic pe o schiță o redeschide; lângă ea sunt decalarea, redenumirea și eliminarea.
+- **Corpuri**, în ordine, fiecare cu schița lui dedesubt. Butoanele unui corp îl schimbă (operație, adâncime, material, nume), îl mută mai devreme sau mai târziu ori îl scot. Un corp făcut doar când se îndeplinește o condiție o arată (*făcut când HasShelf*) și e cenușiu cât timp e oprit. Un clic pe o schiță o redeschide; lângă ea sunt decalarea, redenumirea și eliminarea. Dă clic pe numele unui corp, sau pe corpul însuși în vederea 3D, ca să-l selectezi singur: se luminează în vedere și rândul lui e marcat; un clic din nou te întoarce la piesa întreagă. (Într-un plan sau o secțiune piesa e un singur desen: corpurile se aleg în 3D sau în browser.)
 - **Pași**: ce au făcut uneltele 3D. Poți opri sau porni un pas, îl muți sau îl scoți; numerele lui se editează în rândul lui.
 - **Elemente**: ce ține piesa (mai jos).
 
@@ -154,7 +173,7 @@ Fiecare rând are un **Nume** (eticheta și, lângă ea, cheia folosită în for
 - **Formula** face parametrul **derivat**: scrie o formulă a celorlalți parametri (`W / 2`) și valoarea se calculează la fiecare cerere, niciodată stocată. Golește formula ca s-o iei.
 - `Slot = 400` scris în cota unei schițe face parametrul și leagă cota de el, ca în pașii de mai sus.
 - Meniul **⋯** al rândului deschide restul: **Instanță** (fiecare obiect poate avea valoarea lui) sau tip (valoarea piesei pentru toate), **Publicat** (apare în Proprietățile obiectului în model), **Măsurat ca** (mai jos), cheia, eticheta, descrierea, grupa, minimul și maximul, felul și unitatea, **Mută în sus**, **Mută în jos** și **Șterge**. Motorul refuză **Șterge** cât timp o formulă sau o cotă mai folosește parametrul și spune unde.
-- **+ Parametru** adaugă unul de felul ales alături: lungime, număr, unghi, da/nu, text sau număr întreg. **Clasa IFC** de deasupra rândurilor este ce e piesa în IFC; schimbată, ajunge la obiectele deja plasate.
+- **+ Parametru** adaugă unul de felul ales alături: lungime, număr, unghi, da/nu, text sau număr întreg. **Clasa IFC** de deasupra rândurilor este ce e piesa în IFC; schimbată, ajunge la obiectele deja plasate. O piesă plasată cu o clasă (o fereastră, de exemplu) e acea clasă peste tot: în tabele și filtre, în seturile de proprietăți standard pe care le oferă (Pset_WindowCommon), în listele asistentului și ale conexiunii MCP și în exportul IFC. O piesă plasată se desenează ca copii ale unui singur corp, așa că ordinea de tăiere o lasă întreagă: un perete, un stâlp, un planșeu sau o piesă cu clasa de acoperiș care stă în ea nu o taie, iar fiecare copie rămâne același corp (doar un tăietor sau un gol al ei îi iau ceva). Ca elementele cu prioritate mai mare să o taie, bifează **Tăiat de elementele cu prioritate mai mare** în proprietățile unei copii, **Copii tăiate de elementele cu prioritate mai mare** la tipul piesei sau **Taie piesele plasate** în **Gestionare → Setările proiectului… → Ordinea de tăiere** pentru toate piesele; contează întâi setarea copiei, apoi a tipului, apoi a proiectului. Un proiect făcut înainte își păstrează piesele tăiate, cum le desena, cu **Taie piesele plasate** bifat. O copie tăiată astfel e un corp aparte, spune în proprietățile ei ce elemente au tăiat-o și rămâne închisă: o tăiere care ar lăsa-o deschisă nu se face și îți spune asta. O piesă plasată într-un gol de perete nu e tăiată de perete nici atunci: golul e gol, așa că doar peretele din jurul lui taie ce atinge. Una pe care ordinea de tăiere o taie cu totul îți spune asta în proprietățile ei.
 
 **Valorile unui obiect** nu se editează aici: selectează obiectul în model și setează-le în Proprietăți (secțiunea următoare). Când obiectul editat are o valoare proprie, rândul spune *here* și valoarea, cu un × ca s-o lase să urmeze din nou piesa.
 
@@ -225,7 +244,7 @@ Ca să trimiți plăcile la un program CNC, exportă-le ca STEP după proprietă
 
 ## Panouri dintr-un corp director
 
-Mobilierul se face mai repede în jurul unui volum decât placă cu placă. Un **corp director** este acel volum: o referință în jurul căreia se construiește piesa, niciodată un corp al piesei. Nu are material, volum, cantități, IFC și nu intră în lista de piese; se desenează ca un contur albastru, cu un **triunghi pe fața din față, cu vârful în sus**, ca să vezi mereu care e fața (−Y al piesei) și unde e sus. Cutia unei piese noi este corpul ei director; ca să faci din orice corp unul, sau ca să faci din nou cutia un solid, schimbă-i **Operația** în **Corp director (referință)** sau înapoi în **Nou**.
+Mobilierul se face mai repede în jurul unui volum decât placă cu placă. Un **corp director** este acel volum: o referință în jurul căreia se construiește piesa, niciodată un corp al piesei. Nu are material, volum, cantități, IFC și nu intră în lista de piese; se desenează ca un contur albastru (albastru și cât timp piesa e selectată), cu un **triunghi pe fața din față, cu vârful în sus**, ca să vezi mereu care e fața (−Y al piesei) și unde e sus. Cutia unei piese noi este corpul ei director; ca să faci din orice corp unul, sau ca să faci din nou cutia un solid, schimbă-i **Operația** în **Corp director (referință)** sau înapoi în **Nou**.
 
 ![O piesă de corp nouă în Editorul de piese: cutia ei directoare în albastru, triunghiul pe față](shots/studio-panels-driving.webp)
 
@@ -252,10 +271,10 @@ Schimbă un panou cu creionul de pe rândul lui din navigator:
 - **Pe gerung cu**: panourile cu care se îmbină pe gerung: amândouă se taie pe planul de la jumătatea dintre ele, la orice unghi și cu grosimi diferite. Bifa pune gerungul pe ambele panouri odată (un singur pas de anulare) și scoate îmbinarea lor cap la cap.
 - **Margini retrase**: stânga, dreapta, față, spate, jos, sus, fiecare o lungime sau `=formulă` (un raft retras `20 mm` de la față).
 - **Activă**: oprit, panoul nu intră în piesă, în listele ei și în IFC; **Făcut când** primește o formulă a parametrilor (`HasShelf`), ca o singură piesă să poată fi corp de dulap sau cutie de sertar.
-- **Fibra de-a lungul**: muchia panoului de-a lungul căreia merge fibra (latura din stânga, din dreapta, din față, din spate, de jos sau de sus). Rămâne pe acea muchie când se schimbă mărimile piesei, textura lemnului o urmează, iar lista de piese măsoară lungimea panoului de-a lungul ei. Gol: fibra cum e setată la orice placă (Rotește fibra, secțiunea **Placă**).
+- **Fibra de-a lungul**: muchia panoului de-a lungul căreia merge fibra (latura din stânga, din dreapta, din față, din spate, de jos sau de sus). Rămâne pe acea muchie când se schimbă mărimile piesei, textura lemnului o urmează, iar lista de piese măsoară lungimea panoului de-a lungul ei. În coloana **Fibra lemnului** a listei de piese panoul apare *În lungul laturii de jos* (sau a laturii pe care ai ales-o). Gol: fibra cum e setată la orice placă (Rotește fibra, secțiunea **Placă**).
 - **Material** și numele. Tipul piesei se pune ca la orice placă.
 
-**Fibra panoului** (lângă uneltele de panouri) alege muchia fibrei în 3D: treci peste un panou al unei piese așezate, o săgeată merge de-a lungul muchiei celei mai apropiate de cursor; dă clic ca fibra să meargă de-a lungul ei. Fiecare clic e un pas de anulare; **Esc** iese din unealtă.
+**Fibra panoului** (lângă uneltele de panouri) alege muchia fibrei în 3D: treci peste un panou al unei piese așezate, o săgeată groasă, chihlimbarie, cu margine închisă, merge de-a lungul muchiei celei mai apropiate de cursor, desenată peste tot, ca să se vadă pe orice culoare a panoului; dă clic ca fibra să meargă de-a lungul ei. Fiecare clic e un pas de anulare; **Esc** iese din unealtă.
 
 ![Formularul unui panou: grosimea, decalajul, panourile la care se oprește și marginile retrase](shots/studio-panels-form.webp)
 
@@ -310,6 +329,66 @@ O piesă poate ține **elemente native**: pereți, planșee, mobilier, echipamen
 **În IFC.** Elementele se scriu ca propriile clase (un IfcWall rămâne IfcWall). Fiecare e parte a piesei plasate printr-o relație de agregare (`IfcRelAggregates`), iar o piesă doar din elemente se scrie ca `IfcElementAssembly`. Cantitățile se numără o singură dată, pe elemente, nu din nou pe piesă.
 
 **Limite.** Îmbinările cu pereți din afara piesei nu se păstrează când piesa se reconstruiește. Nu se pot adăuga un element venit dintr-un fișier, un solid Studio, o deschidere dintr-un perete (alege peretele, care o aduce) sau o piesă plasată.
+
+## Salvează ca piesă și explodează piesa
+
+Nu trebuie să începi în editorul de piese. Modelezi pe loc, cu solide, schițe și elemente, apoi **salvezi ce ai făcut ca piesă**: o consolă desenată dintr-o placă, un montant și o gaură devine o singură piesă plasată, pe care o poți plasa din nou, o schimbi prin parametri și o treci în extrase.
+
+1. Selectează ce alcătuiește piesa: solide Studio (cu boolenele vii care le taie), schițe închise și elemente native.
+2. Apasă **Studio → Piese → Salvează ca piesă**, alege **Salvează ca piesă…** din meniul clic-dreapta sau scrie **SAVEPART** (cuvântul Rhino: **Block**).
+3. Lapin cere **originea** piesei: dă clic pe un punct sau apasă <kbd>Enter</kbd> pentru colțul cel mai de jos al selecției, la cota nivelului ei. Axele piesei sunt cele ale modelului.
+4. Dialogul **Salvează ca piesă** cere **numele** și **clasa IFC** (cea a primului solid) și enumeră tot ce e selectat, cu ce devine fiecare. **Păstrează originalele** le lasă unde sunt și așază piesa peste ele. Apasă **Salvează ca piesă**.
+
+![Dialogul Salvează ca piesă: numele Bracket, clasa lui și o placă, un montant, o tăietură și o gaură enumerate cu ce devine fiecare](shots/save-as-part-dialog.webp)
+
+O singură piesă plasată stă acolo unde era selecția și rămâne selectată. Tot pasul este **un singur pas de anulare**.
+
+![Consola ca piesă plasată: un singur obiect în model, selectat](shots/save-as-part-3d.webp)
+
+**Ce devine ce.**
+
+- Un **solid Studio** devine un **corp** al piesei. O extrudare sau o revoluție își păstrează rețeta: schița ei se copiază în piesă împreună cu constrângerile, cu adâncimea sau unghiul și cu pașii (racordări, coji); un paralelipiped și un cilindru devin schița extrudată care sunt. Lapin păstrează rețeta doar dacă piesa iese cu volumul solidului, la 1 mm³. O **booleană vie** devine **Join**, **Cut** sau **Intersect** al piesei, asupra corpului pe care acționa.
+- O **schiță închisă** cu rolul **Hole** (gaură) devine un corp care taie. Orice altă schiță închisă devine un corp împins pe 0,5 m.
+- Un **element nativ** (un perete, o placă, o piesă de mobilier) devine **membru** al piesei, ca la Adaugă la piesă; o ușă sau o fereastră vine cu peretele ei. Cotele și textele rămân pe dinafară.
+- Orice alt solid (o plasă, un SubD, un sweep, un loft, o sferă, un solid schițat pe un plan înclinat) se păstrează ca **corp fix** din triunghiurile lui: își păstrează forma, dar nu îl conduce niciun parametru. Lapin le numește la sfârșit.
+
+**GlobalId.** Piesa plasată ia **GlobalId-ul primului solid** (cel pe care celelalte îl taie sau i se alătură), deci rămâne același obiect pentru extrase și IFC. Membrii și-l păstrează pe al lor. Celelalte solide dispar, ca formele unite prin Add. Cu **Păstrează originalele**, piesa primește unul nou.
+
+**Refuzat, cu numele elementului.** O piesă plasată (deschide-o în editorul de piese), un element de pe alt nivel decât restul, o booleană cu ceva neselectat, o schiță deschisă, o ușă fără peretele ei: Lapin spune care și nu schimbă nimic.
+
+**Piesă din schiță** și **Adaugă la piesă** rămân, pentru obișnuință și scripturi: pe panglică stau sub săgeata lui **Salvează ca piesă**, iar **Piesă din schiță** e în continuare și în fila Desen.
+
+### Explodează piesa
+
+**Studio → Piese → Explodează piesa** (sau **EXPLODEPART**, cuvântul Rhino **ExplodeBlock**, sau <kbd>EXPLODE</kbd> când sunt selectate doar piese plasate) dă piesa înapoi ca lucruri obișnuite: corpurile ei devin **solide Studio**, cu schițele pe planurile de referință unde le avea piesa, iar membrii ei devin elemente obișnuite. Piesa rămâne în proiect (**Studio → Piese…**), gata de plasat din nou. Este **un singur pas de anulare**.
+
+![Piesa explodată: placa, montantul, tăietura și gaura sunt din nou solide, fiecare selectat](shots/save-as-part-exploded.webp)
+
+## Modelare sculpturală și ieșire CNC
+
+**Editorul de piese** include grupul de unelte **Sculptural & CNC** pentru piese ornamentale și pregătite pentru frezare CNC:
+
+- **Braid (Împletitură)**: generează funii răsucite, împletituri plate sau țesături tubulare cu `N` fire de-a lungul oricărei curbe 3D sau schițe, cu pas, amplitudine, profil și sens (S/Z) comandate prin formule. **Laturile tubului** stabilește câte laturi are un fir rotund: lăsat gol, decide regula unică a curbelor din Lapin (24 pentru un șnur subțire), ca până acum; un număr mai mic (de pildă 8) face o funie lungă, în jurul unei clădiri întregi, de trei ori mai ușoară, unul mai mare face un șnur scurt mai rotund. Orice împletitură iese un singur solid închis, oricât de lung ar fi drumul ei, și își păstrează valurile netede cu 16 inele pe pas; doar una foarte lungă (peste vreo 500 de pași cu laturile regulii) e ținută la o limită, pe care mai puține laturi ale tubului o ridică.
+- **Carve (Crestare)**: mătură un profil de freză (V-bit, ball-nose, freză dreaptă sau daltă/gouge) cu adâncime variabilă (*ramp-in / ramp-out*) pentru caneluri și ornamente, plus degajări *dogbone / T-bone* pentru colțuri interioare 2.5D.
+- **Relief (Basorelief)**: transformă orice imagine PNG heightmap (8-bit sau 16-bit) într-un basorelief plan sau cilindric etanș (*watertight*), cu estompare pe margini și netezire. Dacă este instalată o extensie de estimare a adâncimii (`@lapin/sdk` `addDepthProvider`), butonul **Generate depth map** generează harta de adâncime local dintr-o fotografie.
+- **Deform** (`Bend`, `Twist`, `Taper`) și **Flow** (`Flow along curve`): deformează sau înfășoară orice corp sculptural pe o curbă păstrând etanșeitatea.
+- **Trace**: extrage contururi închise dintr-o imagine PNG de referință direct într-o schiță editabilă a piesei.
+- **CNC**: verifică subtăierile pe 3 axe (`-Z`), colțurile interioare prea strânse față de diametrul frezei, pereții subțiri și pierderea de material; exportă **STL binar**, **3MF** (milimetri, Z-up, origine `G54`) și **heightmap PNG 16-bit**; împarte piesele mari în **plăci pe dimensiunea mesei CNC cu găuri de dibluri** sau le **feliază** în straturi 2.5D exportate ca **DXF**.
+
+## Șiruri de lumini
+
+Un șir de becuri pe streașină, ghirlande pe un gard, o instalație în jurul unui brad: selectează o piesă așezată (un bec făcut cu **Sferă**), apoi **Studio → Modifică → Multiplicări ▾ → Șir de lumini**.
+
+![O instalație în spirală pe un brad și un șir în ghirlande de-a lungul unui gard, cu cablul lui](shots/light-strings-3d.webp)
+
+![Dialogul Șir de lumini](shots/light-strings-dialog.webp)
+
+- **Linie**: **Puncte alese într-un plan** (la **Înălțimea punctelor** deasupra nivelului piesei; Enter le încheie), **De-a lungul unei linii alese într-un plan** (o linie, o polilinie, un arc, un perete sau un traseu 3D: înălțimile traseului 3D se păstrează, deci un șir urcă pe un fronton) sau **O spirală în jurul unei axe verticale** (centrul, **Înălțimea de jos**, **Înălțimea spiralei**, numărul de ture și o **Raza la bază** și **la vârf**: un con, pentru un brad).
+- **Copii date de** **Pasul lor** (măsurat de-a lungul șirului) sau **Numărul lor** (împărțite de la un capăt la altul).
+- **Săgeata dintre puncte**: cât atârnă șirul la mijlocul fiecărei deschideri, ca un cablu real (**Un lănțișor**) sau ca o parabolă. **Cârlige la fiecare** îl agață de mai multe puncte pe fiecare porțiune dreaptă: ghirlandele unui gard între stâlpi.
+- **Raza cablului**: un cablu subțire și închis de-a lungul șirului, refăcut odată cu el (0: fără).
+
+Șirul e un singur pas de anulare și rămâne o singură aranjare: becul selectat e prima lui copie, iar toate copiile sunt aceeași piesă, desenate ca instanțe ale unui singur corp oricâte ar fi. Îl schimbi în **Proprietăți → Repetare** sau muți traseul pe care îl urmează: copiile merg în noile locuri și își păstrează identitatea (și GlobalId-urile în IFC). Mai multe piese care alternează pe un șir (roșu, auriu, verde, albastru) se fac dintr-un script, cu `typeIds`.
 
 ## Mai departe
 

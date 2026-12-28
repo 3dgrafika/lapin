@@ -1,5 +1,5 @@
 /**
- * The command bar's Fill while PLINE, RECTANGLE, CIRCLE, ELLIPSE or SPLINE runs (in-app report #226, decision 1124): none,
+ * The command bar's Fill while PLINE, RECTANGLE, CIRCLE, ELLIPSE, POLYGON or SPLINE runs (in-app report #226, decision 1124): none,
  * solid (in a colour of its own, or the line's) or a hatch (its pattern, scale, angle and background), chosen before drawing
  * and kept for the session like the current layer. Every shape drawn takes it; an open polyline's fill closes from its end
  * back to its start.
@@ -52,7 +52,7 @@ export function DrawFillBar() {
       {kind !== 'none' && fill && (fill.background
         ? <>
           <ColourField value={fill.background} onChange={(v) => patch({ background: v })} />
-          <button type="button" className="icon mini" title={kind === 'solid' ? 'In the line\'s colour' : 'Transparent background'} onClick={() => patch({ background: null })}><X size={10} /></button>
+          <button type="button" className="icon mini" title={kind === 'solid' ? 'In the line\'s colour' : 'Transparent background'} aria-label={kind === 'solid' ? 'In the line\'s colour' : 'Transparent background'} onClick={() => patch({ background: null })}><X size={10} /></button>
         </>
         : <button type="button" className="cad-toggle" data-action="draw-fill-colour" title={kind === 'solid' ? 'A colour of its own (else the line\'s)' : 'An opaque background behind the hatch'}
           onClick={() => patch({ background: '#ffffff' })}>{kind === 'solid' ? 'Colour' : 'Mask'}</button>)}

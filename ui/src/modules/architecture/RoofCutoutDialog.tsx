@@ -17,6 +17,8 @@ import { CUTOUT_DEFAULTS, CUTOUT_PRESETS, RAIL_STYLES, useCutoutDialog, type Cut
 type Poly = [number, number][];
 interface Preview {
   problem?: string; note?: string;
+  /** Across a ridge, a hip or a valley: the roof opened through, no balcony to draw. */
+  through?: boolean;
   roof?: Poly[]; floor?: Poly; cheek?: Poly; parapet?: Poly; back?: Poly; railing?: Poly;
   summary?: [string, string][];
 }
@@ -99,7 +101,7 @@ export function RoofCutoutDialog() {
       <div className="dialog wide roof-dialog" data-testid="roof-cutout-dialog">
         <header className="dialog-head">
           <span className="panel-title">Roof cut-out <span className="muted small" data-no-i18n>· {entry.name ?? ''}</span></span>
-          <button type="button" className="icon" onClick={async () => { if (!dirty || await confirmAction(t('Close without applying the changes?'))) close(); }} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={async () => { if (!dirty || await confirmAction(t('Close without applying the changes?'))) close(); }} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body split">
           <div className="type-list roof-styles">
@@ -147,8 +149,8 @@ export function RoofCutoutDialog() {
                 </label>
               </div>
               <div className="joinery-preview">
-                {preview && !preview.problem && <CutoutSection p={preview} />}
-                <p className="muted small">{t('Section through its middle; the dashed line is its floor at the back wall.')}</p>
+                {preview && !preview.problem && !preview.through && <CutoutSection p={preview} />}
+                {!preview?.through && <p className="muted small">{t('Section through its middle; the dashed line is its floor at the back wall.')}</p>}
                 {preview?.problem && <p className="error-text">{preview.problem}</p>}
                 {preview?.note && <p className="muted small">{preview.note}</p>}
                 {preview?.summary && (

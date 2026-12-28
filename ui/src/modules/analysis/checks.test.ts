@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  barReinforcementText, filterRows, formatArea, formatLength, lengthAxisText, lengthSource, lengthsTitle, formatUtilisation, groupBySource, ownDesign, parseDesignValue, practicesFor, practiceScopeLines, practiceText, practiceVerdict, projectText, projectValue, standardsFor, standardsLine, storeysOf, summary,
+  barReinforcementText, checksOf, filterRows, footingReinforcementText, formatArea, formatLength, lengthAxisText, lengthSource, lengthsTitle, formatUtilisation, groupBySource, ownDesign, parseDesignValue, parseFireResistance, parseRibValue, practicesFor, practiceScopeLines, practiceText, practiceVerdict, PROJECT_FIELDS, projectText, projectValue, standardsFor, standardsLine, storeysOf, summary, parseJointWidth,
   surfaceRows, utilisationBySource, utilisationColour, valuesText, wallRows, wallSums,
   type CheckedDto, type ChecksDto, type SurfaceCheckedDto, type WallStoreyDto,
 } from './checks';
@@ -59,6 +59,97 @@ describe('the members by element', () => {
   });
 });
 
+describe('a column in two pieces, one with no axial check', () => {
+  // Intent: a passing piece must not stand for a column whose other piece was not verified (the review of pull request 351).
+  // analysis.checks' readings for the column of EffectiveLengthTests.A_column_split_in_two_…: a stub beam splits it 1.5 m down,
+  // its top is released and it is unbraced; the second set has 3000 kN on its head.
+  const piece = (n: 1 | 2, utilisation: number, done: boolean, used: number | null, how: string, kL: number): CheckedDto => {
+    const axis = { used, source: 'restraints', how: `unbraced, EN 1992-1-1 5.8.3.2(3) eq. 5.16: ${how}`, kL, alpha: null, alphaCr: null, mode: null };
+    return {
+      id: `column#${n}`, sourceId: 'column', name: 'C30x30', material: 'concrete', grade: 'C25/30', kind: 'column', storeyId: 'ground', utilisation, ok: utilisation <= 1, done,
+      governing: { key: 'concrete.column', name: 'Axial force and biaxial bending', clause: 'SR EN 1992-1-1 5.8.3.2, 5.8.8, 6.1, 5.39, 9.5.2', combination: 'uls/permanent', combinationName: '1.35 G1', utilisation },
+      lengths: { fromAlpha: false, informative: false, y: axis, z: axis }, standard: 'SR EN 1992-1-1',
+    };
+  };
+  const lower = piece(1, 0.05, true, 2.727, 'k1 = 0.10, k2 = ∞', 1.062);
+  const upper = piece(2, 0, false, null, 'k1 = ∞, k2 = ∞', 1.65);
+  const checks = (members: CheckedDto[]): ChecksDto => ({ ok: true, indicative: true, members, surfaces: [], walls: [], footings: [], notes: [] });
+
+  it('leaves the element with no utilisation in its row and its colour, showing the piece that was not verified', () => {
+    for (const members of [[lower, upper], [upper, lower]]) {
+      const rows = groupBySource(members);
+      expect(rows.map((r) => [r.sourceId, r.pieces, r.utilisation])).toEqual([['column', 2, null]]);
+      expect(rows[0]!.lengths?.y.used).toBeNull();
+      expect(summary(rows)).toEqual({ checked: 0, over: 0, worst: null });
+      expect(utilisationBySource(checks(members)).get('column')).toBeNull();
+    }
+  });
+  it('tells a piece that fails before the one not verified', () => {
+    const failing = piece(1, 99, true, 2.727, 'k1 = 0.10, k2 = ∞', 1.062);
+    // analysis.checks rounds a utilisation to four decimals and takes ok from the unrounded one: 1.00003 arrives as 1, not ok.
+    const barely: CheckedDto = { ...failing, utilisation: 1, ok: false };
+    for (const [over, u] of [[failing, 99], [barely, 1]] as const)
+      for (const members of [[over, upper], [upper, over]]) {
+        expect(groupBySource(members)[0]!.utilisation).toBe(u);
+        expect(utilisationBySource(checks(members)).get('column')).toBe(u);
+      }
+  });
+});
+
+describe('the footings (EN 1992-1-1 9.8.2)', () => {
+  const footing = (id: string, u: number, extra: Partial<CheckedDto> = {}): CheckedDto => member(id, id, u, { material: 'concrete', kind: 'pad', ...extra });
+  it('gives a footing its utilisation for the colours beside the bars and slabs', () => {
+    const c: ChecksDto = { ok: true, indicative: true, members: [member('a#1', 'a', 0.3)], surfaces: [], walls: [], footings: [footing('f', 0.97)], notes: [] };
+    expect(utilisationBySource(c).get('f')).toBe(0.97);
+    // An older engine lists no footings.
+    expect(utilisationBySource({ ...c, footings: undefined }).has('f')).toBe(false);
+  });
+  it('leaves a footing that was not verified with no utilisation in its row, beside the ones that were', () => {
+    // Intent: a footing with a check left undone is not a checked footing (the review of the footing pull request).
+    const rows = groupBySource([footing('a', 0.4), footing('b', 1.2, { done: false, ok: false }), footing('c', 0.9)]);
+    expect(rows.map((r) => [r.sourceId, r.utilisation])).toEqual([['c', 0.9], ['a', 0.4], ['b', null]]);
+    // The headline counts the ones read: two, none over 1, the worst 0.9.
+    expect(summary(rows)).toEqual({ checked: 2, over: 0, worst: 0.9 });
+  });
+  it('gives no answer of another element while this one\'s is on its way', () => {
+    const answer = { id: 'pad-A', indicative: true, members: [], surfaces: [], walls: [], footings: [] };
+    const held = { id: 'pad-A', data: answer, asked: true };
+    expect(checksOf(held, 'pad-A')).toEqual({ data: answer, asked: true });
+    expect(checksOf(held, 'pad-B')).toEqual({ data: null, asked: false });
+  });
+  it('lists a pad\'s whole bars each way and a strip\'s across it, the strip having none along', () => {
+    const r = { asL: 19.633, asB: 21.4, barsL: 10, barsB: 11 };
+    expect(footingReinforcementText(r, 'pad')).toEqual([
+      { label: 'Bottom bars (L)', title: 'Bottom bars along the length (L)', value: '10 bars · 19.6 cm² required' },
+      { label: 'Bottom bars (B)', title: 'Bottom bars along the width (B)', value: '11 bars · 21.4 cm² required' },
+    ]);
+    expect(footingReinforcementText({ asL: 0, asB: 4.482, barsL: 0, barsB: 4 }, 'strip')).toEqual([
+      { label: 'Bottom bars', title: 'Bottom bars across the strip (per metre)', value: '4 bars/m · 4.48 cm²/m required' },
+    ]);
+  });
+  it('has its own cover among the project\'s design values, typed in mm and kept in m', () => {
+    const f = PROJECT_FIELDS.find((x) => x.key === 'footingCover')!;
+    expect(projectText(0.07, f.scale)).toBe('70');
+    expect(projectValue('70', f.scale)).toBe(0.07);
+  });
+  it('has the cover design\'s values among the project\'s: the aggregate and cmin,dur in mm kept in m, the working life in years', () => {
+    const f = (key: string) => PROJECT_FIELDS.find((x) => x.key === key)!;
+    expect(projectValue('32', f('aggregate').scale)).toBe(0.032);
+    expect(projectValue('25', f('coverDurability').scale)).toBe(0.025);
+    expect(projectText(0.025, f('coverDurability').scale)).toBe('25');
+    expect(projectValue('100', f('workingLife').scale)).toBe(100);
+  });
+
+  it('has the fire resistance R among the project\'s design values, typed in minutes as they are kept, and in a bar\'s own', () => {
+    const f = PROJECT_FIELDS.find((x) => x.key === 'fireResistance')!;
+    expect(projectText(90, f.scale)).toBe('90');
+    expect(projectValue('90', f.scale)).toBe(90);
+    expect(projectValue('', f.scale)).toBeNull();
+    expect(ownDesign({ fireResistance: 120, fireJunk: 1 }).fireResistance).toBe(120);
+    expect(ownDesign({ fireResistance: '120' }).fireResistance).toBeUndefined();
+  });
+});
+
 describe('the slabs\' and walls\' reinforcement', () => {
   it('keeps the largest of each layer over an element\'s pieces', () => {
     const s = (id: string, r: number): SurfaceCheckedDto => ({ ...member(id, 'slab', 0.5, { kind: 'slab', material: 'concrete' }), reinforcement: { asxBottom: r, asyBottom: r / 2, asxTop: 0, asyTop: 1 } });
@@ -108,11 +199,67 @@ describe('an element\'s checks and design values', () => {
   it('reads the own design values and drops what is not a number', () => {
     expect(ownDesign({ ky: 0.7, lcrZ: 'x', serviceClass: 2, system: 'end', junk: 1 })).toEqual({ ky: 0.7, kz: undefined, lcrY: undefined, lcrZ: undefined, llt: undefined, serviceClass: 2, system: 'end' });
     expect(ownDesign(null)).toEqual({});
+    // A column's own bracing for its effective length (GitHub #273).
+    expect(ownDesign({ bracing: 'unbraced' })).toEqual({ bracing: 'unbraced' });
+    // A ribbed slab's own ribs, as analysis.setDesign keeps them (issue #120): numbers as numbers, the blocks as their word.
+    expect(ownDesign({ ribSpacing: 0.5, ribWidth: 0.1, ribFlange: 0.05, ribAngle: 90, ribSpan: 4.3, ribTransverse: 1.5, ribBlocks: 'yes', ribJunk: 3 })).toEqual({
+      ribSpacing: 0.5, ribWidth: 0.1, ribFlange: 0.05, ribAngle: 90, ribSpan: 4.3, ribTransverse: 1.5, ribBlocks: 'yes',
+    });
+    // The second way of a waffle floor (issue #120): the ribs' way choice as its word, the second way's numbers as numbers.
+    expect(ownDesign({ ribWays: 'two', ribSpacing2: 0.6, ribWidth2: 0.12, ribSpan2: 4, ribWays2: 'x' })).toEqual({ ribWays: 'two', ribSpacing2: 0.6, ribWidth2: 0.12, ribSpan2: 4 });
+    // Whether a beam carries partitions (EN 1992-1-1 7.4.2(2)'s long-span factor) is read as its word; a number there is dropped.
+    expect(ownDesign({ partitions: 'yes' })).toEqual({ partitions: 'yes' });
+    expect(ownDesign({ partitions: 1 })).toEqual({});
+  });
+  it('reads a beam\'s joint as analysis.setDesign keeps it, and applies a typed width only within what the engine takes (issue #120, 6.2.5)', () => {
+    expect(ownDesign({ jointSurface: 'rough', jointWidth: 0.25, jointWidth2: 1 })).toEqual({ jointSurface: 'rough', jointWidth: 0.25 });
+    expect(ownDesign({ jointSurface: 2, jointWidth: '0.25' })).toEqual({});
+    expect(parseJointWidth('0,25')).toBe(0.25);
+    expect(parseJointWidth('')).toBeNull();
+    // analysis.setDesign refuses a width under 0.05 m or over 3 m: the field must not keep a text the model does not hold.
+    expect(parseJointWidth('0.04')).toBeUndefined();
+    expect(parseJointWidth('3.5')).toBeUndefined();
+    expect(parseJointWidth('wide')).toBeUndefined();
   });
   it('reads a typed value: empty is the default, a comma is a point, words are refused', () => {
     expect(parseDesignValue('')).toBeNull();
     expect(parseDesignValue(' 0,7 ')).toBe(0.7);
     expect(parseDesignValue('abc')).toBeUndefined();
+  });
+  it('applies a typed fire resistance only within what the engine takes (0 to 240 minutes), so a refused one is put back (review of the fire resistance change)', () => {
+    // analysis.setDesign refuses fireResistance 300 and -30; the field must not keep a text the model does not hold.
+    expect(parseFireResistance('300')).toBeUndefined();
+    expect(parseFireResistance('-30')).toBeUndefined();
+    expect(parseFireResistance('240')).toBe(240);
+    expect(parseFireResistance('0')).toBe(0);
+    // The project's field shows 4 significant digits: a fraction of a minute would be stored and shown as another number.
+    expect(parseFireResistance('60.001')).toBeUndefined();
+    expect(parseFireResistance('90,5')).toBeUndefined();
+    expect(parseFireResistance('90')).toBe(90);
+    expect(parseFireResistance('')).toBeNull();
+    expect(parseFireResistance('abc')).toBeUndefined();
+  });
+  it('applies a typed rib value only within what the engine takes, so a refused one is put back (issue #120 review)', () => {
+    // analysis.setDesign refuses ribSpacing 5 (0.1 to 3 m): the field must not keep a text the model does not hold.
+    expect(parseRibValue('ribSpacing', '5')).toBeUndefined();
+    expect(parseRibValue('ribSpacing', '0,5')).toBe(0.5);
+    expect(parseRibValue('ribSpacing', '')).toBeNull();
+    expect(parseRibValue('ribWidth', '0.01')).toBeUndefined();
+    expect(parseRibValue('ribFlange', '0.6')).toBeUndefined();
+    expect(parseRibValue('ribAngle', '181')).toBeUndefined();
+    expect(parseRibValue('ribAngle', '180')).toBe(180);
+    expect(parseRibValue('ribSpan', '0.4')).toBeUndefined();
+    expect(parseRibValue('ribSpan', '51')).toBeUndefined();
+    expect(parseRibValue('ribTransverse', '0.05')).toBeUndefined();
+    expect(parseRibValue('ribTransverse', 'abc')).toBeUndefined();
+    // The waffle's second way takes the first way's ranges (DesignSettings.Numbers).
+    expect(parseRibValue('ribSpacing2', '5')).toBeUndefined();
+    expect(parseRibValue('ribSpacing2', '0,6')).toBe(0.6);
+    expect(parseRibValue('ribSpacing2', '')).toBeNull();
+    expect(parseRibValue('ribWidth2', '0.01')).toBeUndefined();
+    expect(parseRibValue('ribWidth2', '1')).toBe(1);
+    expect(parseRibValue('ribSpan2', '0.4')).toBeUndefined();
+    expect(parseRibValue('ribSpan2', '50')).toBe(50);
   });
   it('turns the project\'s values into the fields\' units and back', () => {
     expect(projectText(0.03, 1000)).toBe('30');
@@ -133,6 +280,8 @@ describe('the buckling lengths', () => {
     expect(lengthSource({ source: 'alpha' })).toBe('αcr');
     expect(lengthSource({ source: 'k' })).toBe('k');
     expect(lengthSource({ source: 'given' })).toBe('given');
+    // A concrete column's length from its end restraints names the clause (GitHub #273).
+    expect(lengthSource({ source: 'restraints' })).toBe('5.8.3.2');
   });
   it('tells both candidates in the tooltip', () => {
     const t = lengthAxisText('y-y', axis);

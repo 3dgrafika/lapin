@@ -3,14 +3,15 @@
 import { ArrowLeftRight, CornerDownRight, Grid3x3, Layers3, Slash } from 'lucide-react';
 import { BeamIcon, ColumnIcon, CurvedBeamIcon, PadFootingIcon, PadsUnderColumnsIcon, PileCapIcon, PileIcon, PilesUnderFootingsIcon, StripFootingIcon } from '../../icons';
 import { columnSnapPoints, underColumnsArgs } from './padLevel';
-import type { Grip, LapinModule, RefLine, ToolDef } from '../../platform/module';
+import type { Gesture, Grip, LapinModule, RefLine, ToolDef } from '../../platform/module';
 import { flipAcross, pathGrips, pathRef, pt, withSplit } from '../../viewport/gripKit';
 import { arcOf } from '../../viewport/arc';
-import { typeOf, usageOf } from '../../engine/model';
+import { num, typeOf, usageOf } from '../../engine/model';
+import { BeamPlaceOption, beamGrips3d, beamPlaceArgs, beamSectionGrips, heightArgs, placesInSpace } from './beamPlace';
 import { activate } from '../../platform/modules';
 import { TypeOption, typeArg, useTypePick } from './typePick';
 import { AnchorPicker } from '../../shell/AnchorPicker';
-import { COLUMN_TOOL, columnGhost, columnInsertion } from './columnAnchor';
+import { COLUMN_TOOL, columnBox, columnGhost, columnHeight, columnInsertion, leanFromTop, leanGhost } from './columnAnchor';
 import type { NodeDto } from '../../engine/protocol';
 import { notify, useUi } from '../../app/store';
 import { ensureStorey, execute, useSession } from '../../engine/session';
@@ -23,7 +24,8 @@ import { arcAlias, chainTool, setChainMode } from '../core/chainTool';
 import { openTypeDialog } from '../../shell/typeToEdit';
 import { DimRefChoice } from '../../viewport/LineTempDims';
 import { MemberDims } from './MemberTempDims';
-import { BeamOffsetOption, ColumnOffsetOption, beamArgs, columnArgs } from './beamOptions';
+import { BeamToolProperties, ColumnToolProperties } from './toolProps';
+import { BeamOffsetOption, BeamSlopeOption, ColumnLeanOption, ColumnOffsetOption, ColumnTopClickOption, beamArgs, columnArgs, columnLeanArgs, columnTopArgs, useColumnTopClick } from './beamOptions';
 import { PileCapOption, PileOffsetOption, capArgs, pileArgs, setPilePrefs, usePilePrefs } from './pileOptions';
 import { underFootingsArgs, underFootingsIds } from './piles';
 import { ask, numberField } from '../../shell/AskBox';
@@ -38,13 +40,37 @@ const column: ToolDef = {
   id: 'structure.column', label: 'Column', icon: ColumnIcon, shortcut: 'CL',
   // The point of the column's box at the cursor (forum topic 226): its centre, a corner or an edge's middle; F4 steps through them.
   anchor: 'box',
-  gesture: { kind: 'point', ghost: columnGhost },
-  options: () => <><TypeOption kind="column" /><ColumnOffsetOption /><AnchorPicker tool={COLUMN_TOOL} kind="box" /><DimRefChoice /></>,
-  complete: async ({ points: [c] }, ctx) => { const p = columnInsertion(c); await ctx.execute('structure.addColumn', { storeyId: ctx.storeyId, x: p.x, y: p.y, ...typeArg('column'), ...columnArgs() }); },
+  properties: ColumnToolProperties,
+  // One click, or with the bar's Top by click two: the base point, then the top's (docs/plan-slanted-members.md S3–S4), the lean
+  // shown as it would stand while the cursor moves.
+  get gesture(): Gesture {
+    return useColumnTopClick.getState().on
+      ? { kind: 'twoPoints', hint: 'base point, then where its top stands', body: ({ a, b }) => { const o = columnInsertion(a); const l = leanFromTop(a, b, columnHeight()); return leanGhost(o, columnBox(), l.lean || null, l.toward, columnHeight()); } }
+      : { kind: 'point', ghost: columnGhost };
+  },
+  mode: () => (useColumnTopClick.getState().on ? 'top' : 'point'),
+  options: () => <><TypeOption kind="column" /><ColumnOffsetOption /><ColumnLeanOption /><ColumnTopClickOption /><AnchorPicker tool={COLUMN_TOOL} kind="box" /><DimRefChoice /></>,
+  // The bar's Lean and Towards (docs/plan-slanted-members.md S3): the column leans from its base point; a top clicked gives both.
+  complete: async ({ points: [c, top] }, ctx) => {
+    const p = columnInsertion(c);
+    const lean = top ? columnTopArgs(c, top, p) : columnLeanArgs();
+    await ctx.execute('structure.addColumn', { storeyId: ctx.storeyId, x: p.x, y: p.y, ...typeArg('column'), ...columnArgs(), ...lean });
+  },
 };
 const beam: ToolDef = chainTool({
-  id: 'structure.beam', label: 'Beam', icon: BeamIcon, shortcut: 'BM', more: () => <><TypeOption kind="beam" /><BeamOffsetOption /><DimRefChoice /></>,
-  line: async (a, b, ctx) => { await ctx.execute('structure.addBeam', { storeyId: ctx.storeyId, x1: a.x, y1: a.y, x2: b.x, y2: b.y, ...typeArg('beam'), ...beamArgs() }); },
+  id: 'structure.beam', label: 'Beam', icon: BeamIcon, shortcut: 'BM', properties: BeamToolProperties, more: () => <><TypeOption kind="beam" /><BeamOffsetOption /><BeamSlopeOption /><BeamPlaceOption /><DimRefChoice /></>,
+  // A straight beam takes the bar's End top or Slope (decision 3783); a curved one stays level (an arc cannot slope yet).
+  // On a section, an elevation or a reference plane its clicks are its ends in the model; in 3D an end snapped off the level gives its height (S2).
+  line: async (a, b, ctx, input) => {
+    const ui = useUi.getState();
+    const view = ctx.viewId ? useSession.getState().nodes.get(ctx.viewId) : undefined;
+    if (ui.view === 'drawing' && placesInSpace(view)) {
+      await ctx.execute('structure.addBeam', { viewId: ctx.viewId, storeyId: ctx.storeyId, a: [a.x, a.y], b: [b.x, b.y], ...typeArg('beam'), ...beamPlaceArgs() });
+      return;
+    }
+    const level = num(useSession.getState().nodes.get(ctx.storeyId), 'elevation');
+    await ctx.execute('structure.addBeam', { storeyId: ctx.storeyId, x1: a.x, y1: a.y, x2: b.x, y2: b.y, ...typeArg('beam'), ...beamArgs(a, b), ...(ui.view === '3d' ? heightArgs(input?.heights, level) : {}), ...beamPlaceArgs() });
+  },
   arc: async (a, b, p, ctx) => { await ctx.execute('structure.addBeam', { storeyId: ctx.storeyId, x1: a.x, y1: a.y, x2: b.x, y2: b.y, x3: p.x, y3: p.y, ...typeArg('beam'), ...beamArgs() }); },
 });
 /** The old Curved beam: the Beam tool, in Arc. */
@@ -186,7 +212,9 @@ const structure: LapinModule = {
   editType: Object.fromEntries(['IfcColumnType', 'IfcBeamType', 'IfcFootingType', 'IfcPileType'].map((c) => [c, (id: string) => openTypeDialog('structureTypes', id)])),
   // A selected column's or beam's temporary dimensions, read-only while one is placed or drawn (decision 733).
   planOverlays: [MemberDims],
-  grips: { IfcBeam: memberGrips, IfcFooting: (n) => (n.props.start ? memberGrips(n) : []), IfcColumn: pointGrip, IfcPile: (n) => pointGrips(n, 'structure.updatePile') },
+  // A sloped beam's end heights (S2): dragged in 3D and in a section or an elevation that sees it along.
+  grips3d: { IfcBeam: beamGrips3d },
+  grips: { IfcBeam: (n, v) => [...memberGrips(n), ...beamSectionGrips(n, v)], IfcFooting: (n) => (n.props.start ? memberGrips(n) : []), IfcColumn: pointGrip, IfcPile: (n) => pointGrips(n, 'structure.updatePile') },
   references: { IfcBeam: pathRefs, IfcFooting: (n) => (n.props.start ? pathRefs(n) : []) },
   // Create similar: the element's tool with its type (a beam's or a strip's arc too; a strip with its wall when its type has one).
   similar: {

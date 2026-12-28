@@ -51,6 +51,9 @@ public sealed class MepModule : ILapinModule
         Frames.Register(r);
         // The electrical calculation in the open module (decisions 3254, 3258–3260): loads, currents, voltage drop, the check.
         ElectricalModule.Register(r);
+        PlumbingModule.Register(r);
+        VentilationModule.Register(r);
+        HeatingModule.Register(r);
         DeviceTypes.Register(r);
         // Ports of the user's own on a node or its type, placed anywhere on its body (decisions 2325–2326).
         NodePorts.Register(r);
@@ -61,6 +64,8 @@ public sealed class MepModule : ILapinModule
         r.Service<IElementUpdate>(placement);
         RegisterLayout(r);
         r.Service<IIfcNetwork>(new MepNetwork());
+        // The IFC class, predefined type and object type of nodes, runs, carriers and their types, as the user chooses (forum topic 451, Mike's point 1).
+        r.Service<IIfcReclassable>(new MepIfcClasses());
         // Split, Trim/Extend and Offset on runs (audit §15).
         r.Service<IPolylinePieces>(new RunPieces());
         // Runs in the cut order (decision 293): over walls (50), roofs (55) and floors (60), under beams, columns and footings;

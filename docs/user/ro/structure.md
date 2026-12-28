@@ -11,11 +11,72 @@ Tabul **Structură** are cadrele și fundațiile.
 ## Cadre
 
 - **Stâlp** (<kbd>CL</kbd>): un clic unde stă. Un stâlp merge de la nivelul lui la nivelul de deasupra. **Decalaj la bază** din bara uneltei fixează, înainte de plasare, unde stă baza stâlpilor față de nivelul lor: 0 îi așază pe nivel, o valoare negativă îi coboară (într-o fundație, de pildă); e același câmp ca **Decalaj la bază** din Proprietăți, folosește unitățile proiectului și se păstrează pe acest calculator. Ca la câmpul din Proprietăți, stâlpul își păstrează înălțimea, deci capul lui se mută cu același decalaj; ca să-i ții capul pe nivelul de deasupra, dă-i o **Înălțime** proprie în Proprietăți sau leagă-i capul.
+- **Proprietățile uneltei** (fila care se deschide odată cu unealta): cât timp **Stâlp** sau **Grindă** e pornită, arată ce primește următorul element: **Tipul** lui (cel implicit al proiectului sau unul din tipurile lui, cu **Editează tipurile…** alături), **Decalaj la bază** la stâlp, **Decalaj la partea de sus**, **Sus la capăt** și **Pantă** la grindă. Sunt aceleași câmpuri ca în bara liniei de comandă, deci o schimbare dintr-una se vede în cealaltă.
 - **Grindă** (<kbd>BM</kbd>): un clic la fiecare capăt; cu **Arc** în bara liniei de comandă (**Linie** / **Arc**), dai clic pe cele două capete, apoi pe un punct prin care trece arcul. **Grindă curbă** (<kbd>BC</kbd>) pornește unealta Grindă deja pe **Arc**. **Decalaj sus** din bara uneltei fixează, înainte de plasare, unde stă fața de sus a grinzilor față de partea de sus a nivelului lor (de unde începe nivelul de deasupra): 0 o pune acolo, o valoare negativă o coboară; e același câmp ca **Decalaj sus** din Proprietăți, folosește unitățile proiectului și se păstrează pe acest calculator.
   O grindă atârnă de nivelul de deasupra: fața ei de sus e la partea de sus a nivelului ei (**Cota superioară** a nivelului, unde începe nivelul de deasupra). **Proprietăți → Amplasare → Decalaj sus (de la nivelul de deasupra)** o mută de acolo: 0 îi ține fața de sus pe nivelul de deasupra, −50 o coboară cu 50 mm; **Cota superioară** arată unde e fața ei de sus față de ±0,00 și o poți scrie pe aceea. Dacă o grindă nu e unde te aștepți, verifică întâi înălțimile nivelurilor ([Niveluri](levels.md)).
 - **Stâlpi pe axe** pune câte un stâlp la fiecare intersecție a axelor. Axele le desenezi cu **Adnotări → Axă** (<kbd>GR</kbd>).
 
 **Schimbarea tipului și a mărimii unui stâlp sau a unei grinzi.** Selectează-l: **Proprietăți → Model (3D) → Structură** are **Tipul** lui (mai multe selectate se schimbă împreună) și materialul. Mărimea secțiunii ține de tip: **Tipuri de structură…** de lângă listă o schimbă pentru toate elementele tipului sau face un tip nou pentru acesta.
+
+## Grinzi înclinate
+
+O grindă poate fi înclinată: dă-i capătului o față de sus a lui. Grinzile înclinate de beton de sub căpriorii unui acoperiș, cadrul unei mansarde, grinda înclinată a unui portal se desenează cu aceeași unealtă **Grindă**, în plan.
+
+- **În bara uneltei**: **Sus la capăt** e fața de sus a capătului grinzii (al doilea clic), măsurată ca **Decalaj sus**, de la partea de sus a nivelului ei; gol lasă grinda orizontală. Sau scrie-i **Panta**, în % sau ° (`25%`, `14°`): fața de sus a capătului se calculează pentru fiecare grindă desenată, urcând de la primul clic la al doilea (o pantă negativă coboară). Fixarea uneia o golește pe cealaltă; amândouă se păstrează pe acest calculator.
+- **În Proprietăți** (selectează grinda: **Proprietăți → Model (3D) → Dimensiuni**): **Decalaj sus** e al începutului, **Decalaj sus (capăt)** al capătului, amândouă măsurate de la partea de sus a nivelului grinzii (la o grindă orizontală **Decalaj sus (capăt)** e gol: scrie o valoare ca s-o înclini, golește-l ca grinda să fie din nou orizontală); **Panta** arată panta calculată din cele două și din lungimea în plan și primește una nouă în % sau °: fiecare grindă selectată își ia fața de sus a capătului din propria lungime, într-un singur pas de anulare. **Linia de referință** spune ce linie a secțiunii dau cotele: **sus** (de obicei), **centru** sau **jos** (util când grinda stă pe un intrados înclinat).
+- **Dintr-un script sau de la un agent AI** (Python, serverul MCP): `structure.addBeam` primește cotele capetelor în model ca `z1` și `z2` (sau `topOffset` și `topOffsetEnd` de la partea de sus a nivelului), iar `structure.setBeamEnds` le schimbă pe ale unei grinzi existente: `{"ids": [...], "z1": 3.0, "z2": 4.5}` fixează cotele în model ale începutului și capătului, doar una o păstrează pe cealaltă, într-un singur pas de anulare; `structure.setBeamSlope` primește o pantă (`0.25` înseamnă 25 %).
+- **Secțiunea rămâne perpendiculară pe grindă**, cum e turnată o grindă înclinată: o grindă de 250 × 400 are 400 înălțime perpendicular pe pantă, deci e mai înaltă măsurată pe verticală (400 / cos α). Fețele laterale rămân verticale și **capetele sunt tăiate vertical**: două jumătăți care se întâlnesc la coamă se îmbină pe o față verticală, iar colțurile și îmbinările în T cu alte grinzi în plan merg ca la grinzile orizontale.
+- **Stâlpi**: o grindă înclinată se oprește la fața unui stâlp pe care îl întâlnește la înălțimea ei de acolo, ca o grindă orizontală.
+- **Cantitățile** iau **lungimea reală** pe pantă: o grindă de 6 m în plan care urcă 1,5 m are 6,185 m, iar volumul ei e secțiunea înmulțită cu lungimea aceasta.
+- **IFC**: grinda e un IfcBeam cu axa în spațiu (o linie 3D prin cele două capete) și corpul profilului extrudat pe pantă și tăiat vertical la capete; fața de sus a capătului merge în setul `Lapin_Intent`, așa că Lapin o citește înapoi ca aceeași grindă înclinată.
+- Încă nu: o grindă **curbă** nu poate fi înclinată (rămâne orizontală la înălțimea începutului, iar Proprietățile spun de ce), iar variația de înălțime a unei grinzi metalice nu se construiește pe o grindă înclinată (capetele metalice și găurile da). O grindă care urmează acoperișul când acesta se schimbă urmează.
+
+![Două grinzi înclinate care se întâlnesc la coamă între doi stâlpi](shots/structure-sloped-beam-3d.webp)
+
+![Panta unei grinzi înclinate în Proprietăți](shots/structure-sloped-beam-properties.webp)
+
+![Sus la capăt și Panta în unealta Grindă](shots/structure-sloped-beam-tool.webp)
+
+### Grinzi în secțiuni, fațade și 3D
+
+- **Pe o secțiune, o fațadă sau un plan de referință** unealta **Grindă** desenează unde dai clic: cele două clicuri sunt capetele grinzii în model, la cotele lor, așa că grinda unui portal sau grinda înclinată a unei mansarde se desenează cum se vede. Grinda merge pe nivelul care îi ține capătul de jos (o față de sus aflată pe un nivel ține de nivelul de sub el). **Linie de referință** din bara uneltei spune ce linie a grinzii dau clicurile: **Sus**, **Centru** sau **Jos** (de pildă o desenezi după intrados, sub un tavan înclinat). Prinde-te de ce arată vederea: partea de sus a unui stâlp, capătul altei grinzi, fața de dedesubt a unui acoperiș.
+- **În vederea 3D** un capăt prins de ceva aflat în afara nivelului (colțul de sus al unui stâlp, capătul unei grinzi, colțul unui acoperiș) ia cota aceea; un capăt dat cu clic pe nivel ia **Decalaj sus** sau **Sus la capăt** din bară, ca în plan.
+- **Sub acoperiș**: bifează-l în bara uneltei și fiecare grindă pusă trece sub acoperișul de deasupra ei: ambele fețe de sus pe fața de dedesubt a acoperișului la capete (cea mai joasă pe lățimea grinzii, ca nicio muchie să nu iasă prin el), minus decalajul scris lângă. Pentru grinzi deja desenate, selectează-le și dă clic dreapta: **Pune sub acoperiș** face la fel, într-un singur pas de anulare (**…, cu un decalaj…** întreabă cât de jos); cu un acoperiș sau o placă selectate împreună cu ele, scrie **Pune sub acoperișul sau placa selectată**. Se face o singură dată: dacă acoperișul se schimbă apoi, grinda rămâne unde e.
+- **Trage cotele capetelor**: selectează o grindă dreaptă și trage în sus sau în jos mânerul de la oricare capăt, în 3D sau într-o secțiune ori fațadă care o vede în lung; fiecare tragere e un pas de anulare.
+- **Tăieturile capetelor**: în **Proprietăți**, **Tăietura la început** și **Tăietura la capăt** spun cum e tăiat capătul liber al unei grinzi înclinate: **vertical** (gol, obișnuit: o față verticală), **în echer** cu grinda sau **orizontal** (o față orizontală: grinda stă pe un reazem la cota aceea, sau sub o placă orizontală la partea ei de sus). Tăietura trece prin punctul capătului de pe linia de referință. Un capăt îmbinat păstrează tăietura îmbinării, iar un capăt oprit la fața unui stâlp se oprește acolo; un capăt orizontal pe o pantă atât de mică încât ar trece de punctul lui cu mai mult de jumătate din grindă e tăiat vertical, iar Proprietățile spun de ce. Cantitățile urmează: lungimea e axa centrală a grinzii între cele două fețe de capăt, deci volumul rămâne secțiunea înmulțită cu lungimea.
+- **Convertește în…** pe o secțiune sau o fațadă (desenează liniile cu **Desen**, selectează-le, **Convertește în… → Grinzi**): fiecare bucată dreaptă devine o grindă între cele două capete ale ei, înclinată când au cote diferite; **Linia desenată** spune ce linie a grinzii sunt liniile, iar o bucată mai abruptă decât **Bucata cea mai abruptă făcută grindă** (60° implicit) rămâne cum e desenată.
+- **Grinzi metalice**: o grindă înclinată cu profil metalic își ia capetele metalice (tăietură, prelungire, decupare) și găurile pe pantă.
+
+![Cele două grinzi înclinate ale unui portal desenate pe o secțiune, una selectată cu mânerele cotelor capetelor](shots/structure-beam-in-section.webp)
+
+![Linie de referință și Sub acoperiș în unealta Grindă](shots/structure-beam-tool-place.webp)
+
+![Grinzi puse sub un acoperiș în 3D, una cu un capăt orizontal](shots/structure-beam-under-roof.webp)
+
+![O grindă orizontală selectată: clicul dreapta oferă Pune sub acoperiș](shots/structure-beam-under-roof-menu.webp)
+
+## Stâlpi înclinați
+
+Un stâlp se poate înclina: cei doi stâlpi ai unui cadru portal înclinați spre grinda înclinată de deasupra lor, un stâlp oblic sub o copertină.
+
+- **În bara uneltei Stâlp** (și în **Proprietățile uneltei**): **Înclinare** e cât se înclină stâlpul față de verticală, în grade (0 până la 60; gol pentru un stâlp vertical), iar **Spre** direcția în plan spre care se înclină, în grade față de axa x (0 est, 90 nord). Stâlpul se înclină din **punctul bazei**, punctul pe care dai clic: baza lui rămâne pe fundație. Cât timp îl așezi, planul îl arată cum va sta: tăietura lui la bază, tăietura la vârf mutată de înclinare și săgeata de înclinare între ele.
+- **Vârful prin clic** în aceeași bară: unealta ia două clicuri, punctul bazei, apoi locul vârfului în plan; înclinarea și direcția ei se calculează din înălțimea stâlpului (a tipului, altfel a nivelului), iar planul arată stâlpul înclinat spre cursor înainte de al doilea clic.
+- **În Proprietăți** (selectează stâlpul: **Proprietăți → Model (3D) → Dimensiuni**): **Înclinare**, **Înclinat spre**, **Tăietura la bază** și **Tăietura la vârf**. Mai mulți stâlpi selectați se schimbă împreună. **Înclinat spre** e absolut: rotirea secțiunii cu **Rotire** nu îi mută înclinarea; rotirea sau oglindirea stâlpului în model îi rotește înclinarea odată cu el.
+- **Înălțimea lui rămâne verticală**: un stâlp de 3 m înclinat cu 10° merge tot de la nivelul lui la nivelul de deasupra; vârful lui stă la 3 · tg 10° = 0,529 m de punctul bazei, iar **lungimea lui reală** e 3 / cos 10° = 3,046 m.
+- **Secțiunea lui rămâne în echer cu axa**, rotită în jurul ei de rotirea lui, ca la un stâlp turnat înclinat.
+- **Capetele lui sunt orizontale** implicit (stă pe fundația izolată și sub placă); **Tăietura la bază** și **Tăietura la vârf** le pot face **în echer** cu axa. Un capăt **atașat** de o placă, un acoperiș sau o grindă îl urmează de-a lungul axei înclinate, ca la un stâlp vertical.
+- **Grinzile** se opresc la fața unui stâlp înclinat, la înălțimea lor, ca la un stâlp vertical.
+- **Dintr-un script sau de la un agent AI**: `structure.addColumn` primește `lean` și `leanToward`, sau punctul vârfului în plan `topX`, `topY` (calculate din înălțimea stâlpului), și `baseCut`, `topCut`.
+- **Convertește în…** pe o secțiune sau o fațadă (desenează liniile cu **Desen**, selectează-le, **Convertește în… → Stâlpi**): fiecare bucată dreaptă mai abruptă de 45° devine un stâlp care stă pe capătul de jos, înalt cât urcă bucata, înclinat spre capătul de sus; o bucată aflată la cel mult **Bucăți verticale în limita a** (1° implicit) de verticală rămâne verticală, iar o bucată mai culcată e lăsată cum e desenată (fă-o grindă).
+- **În plan** stâlpul e tăiat unde îl taie planul, iar simbolul lui arată o **săgeată de înclinare** de la punctul bazei spre vârf.
+- **Cantitățile** iau lungimea reală; volumul e secțiunea ori acea lungime. **IFC**: un IfcColumn a cărui axă merge în spațiu (o linie 3D de la bază la vârf) și al cărui corp e profilul extrudat de-a lungul axei și tăiat de planele capetelor; înclinarea lui merge în setul `Lapin_Intent`, așa că Lapin îl citește înapoi ca același stâlp înclinat.
+- Încă nu: un stâlp cu **capitel sau îngroșare de placă**, cu **straturi de finisaj** sau cu **capete metalice** rămâne vertical (înclinarea i se păstrează, iar Proprietățile spun de ce); analiza îi ia axa înclinată (vezi [Calculul](analysis.md#ce-se-calculează)), iar etrierii și barele tipului îi urmează axa (vezi [Armarea](rebar.md#etrierii-pe-tipul-de-grindă-sau-de-stâlp)).
+
+![Un cadru portal: doi stâlpi înclinați pe fundații izolate și o grindă înclinată peste ei](shots/structure-portal-frame.webp)
+
+![Înclinarea, direcția și tăieturile capetelor unui stâlp înclinat în Proprietăți](shots/structure-leaning-column-properties.webp)
+
+![Înclinare și Spre în bara uneltei Stâlp](shots/structure-leaning-column-tool.webp)
 
 ## Ferme și cadre din linii
 

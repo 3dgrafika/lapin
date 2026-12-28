@@ -13,7 +13,7 @@ const GROUPS: { mod: string; tab: string; group: string; max: number; ids: strin
   { mod: 'steel', tab: 'steel', group: 'Members', max: 2, ids: ['steel.member', 'steel.column', 'steel.joist', 'steel.convert'] },
   { mod: 'steel', tab: 'steel', group: 'Ends', max: 1, ids: ['steel.mitre', 'steel.fit'] },
   { mod: 'steel', tab: 'steel', group: 'Schedules', max: 1, ids: ['steel.members', 'steel.parts'] },
-  { mod: 'rebar', tab: 'rebar', group: 'Bars', max: 5, ids: ['rebar.straight', 'rebar.L', 'rebar.U', 'rebar.stirrup', 'rebar.tie', 'rebar.dot', 'rebar.polyline', 'rebar.userShape', 'rebar.alongEdges', 'rebar.asSection', 'rebar.split'] },
+  { mod: 'rebar', tab: 'rebar', group: 'Bars', max: 5, ids: ['rebar.straight', 'rebar.L', 'rebar.U', 'rebar.stirrup', 'rebar.tie', 'rebar.dot', 'rebar.polyline', 'rebar.userShape', 'rebar.alongEdges', 'rebar.spreadLine', 'rebar.asSection', 'rebar.split'] },
   { mod: 'rebar', tab: 'rebar', group: 'Sets', max: 1, ids: ['rebar.set', 'rebar.setRegion'] },
   { mod: 'rebar', tab: 'rebar', group: 'Schedule', max: 5, ids: ['rebar.schedule', 'rebar.bendingSchedule', 'rebar.shapes'] },
   { mod: 'civil', tab: 'site', group: 'Terrain', max: 10, ids: ['civil.terrainOutline', 'civil.terrainPicked', 'civil.splitTerrain', 'civil.mergeTerrains', 'civil.landxml', 'civil.landxmlExport'] },
@@ -38,6 +38,7 @@ const GROUPS: { mod: string; tab: string; group: string; max: number; ids: strin
   { mod: 'drafting', tab: 'annotate', group: 'Sheets', max: 3, ids: ['cad.revcloud'] },
   { mod: 'drafting', tab: 'annotate', group: 'Dimension', max: 6, ids: ['cad.dimAdd', 'cad.dimDel'] },
   { mod: 'analysis', tab: 'structure', group: 'Loads', max: 4, ids: ['analysis.areaLoad', 'analysis.lineLoad', 'analysis.pointLoad', 'analysis.importLoads', 'analysis.importCases'] },
+  { mod: 'analysis', tab: 'structure', group: 'Supports', max: 1, ids: ['analysis.support', 'analysis.support.fixed', 'analysis.support.pinned', 'analysis.support.roller', 'analysis.support.rollerAlongX', 'analysis.support.rollerAlongY', 'analysis.support.custom'] },
   { mod: 'phases', tab: 'manage', group: 'Phase of selection', max: 1, ids: ['phases.created', 'phases.demolish', 'phases.temporary'] },
   { mod: 'core', tab: 'view', group: 'Panels', max: 1, ids: ['view.panels.default', 'view.panels.swapped', 'view.panels.bothLeft', 'view.panels.bothRight', 'view.panels.floatBrowser', 'view.panels.floatProps'] },
   { mod: 'core', tab: 'view', group: 'Render', max: 3, ids: ['view.render', 'view.renderSettings', 'view.renderMovie', 'view.renderQueue'] },
@@ -108,7 +109,7 @@ describe('Ribbon pulldowns of every tab (forum topic 439)', () => {
       expect(g.tools.length, `Draft/${g.label}`).toBe(0);
       expect((g.small ?? []).length, `Draft/${g.label}`).toBeLessThanOrEqual(9);
     }
-    const ids = ['cad.line', 'cad.pline', 'cad.spline', 'cad.rect', 'cad.circle', 'cad.arc', 'cad.ellipse', 'cad.revcloud', 'cad.move', 'cad.copy', 'cad.rotate', 'cad.mirror', 'cad.stretch', 'cad.scale', 'cad.array', 'cad.erase', 'cad.offset', 'cad.trim', 'cad.extend', 'cad.fillet', 'cad.chamfer', 'cad.join', 'cad.explode', 'cad.divide', 'cad.measureAlong', 'cad.symbol', 'cad.saveSymbol', 'cad.linework', 'drafting.convert', 'drafting.convertLayers', 'drafting.layers', 'drafting.importDxf', 'drafting.importTrace', 'drafting.order.front', 'drafting.orderSteps'];
+    const ids = ['cad.line', 'cad.pline', 'cad.spline', 'cad.rect', 'cad.circle', 'cad.arc', 'cad.ellipse', 'cad.freehand', 'cad.revcloud', 'cad.wipeout', 'cad.move', 'cad.copy', 'cad.rotate', 'cad.mirror', 'cad.stretch', 'cad.scale', 'cad.array', 'cad.erase', 'cad.offset', 'cad.trim', 'cad.extend', 'cad.fillet', 'cad.connect', 'cad.chamfer', 'cad.join', 'cad.explode', 'cad.divide', 'cad.measureAlong', 'cad.symbol', 'cad.saveSymbol', 'cad.linework', 'drafting.convert', 'drafting.convertLayers', 'drafting.layers', 'cad.layerVis', 'drafting.importDxf', 'drafting.importTrace', 'drafting.order.front', 'drafting.orderSteps'];
     const inside = new Set(flat(draft.groups.flatMap((g) => [...g.tools, ...(g.small ?? [])])).map((t) => t.id));
     for (const id of ids) { expect(findTool(id), id).toBeTruthy(); }
     expect([...inside].filter((id) => ids.includes(id)).length).toBeGreaterThan(30);

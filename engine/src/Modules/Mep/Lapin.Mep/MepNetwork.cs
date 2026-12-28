@@ -19,7 +19,7 @@ public sealed class MepNetwork : IIfcNetwork
             var service = system != null ? Lapin.Mep.Systems.Service(system) : null;
             foreach (var p in Nodes.Ports(m, e))
             {
-                var svc = p.Port.Service == "*" ? service ?? Services.Heating : p.Port.Service;
+                var svc = p.Port.Service == "*" || p.Port.Air && service != null && Services.IsAir(service) ? service ?? Services.Heating : p.Port.Service;
                 yield return new IfcPort(p.Port.Key, p.At, p.Dir, FlowOf(p.Port.Flow), KindOf(svc), SystemTypeOf(svc));
                 // A port that takes several runs: an IfcDistributionPort connects to one other port, so each run beyond the first
                 // has its own at the same place, named after the run (its GlobalId stays while the run stays on it).
@@ -74,6 +74,8 @@ public sealed class MepNetwork : IIfcNetwork
             n.Id + "/leg", $"{n.Name} ({n.Str(SwitchLegs.LetterKey)})", "LIGHTING", [n.Id, .. (SwitchLegs.PartnerOf(n) is { } p && m.Get(p) != null ? [p] : Array.Empty<string>()), .. SwitchLegs.LightsOf(n).Where(l => m.Get(l) != null)], "IFCDISTRIBUTIONCIRCUIT")))
         // Each electrical circuit (decision 3260): an IfcDistributionCircuit of its runs and loads.
         .Concat(ElectricalModule.Circuits(m));
+
+    public IEnumerable<IfcNestedElement> Nested(IModelView m) => ElectricalModule.Devices(m);
 
     /// <summary>The ports of the runs beyond the first on a port that takes several: <c>in/&lt;run id&gt;</c> (a run's start and end on one port: <c>…/start</c>).</summary>
     static Dictionary<(string Run, string End), string> ExtraKeys(IModelView m, Entity node, string key)

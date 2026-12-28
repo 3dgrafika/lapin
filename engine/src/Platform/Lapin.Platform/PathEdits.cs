@@ -56,7 +56,8 @@ public interface ISplitFollower
 /// <item><c>element.trimExtend</c>: one end brought to a boundary, Revit's Trim/Extend: the element is picked on the part to keep,
 /// and the end on the other side of the boundary (or the end nearer it, when it lies past the element) goes to it. The boundary
 /// is another element's axis, or the face of it nearer (or farther from) the part kept, or a drafted line or arc. A curved
-/// element is carried on along its circle.</item>
+/// element is carried on along its circle. A boundary within <see cref="EndReach.MinAngle"/> of parallel to a straight axis is
+/// refused, and so is an end carried on farther than <see cref="EndReach.MaxCarry"/> (forum topic 516).</item>
 /// <item><c>element.offset</c>: a parallel copy at a distance, on the side picked (a curved element's copy is concentric), measured
 /// from the axis or between the faces; the copy keeps what a copy keeps (openings and fills too).</item>
 /// </list>
@@ -81,6 +82,11 @@ public static class PathEdits
         r.Command("element.trimExtend", "Trim or extend element", (ctx, a) => TrimExtend(ctx, a));
         // {id, side: [x, y], distance | through: true, from?: axis | face} → {id}.
         r.Command("element.offset", "Offset element", (ctx, a) => Offset(ctx, a));
+        // Continue path (forum topic 421, item 7): {id, end: "start" | "end", points: [[x, y]…] drawn outwards from that end,
+        // rises?: [one per new segment, left positive]} → {id}. Railings, MEP runs, paths and roads (IPolylinePieces).
+        r.Command("element.continue", "Continue path", (ctx, a) =>
+            Polyline(ctx, a) is { } poly ? PolylineEdits.Continue(ctx, a, poly.Item1, poly.Item2)
+            : throw new CommandException(ctx.Model.Get((string?)a["id"] ?? "") is { } e ? $"„{e.Name}” is not drawn along a polyline: draw on from its end with its own tool." : "The element is not in the project."));
     }
 
     // ─── The axis ─────────────────────────────────────────────────────────────
@@ -384,6 +390,10 @@ public static class PathEdits
         // The crossing on the element, else the one nearest an end of it; equal, the one nearer the pick.
         double Off(double x) => x < 0 ? -x : x > length ? x - length : 0;
         var sx = hits.OrderBy(Off).ThenBy(x => Math.Abs(x - kept)).First();
+        // A boundary nearly parallel to a straight axis meets it only very far away, and no end is carried on farther than
+        // EndReach.MaxCarry (forum topic 516: a wall carried on some 31,000 km).
+        if (!c.IsArc && !boundary.IsCircle) EndReach.CheckAngle(c.End - c.Start, boundary.Dir, e.Name, Off(sx));
+        EndReach.Check(Off(sx), e.Name);
         var (s0, s1) = sx <= 1e-9 ? (sx, length)
             : sx >= length - 1e-9 ? (0, sx)
             : kept <= sx ? (0, sx) : (sx, length);

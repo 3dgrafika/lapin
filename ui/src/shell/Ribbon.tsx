@@ -8,13 +8,16 @@
 
 import { quickToggleTheme, setPrefs, usePrefs } from '../app/prefs';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronDown, FolderOpen, Moon, Printer, Redo2, Save, Search, Settings, Sun, Undo2 } from 'lucide-react';
+import { ChevronDown, FolderOpen, Moon, Pin, PinOff, Printer, Redo2, Save, Search, Settings, Sun, Undo2 } from 'lucide-react';
+import { setRibbonOpen, useRibbonOpen } from '../app/ribbonOpen';
 import { HelpMenu } from './HelpMenu';
 import { TopMenu } from './TopMenus';
 import { RichTooltip } from './RichTooltip';
 import { BrandName } from './BrandMark';
 import { useUi } from '../app/store';
 import { ribbonTabs } from '../platform/modules';
+import { useScope } from '../platform/scope';
+import { useRibbonTick } from '../platform/ribbonTick';
 import { redo, undo, useSession } from '../engine/session';
 import { fileActions, GUEST_SECTIONS, hostSections, runFileAction, type FileSection } from './fileActions';
 import { openProject, projectTitle, recentProjects } from '../engine/files';
@@ -27,15 +30,20 @@ import { useInterface, visibleTabIds } from '../app/interface';
 import { hiddenCount, useHiddenTools, useToolsDialogTab, visibleGroups } from '../app/hiddenTools';
 import { MY_TAB, isMyTab, tabList, useMyTools } from '../app/myTools';
 import { placeOf, useRibbonDock } from '../app/ribbonDock';
+import { openContextMenu, type MenuItem } from './ContextMenu';
 import { MyToolsBand, toolDragProps, toolMenu } from './MyToolsBand';
 import { pressTool, shownPulldownTool, usePulldownActive } from './pulldown';
 import { SplitArrow } from './SplitArrow';
+import { UndoArrow } from './UndoHistoryMenu';
 import { bindingText, hint, useBindings } from '../app/commands';
 import { recordToolClick } from '../app/microTips';
 import { IDLE, nextTips, type TipEvent, type TipState } from './altTap';
 import type { FileAction, RibbonGroupDef, RibbonTabDef, ToolDef } from '../platform/module';
 import { iconInGroup } from '../platform/discipline';
 import { groupLayout } from '../app/ribbonLayout';
+import { useMenusInsteadOfRibbon } from '../app/classicMenus';
+import { ClassicMenuBar } from './ClassicMenuBar';
+import { useNativeMenuActive } from './nativeMenuState';
 
 export { wheelAcross } from './wheelAcross';
 import { wheelAcross } from './wheelAcross';
@@ -62,12 +70,16 @@ function QuickAccess() {
   const guest = isGuest();
   const keys = (id: string) => bindingText(id).split(', ')[0];
   const plain = (verb: string, id: string) => { const k = keys(id); return `${verb}${k ? ` (${k})` : ''}`; };
+  // An edit mode with its own undo (a sketch, the shell's draft) has no list: the engine's steps are not what its Undo takes.
+  const ownUndo = useScope((s) => !!s.scope?.undo);
   return (
     <span className="quick-access" role="group" aria-label="Quick access">
       {!guest && <button type="button" className="qa-btn" onClick={() => void runFileAction('file.open')} title={plain('Open…', 'app.open')} aria-label="Open…"><FolderOpen size={15} strokeWidth={1.8} /></button>}
       {!guest && <button type="button" className="qa-btn" onClick={() => void runFileAction('file.save')} title={plain('Save', 'app.save')} aria-label="Save"><Save size={15} strokeWidth={1.8} /></button>}
-      <button type="button" className="qa-btn" disabled={!doc?.canUndo} onClick={() => void undo()} title={undoTitle('Undo', doc?.undoLabel, keys('app.undo'))} aria-label="Undo"><Undo2 size={15} strokeWidth={1.8} /></button>
-      <button type="button" className="qa-btn" disabled={!doc?.canRedo} onClick={() => void redo()} title={undoTitle('Redo', doc?.redoLabel, keys('app.redo'))} aria-label="Redo"><Redo2 size={15} strokeWidth={1.8} /></button>
+      <button type="button" className="qa-btn" disabled={!doc?.canUndo} onClick={() => { if (!useScope.getState().scope?.undo?.()) void undo(); }} title={undoTitle('Undo', doc?.undoLabel, keys('app.undo'))} aria-label="Undo"><Undo2 size={15} strokeWidth={1.8} /></button>
+      {!ownUndo && <UndoArrow dir="undo" disabled={!doc?.canUndo} />}
+      <button type="button" className="qa-btn" disabled={!doc?.canRedo} onClick={() => { if (!useScope.getState().scope?.redo?.()) void redo(); }} title={undoTitle('Redo', doc?.redoLabel, keys('app.redo'))} aria-label="Redo"><Redo2 size={15} strokeWidth={1.8} /></button>
+      {!ownUndo && <UndoArrow dir="redo" disabled={!doc?.canRedo} />}
       {!guest && <button type="button" className="qa-btn" onClick={() => void runFileAction('file.publish')} title="Publish…" aria-label="Publish…"><Printer size={15} strokeWidth={1.8} /></button>}
     </span>
   );
@@ -173,6 +185,8 @@ export function Band({ tab: all, icons, onPicked, drop, flyout }: { tab: RibbonT
   // A tool that works for some selections only (`enabled`) is asked again as the selection or the model changes.
   useUi((s) => s.selected);
   useSession((s) => s.version);
+  // Or as a module's own state changes (the shell's Reset to below, after each edit of its draft).
+  useRibbonTick((s) => s.tick);
   const off = (tl: ToolDef) => (tl.enabled ? !tl.enabled() : false);
   useBindings();
   const [bandRef, tight] = useTight();
@@ -204,7 +218,7 @@ export function Band({ tab: all, icons, onPicked, drop, flyout }: { tab: RibbonT
     onMouseDown: () => { clearTimeout(tipTimer.current); setTip(null); },
   });
   // A pulldown is lit while one of its tools is on, and marked by its arrow.
-  const on = (tl: ToolDef) => tool === tl.id || !!tl.items?.some((x) => x.id === tool);
+  const on = (tl: ToolDef) => tool === tl.id || !!tl.lit?.() || !!tl.items?.some((x) => x.id === tool);
   // A pulldown shows the tool of its list that is on, else the one picked from it last (its click still opens the list).
   const shownOf = (tl: ToolDef): ToolDef => (tl.items?.length ? shownPulldownTool(tl, tool, pulldownLast) : tl);
   const mark = (tl: ToolDef, size: number) => (tl.items?.length && !tl.split ? <ChevronDown className="pulldown-mark" size={size} strokeWidth={2} aria-hidden /> : null);
@@ -212,6 +226,24 @@ export function Band({ tab: all, icons, onPicked, drop, flyout }: { tab: RibbonT
   const wrap = (tl: ToolDef, kind: 'large' | 'row', btn: React.ReactNode, key = tl.id) => tl.split
     ? <div className={`tool-split ${kind}`} key={key}>{btn}<SplitArrow tool={tl} /></div>
     : btn;
+  // Essentials (audit P27): a group keeps its large tools and gathers its small ones, when it has two or more, under one More ▾.
+  const essentials = usePrefs((p) => p.ribbonDensity) === 'essentials';
+  const folded = (g: { tools: ToolDef[]; small?: ToolDef[] }): boolean => essentials && g.tools.length > 0 && (g.small?.length ?? 0) >= 2;
+  const moreMenu = (g: RibbonGroupDef & { small?: ToolDef[] }, e: React.MouseEvent<HTMLButtonElement>) => {
+    const btn = e.currentTarget;
+    const r = btn.getBoundingClientRect();
+    const items: MenuItem[] = (g.small ?? []).map((tl) => {
+      const shown = shownOf(tl);
+      return { label: shown.label, icon: <GroupIcon tool={shown} group={g} size={14} strokeWidth={1.6} />, checked: on(tl), disabled: off(tl), shortcut: bindingText(tl.id).split(', ')[0] || undefined, onSelect: () => press(tl, btn) };
+    });
+    openContextMenu(r.left, r.bottom + 2, items);
+  };
+  const moreButton = (g: RibbonGroupDef & { small?: ToolDef[] }, kind: 'row' | 'icon') => (
+    <button type="button" key={`${g.label}-more`} className={`tool ${kind === 'icon' ? 'icon-only' : 'small'} group-more${(g.small ?? []).some(on) ? ' on' : ''}`} data-testid="group-more" data-group-more={g.label}
+      title="More tools of this group" aria-label="More tools of this group" onClick={(e) => moreMenu(g, e)}>
+      {kind === 'icon' ? null : <span>More</span>}<ChevronDown size={kind === 'icon' ? 14 : 10} strokeWidth={2} aria-hidden />
+    </button>
+  );
   // The ⚙ sits beside the scrolling band, not over its last button (a flyout or a dropped band has no room for it beside: it stays in the band).
   const beside = !drop && !flyout;
   const shell = (band: React.ReactNode) => beside ? <div className="band-shell">{band}{gear}</div> : band;
@@ -220,7 +252,7 @@ export function Band({ tab: all, icons, onPicked, drop, flyout }: { tab: RibbonT
       {tab.groups.map((g, gi) => (
         <div className="group-inline" key={g.label} role="group" aria-label={g.label}>
           {flyout ? <span className="group-flyout-label">{g.label}</span> : gi > 0 && <span className="group-rule" aria-hidden />}
-          {[...g.tools, ...(g.small ?? [])].map((tl) => {
+          {[...g.tools, ...(folded(g) ? [] : g.small ?? [])].map((tl) => {
             const shown = shownOf(tl);
             return wrap(tl, 'row', (
               <button type="button" key={tl.id} className={`tool icon-only${on(tl) ? ' on' : ''}`} disabled={off(tl)} onClick={(e) => press(tl, e.currentTarget)} {...dragTool(tl)} title={hint(shown.id, shown.label, g.label)} data-tip-tool={shown.id} aria-label={shown.label} data-pulldown={tl.items?.length ? tl.id : undefined}>
@@ -252,7 +284,8 @@ export function Band({ tab: all, icons, onPicked, drop, flyout }: { tab: RibbonT
                 </button>
               ));
             })}
-            {g.small && g.small.length > 0 && (
+            {g.small && g.small.length > 0 && folded(g) && <div className="small-tools">{moreButton(g, 'row')}</div>}
+            {g.small && g.small.length > 0 && !folded(g) && (
               <div className="small-tools">
                 {g.small.map((tl) => {
                   const shown = shownOf(tl);
@@ -289,7 +322,9 @@ export function useRibbonTabs(): { tabs: RibbonTabDef[]; own: RibbonTabDef[]; ta
   // My tools (decision 479) stands first in every workspace; the tab the app opens on stays the first of the workspace.
   // The user's other tabs (decision 2780) follow the workspace's, in every workspace.
   const [first, ...more] = tabList(mineTabs);
-  const tabs = [myTabDef(MY_TAB, first.label, -1), ...own, ...more.map((t, i) => myTabDef(t.id, t.label, 1000 + i))];
+  // An edit scope's contextual tab (decision 3676) stands last, only while the scope is on.
+  const contextual = useScope((st) => st.scope?.tab);
+  const tabs = [myTabDef(MY_TAB, first.label, -1), ...own, ...more.map((t, i) => myTabDef(t.id, t.label, 1000 + i)), ...(contextual ? [contextual] : [])];
   const tabId = useUi((s) => s.tab) ?? own[0]?.id;
   return { tabs, own, tab: tabs.find((t) => t.id === tabId) ?? own[0] ?? tabs[0] };
 }
@@ -299,22 +334,29 @@ export function Ribbon() {
   const { tabs, tab } = useRibbonTabs();
   // The ribbon docked at a side of the view (decision 1470): its tabs are the rail's (RibbonRail), the top keeps the brand and the commands.
   const side = useRibbonDock((d) => placeOf(d, workspace)) !== 'top';
+  // The Classic menus instead of the ribbon (the Info bar layout's choice, app/classicMenus.ts): no tabs, no bands, the menus in their place.
+  const menus = useMenusInsteadOfRibbon();
+  // The menus are in the macOS menu bar (decision 3945): no menu strip in the window.
+  const native = useNativeMenuActive();
   const theme = useUi((s) => s.theme);
   const mode = useInterface((s) => s.parts.ribbon);
-  // Focus: the band drops from its tab, over the view, and folds after a tool, on Escape or a click elsewhere.
+  // Forum topic 523: how the band looks when it opens, and the pin that keeps it open.
+  const { opened, pinned: pin } = useRibbonOpen();
+  const pinned = mode === 'dropdown' && pin;
+  // Focus: the band drops from its tab, over the view, and folds after a tool, on Escape or a click elsewhere (unless it is pinned).
   const [dropped, setDropped] = useState(false);
   const host = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (!dropped) return;
+    if (!dropped || pin) return;
     const away = (e: MouseEvent) => { if (!host.current?.contains(e.target as Node)) setDropped(false); };
     const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setDropped(false); };
     window.addEventListener('mousedown', away);
     window.addEventListener('keydown', esc, true);
     return () => { window.removeEventListener('mousedown', away); window.removeEventListener('keydown', esc, true); };
-  }, [dropped]);
+  }, [dropped, pin]);
   useEffect(() => { if (mode !== 'dropdown') setDropped(false); }, [mode]);
   const pickTab = (id: string) => {
-    if (mode === 'dropdown') setDropped(!(dropped && id === tab?.id));
+    if (mode === 'dropdown') setDropped(pinned ? true : !(dropped && id === tab?.id));
     useUi.setState({ tab: id });
   };
   // Office's key tips: the large tools' shortcuts show only while Alt is held down alone (their tooltips always have them).
@@ -345,27 +387,35 @@ export function Ribbon() {
   }, [keyTipsMode]);
   const paletteKeys = bindingText('app.palette');
   return (
-    <header className={`topbar ribbon-${mode}${side ? ' ribbon-side' : ''}${keytips ? ' keytips' : ''}${keysAlways ? ' keys-always' : ''}`} ref={host}>
-      {/* The menus File, Edit, Project and Tools: a thin strip above the tabs (the Help menu stays at the row's end with Ask Me). */}
-      <div className="menu-strip" role="group" aria-label="Menus">
+    <header className={`topbar ribbon-${mode}${side ? ' ribbon-side' : ''}${menus ? ' ribbon-menus' : ''}${keytips ? ' keytips' : ''}${keysAlways ? ' keys-always' : ''}`} ref={host}>
+      <div className="tabs-row">
+        <button type="button" className="brand" onClick={() => !isGuest() && useUi.setState({ screen: 'start' })} title="Start screen" aria-label="Start screen"><BrandName /></button>
+        <QuickAccess />
+        {native ? (menus ? null : <WorkspaceSwitch />) : menus ? <ClassicMenuBar /> : <>
+        {/* The menus File, Edit, Project and Tools stand in the tabs' row, before the tabs (the Help menu stays at its end with Ask Me). */}
         <FileMenu />
         <TopMenu menu="edit" />
         <TopMenu menu="project" />
         <TopMenu menu="tools" />
-      </div>
-      <div className="tabs-row">
-        <button type="button" className="brand" onClick={() => !isGuest() && useUi.setState({ screen: 'start' })} title="Start screen"><BrandName /></button>
-        <QuickAccess />
         <WorkspaceSwitch />
-        {side ? <span className="tabs-fill" /> : <TabStrip tabs={tabs} current={tab?.id} open={mode === 'dropdown' && dropped} onPick={pickTab} />}
+        </>}
+        {menus || side ? <span className="tabs-fill" /> : <TabStrip tabs={tabs} current={tab?.id} open={mode === 'dropdown' && (dropped || pinned)} onPick={pickTab} />}
+        {!side && !menus && mode === 'dropdown' && (
+          <button type="button" className={`icon ribbon-pin${pinned ? ' on' : ''}`} data-testid="ribbon-pin" aria-pressed={pinned}
+            title={pinned ? 'Unpin the ribbon: it hides after a tool or a click outside, and opens from its tab' : 'Pin the ribbon: it stays open under the tabs'} aria-label={pinned ? 'Unpin the ribbon: it hides after a tool or a click outside, and opens from its tab' : 'Pin the ribbon: it stays open under the tabs'}
+            onClick={() => setRibbonOpen({ pinned: !pin })}>{pinned ? <PinOff size={14} /> : <Pin size={14} />}</button>
+        )}
         <Participants />
         <button type="button" className="search" onClick={() => useUi.setState({ dialog: 'palette' })}><Search size={14} />Commands… {paletteKeys && <kbd data-no-i18n>{paletteKeys.split(', ')[0]}</kbd>}</button>
-        <button type="button" className="icon" title="Theme" onClick={() => { const next = quickToggleTheme(theme, usePrefs.getState().lastLight); setPrefs({ theme: next }); useUi.setState({ theme: next }); }}>{theme !== 'graphite' ? <Moon size={15} /> : <Sun size={15} />}</button>
+        <button type="button" className="icon" title="Theme" aria-label="Theme" onClick={() => { const next = quickToggleTheme(theme, usePrefs.getState().lastLight); setPrefs({ theme: next }); useUi.setState({ theme: next }); }}>{theme !== 'graphite' ? <Moon size={15} /> : <Sun size={15} />}</button>
         <HelpMenu />
       </div>
-      {tab && !side && mode === 'large' && (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons={false} /> : <Band tab={tab} icons={false} />)}
-      {tab && !side && mode === 'icons' && (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons /> : <Band tab={tab} icons />)}
-      {tab && !side && mode === 'dropdown' && dropped && (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons drop onPicked={() => setDropped(false)} /> : <Band tab={tab} icons drop onPicked={() => setDropped(false)} />)}
+      {tab && !side && !menus && mode === 'large' && (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons={false} /> : <Band tab={tab} icons={false} />)}
+      {tab && !side && !menus && mode === 'icons' && (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons /> : <Band tab={tab} icons />)}
+      {tab && !side && !menus && pinned && (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons={opened === 'icons'} /> : <Band tab={tab} icons={opened === 'icons'} />)}
+      {tab && !side && !menus && mode === 'dropdown' && !pinned && dropped && (opened === 'icons'
+        ? (isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons drop onPicked={() => setDropped(false)} /> : <Band tab={tab} icons drop onPicked={() => setDropped(false)} />)
+        : <div className="band-drop-large">{isMyTab(tab.id) ? <MyToolsBand key={tab.id} tabId={tab.id} icons={false} drop onPicked={() => setDropped(false)} /> : <Band tab={tab} icons={false} drop onPicked={() => setDropped(false)} />}</div>)}
     </header>
   );
 }

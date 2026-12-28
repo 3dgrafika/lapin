@@ -15,18 +15,23 @@ import { AlarmSmoke, BellRing, CloudDrizzle, Cog, Droplet, FireExtinguisher, Git
 import { LayoutGrid, ListOrdered, Replace, Shapes } from 'lucide-react';
 import { CirclePlus, SquareDashed } from 'lucide-react';
 import { boxChoice, equipmentPlan, equipmentToggle, frameSchedule } from './frames';
-import { circuitSchedule, electricalSettings, ElectricalDialog } from './electrical';
+import { CircuitSection, circuitSchedule, electricalSettings, ElectricalDialog } from './electrical';
+import { CIRCUIT_CLASS, CircuitsDialog, circuitsTool } from './circuits';
+import { drainageSchedule, plumbingSettings, PlumbingDialog, waterSchedule } from './plumbing';
+import { airRoomSchedule, ductSchedule, hasAir, ventilationSettings, VentilationDialog } from './ventilation';
+import { emitterSchedule, hasHeating, heatingSchedule, heatingSettings, HeatingDialog, heatLossSchedule, RoomHvacSection } from './heating';
 import { AirVent, ArrowDownToLine, Ban, Bath, CircleDot, Droplets, Fan, Flame, Gauge, GitFork, Lightbulb, Link2, Milestone, PencilLine, Route, SquarePen, Waves, MoveVertical, Plug, ScanSearch, ShowerHead, Spline, Thermometer, ToggleLeft, Toilet, Unlink, Utensils, Wind, Workflow, Wrench, Zap, Map as MapIcon } from 'lucide-react';
 import type { Icon } from '../../icons';
-import type { Grip, LapinModule, PlaceEntry, RefLine, ToolDef, Vec2 } from '../../platform/module';
+import type { Grip, GripView, LapinModule, PlaceEntry, RefLine, ToolDef, Vec2 } from '../../platform/module';
 import type { NodeDto } from '../../engine/protocol';
+import { registerContinuable, withContinue } from '../../viewport/cad/continuePath';
 import { notify, useUi } from '../../app/store';
 import { activeStorey, ensureStorey, execute, useSession } from '../../engine/session';
 import { bypass, onLeg, runNear, squareOff } from './route';
 import { PICKABLE, RUN_CLASSES, endSpec, isNode, isRun, nearerEnd, nearestRun, networkQuery, openPortsQuery, runPoints, systemFor, systemMaterial } from './network';
 import { runSystem, schedule } from './tools';
 import { mepHooks } from './hooks';
-import { runFlags, setMep, useMep } from './prefs';
+import { runFlags, setMep, useMep, writeOpenMarks } from './prefs';
 import { LevelCells, RunLevelOptions, endLegs, levelInfo, levelLetters, systemDefaults, trackLegs, type LevelSource } from './DrawLevel';
 import { redrawLegs, runHeights, squared, useDrawLevel, type Level } from './levels';
 import { useLive } from '../../viewport/liveInput';
@@ -48,9 +53,9 @@ import { lazyPart } from '../../platform/lazyPart';
 import { cableTray, carrierSchedule, layInCarrier } from './carriers/tools';
 import { useCarrierPrefs } from './carriers/carriers';
 import { CarrierSection } from './carriers/CarrierSection';
-import { CLASS as CARRIER_CLASS, carrierPoints } from './carriers/carriers';
+import { CLASS as CARRIER_CLASS, carrierPoints, endJoin } from './carriers/carriers';
 import { CoverageOverlay, devicesAbove, mepLegend, tagDevices, tagSystem } from './planGraphics';
-import { alongWall, device, deviceGrips3d, deviceOnFace, deviceTypes, editDeviceType, lightsInRoom, switchLights, twoWay, useDevicePrefs } from './devices';
+import { alongWall, device, DEVICE_CLASSES, deviceGrips3d, setDeviceType, deviceOnFace, deviceTypes, editDeviceType, lightsInRoom, switchLights, twoWay, useDevicePrefs } from './devices';
 import { deviceKinds } from './DeviceTypesDialog';
 import { TYPE_CLASS as DEVICE_TYPE } from './DeviceTypesDialog';
 import { ConvertRuns3D } from './convertLines';
@@ -227,7 +232,7 @@ const run: ToolDef = {
 };
 
 /** The class fields a run and a node have (one class may hold both: a stack is an IfcPipeSegment). */
-const RUN_FIELDS = ['size', 'height', 'elevation', 'plane', 'pair', 'separation', 'slope', 'material', 'cover', 'warningTape', 'direct'];
+const RUN_FIELDS = ['size', 'height', 'elevation', 'plane', 'pair', 'separation', 'slope', 'material', 'insulation', 'cover', 'warningTape', 'direct'];
 const NODE_FIELDS = ['role', 'x', 'y', 'rotation', 'elevation', 'width', 'depth', 'height', 'duty', 'toElevation', 'consumption', 'flue', 'placement', 'capacity', 'coverage', 'hoseLength', 'jetLength',
   // A hosted device's place on its host (decision 1500).
   'hostFace', 'along', 'faceOffset', 'mount', 'mountFrom', 'mountAt', 'recess', 'recessDepth',
@@ -419,6 +424,17 @@ const openPorts: ToolDef = {
   }),
 };
 
+/** Whose open-end marks the plans draw: the edited system's alone (the default), or every system's in MEP plans (in-app report #285). */
+const openMarks: ToolDef = {
+  id: 'mep.openMarks', label: 'Open-end marks', icon: ScanSearch,
+  run: () => {
+    const next = useMep.getState().openMarks === 'all' ? 'edited' : 'all';
+    writeOpenMarks(next);
+    setMep({ openMarks: next });
+    notify(next === 'all' ? 'Open-end marks now show for every system in MEP plans.' : 'Open-end marks now show for the edited system only.');
+  },
+};
+
 /** A plan of the MEP discipline for the storey shown, opened in the pane (it lands in the browser's MEP set). */
 const mepPlan: ToolDef = {
   id: 'mep.plan', label: 'MEP plan', icon: MapIcon,
@@ -540,15 +556,28 @@ function runGrips(node: NodeDto): Grip[] {
   return grips;
 }
 
-/** A cable carrier: its vertices to drag (Ctrl-click takes one out), a vertex added at a leg's middle; laid again at 45° steps. */
+/**
+ * A cable carrier: its vertices to drag (Ctrl-click takes one out), a vertex added at a leg's middle; laid again at 45° steps.
+ * Its ends' right-click: joined to the carrier passing by (a tee there, or end to end at its end), or let go of the one it is on.
+ */
 function carrierGrips(node: NodeDto): Grip[] {
   const pts = carrierPoints(node);
   const save = (next: Vec2[]) => ({ command: 'mep.setCarrierPoints', args: { id: node.id, points: next.map((q) => [q.x, q.y]) } });
+  const { nodes, relations } = useSession.getState();
+  const endMenu = (i: number): Grip['menu'] => {
+    const end = i === 0 ? 'start' : i === pts.length - 1 ? 'end' : null;
+    if (!end) return undefined;
+    const j = endJoin(node, end, nodes, relations.values());
+    if (j.joined) return [{ label: 'Disconnect this end', run: () => ({ command: 'mep.disconnectCarrier', args: { id: node.id, end } }) }];
+    if (j.near) return [{ label: 'Connect to the carrier nearby', run: () => ({ command: 'mep.connectCarrier', args: { id: node.id, end, to: { carrierId: j.near, at: [pts[i].x, pts[i].y] } } }) }];
+    return undefined;
+  };
   const grips: Grip[] = pts.map((q, i) => ({
-    key: `v${i}`, kind: 'vertex', at: q, title: 'Drag the handle · Ctrl-click takes it out',
+    key: `v${i}`, kind: 'vertex', at: q, title: i === 0 || i === pts.length - 1 ? 'Drag the handle · Ctrl-click takes it out · Right-click: connect to the carrier nearby, or disconnect' : 'Drag the handle · Ctrl-click takes it out',
     step: (p) => save(pts.map((x, k) => (k === i ? p : x))),
     ...keepLine(alongOfChain(pts, i)),
     remove: pts.length > 2 ? () => save(pts.filter((_, k) => k !== i)) : undefined,
+    menu: endMenu(i),
   }));
   for (let i = 0; i + 1 < pts.length; i++) {
     const mid = { x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2 };
@@ -557,7 +586,9 @@ function carrierGrips(node: NodeDto): Grip[] {
   return grips;
 }
 
-const grips = (n: NodeDto): Grip[] => (isRun(n) ? runGrips(n) : isNode(n) ? nodeGrips(n) : []);
+// A run continues from its ends (forum topic 421, item 7): an end grip's right click → Continue path.
+registerContinuable((n) => (isRun(n) ? runPoints(n) : null));
+const grips = (n: NodeDto, view?: GripView): Grip[] => (isRun(n) ? withContinue(runGrips(n), n.id, runPoints(n), view) : isNode(n) ? nodeGrips(n) : []);
 const references = (n: NodeDto): RefLine[] => (isRun(n) ? [{ points: runPoints(n), closed: false, kind: 'axis' }] : []);
 const byClass = <T,>(f: (n: NodeDto) => T): Record<string, (n: NodeDto) => T> => Object.fromEntries(PICKABLE.map((c) => [c, f]));
 
@@ -595,8 +626,8 @@ const mep: LapinModule = {
       {
         label: 'System',
         tools: [pulldownTool('mep.more.newSystem', 'New system', Workflow, newSystems), edit],
-        small: [systems, symbolSets, electricalSettings, mepPlan, openPorts, convertRuns, tagSystem, mepLegend,
-          pulldownTool('mep.more.schedules', 'Schedules', ListOrdered, [equipmentSchedule, deviceSchedule, frameSchedule, circuitSchedule, runSchedule, gasSchedule, fireSchedule, carrierSchedule, fanSchedule, fanRoomCheck])],
+        small: [systems, symbolSets, electricalSettings, circuitsTool, plumbingSettings, ventilationSettings, heatingSettings, mepPlan, openPorts, openMarks, convertRuns, tagSystem, mepLegend,
+          pulldownTool('mep.more.schedules', 'Schedules', ListOrdered, [equipmentSchedule, deviceSchedule, frameSchedule, circuitSchedule, waterSchedule, drainageSchedule, ductSchedule, airRoomSchedule, heatLossSchedule, heatingSchedule, emitterSchedule, runSchedule, gasSchedule, fireSchedule, carrierSchedule, fanSchedule, fanRoomCheck])],
       },
       {
         label: 'Runs',
@@ -626,17 +657,19 @@ const mep: LapinModule = {
   hotbar: [run, oldNode('radiator'), oldNode('valve')],
   propertySections: [
     { id: 'mep', label: 'MEP', classes: PICKABLE, component: MepSection, fieldKeys: (n) => (isRun(n) ? RUN_FIELDS : isNode(n) ? (isTerminal(n) ? TERMINAL_FIELDS : NODE_FIELDS) : null) },
+    { id: 'mepCircuit', label: 'Electrical circuit', classes: [CIRCUIT_CLASS], component: CircuitSection },
     { id: 'fan', label: 'Exhaust fan', classes: [FAN_CLASS], component: FanSection },
     { id: 'carrier', label: 'Cable carrier', classes: [CARRIER_CLASS], component: CarrierSection },
+    { id: 'mepRoom', label: 'Ventilation and heating', classes: ['IfcSpace'], shows: () => hasAir() || hasHeating(), component: RoomHvacSection },
   ],
-  dialogs: { mepSystems: SystemsDialog, fanTypes: FanTypesDialog, mepSymbols: SymbolSetsDialog, mepDeviceTypes: DeviceTypesDialog, mepElectrical: ElectricalDialog, mepConvertRuns: ConvertRunsDialog },
+  dialogs: { mepSystems: SystemsDialog, fanTypes: FanTypesDialog, mepSymbols: SymbolSetsDialog, mepDeviceTypes: DeviceTypesDialog, mepElectrical: ElectricalDialog, mepCircuits: CircuitsDialog, mepPlumbing: PlumbingDialog, mepVentilation: VentilationDialog, mepHeating: HeatingDialog, mepConvertRuns: ConvertRunsDialog },
   // The centrelines Convert to MEP runs reads, while its dialog is open.
   overlays3d: [ConvertRuns3D],
   background: Background,
   // The selected devices' coverage circles, where the plan or the system draws them on the selected only (the default),
   // and every open end of the system being edited (and in an MEP plan), a red mark on the screen only (openEnds.tsx).
   planOverlays: [CoverageOverlay, OpenEndsOverlay],
-  grips3d: { IfcOutlet: deviceGrips3d, IfcSwitchingDevice: deviceGrips3d, IfcLightFixture: deviceGrips3d, IfcAirTerminal: deviceGrips3d, IfcFireSuppressionTerminal: deviceGrips3d, IfcSensor: deviceGrips3d, IfcAlarm: deviceGrips3d },
+  grips3d: Object.fromEntries(DEVICE_CLASSES.map((c) => [c, deviceGrips3d])),
   grips: { ...byClass(grips), [FAN_CLASS]: fanGrips, [CARRIER_CLASS]: carrierGrips },
   // Create similar: a node by its role (its classes are many), a run on its system, a fan of its kind and type, a carrier of its type.
   similarFor: (n) => {
@@ -656,7 +689,8 @@ const mep: LapinModule = {
     return () => { usePlaceRole.setState({ role: r.id }); if (useUi.getState().tool !== place.id) activate(place); };
   },
   editType: { [FAN_TYPE]: (id) => { useFanTypesDialog.setState({ typeId: id }); useUi.setState({ dialog: 'fanTypes' }); }, [DEVICE_TYPE]: editDeviceType },
-  setType: { [FAN_CLASS]: (ids, typeId) => execute('mep.setFanType', { ids, typeId }) },
+  // Match Type: a fan its fan type, a device another device type of its role.
+  setType: { [FAN_CLASS]: (ids, typeId) => execute('mep.setFanType', { ids, typeId }), ...Object.fromEntries(DEVICE_CLASSES.map((c) => [c, setDeviceType])) },
   references: { ...byClass(references), [CARRIER_CLASS]: (n: NodeDto): RefLine[] => [{ points: carrierPoints(n), closed: false, kind: 'axis' }] },
 };
 

@@ -23,6 +23,9 @@ public sealed partial class StudioModule
 
     const double Past = 1e-3;
 
+    /// <summary>Read by a build made without the boolean library at hand: no stamp tells it, so nothing keeps it (<see cref="Made"/>).</summary>
+    internal const string NoBooleansKey = "studio:no-booleans";
+
     public static ElementGeometry? Geometry(Entity e, IModelView m, IServices? services) => Build(e, m, services, raw: false);
 
     /// <summary>
@@ -38,7 +41,26 @@ public sealed partial class StudioModule
         g = PartPanels.Ghost(e, m, g) ?? g;
         // A board's grain, when one is set, laid on its bodies for the 3D view's textures (decision 1573).
         g = StudioBoards.WithGrain(e, m, g);
-        return Cutters.Ghost(e, g) ?? g;
+        g = Cutters.Ghost(e, g) ?? g;
+        // A cutter that names what it cannot cut says so (decision 4193).
+        g = Cutters.Said(e, m, services, g) ?? g;
+        if (PathLost(e, m) is { } gone) g = g with { Diagnostics = [.. g.Diagnostics ?? [], gone] };
+        return HostLost(e, m) is { } lost ? g with { Diagnostics = [.. g.Diagnostics ?? [], lost] } : g;
+    }
+
+    /// <summary>
+    /// A solid sketched on a plane hosted by a face that can no longer be found (decision 3802): built where the plane stayed,
+    /// with that said.
+    /// </summary>
+    static string? HostLost(Entity e, IModelView m)
+    {
+        if (!StudioPlacement.FromSketch(e) || m.Get(e.Str("profile") ?? e.Str("guide") ?? "") is not { } sketch) return null;
+        if (m.Get(sketch.Str("viewId") ?? "") is not { } plane || !plane.Bool(PlaneHosts.LostKey)) return null;
+        var host = m.Get(PlaneHosts.HostOf(plane) ?? "");
+        var face = (string?)(plane.Attrs[PlaneHosts.HostKey] as JsonObject)?["label"];
+        return host == null
+            ? $"The element its work plane „{plane.Name}” was hosted on is gone: the plane stays where it was (Let go frees it, Host on… hosts it again)."
+            : $"The face of „{host.Name}” its work plane „{plane.Name}” was hosted on{(face != null ? $" ({face.ToLowerInvariant()})" : "")} is not found: the plane stays where it was.";
     }
 
     static ElementGeometry? Made(Entity e, IModelView m, IServices? services, bool raw)
@@ -47,20 +69,16 @@ public sealed partial class StudioModule
         if (Parts.IsInstance(e)) return PartGeometry(e, m, services, raw);
         if (services?.Get<ISolidBooleans>() is { } b) _booleans = b;
         var booleans = services?.Get<ISolidBooleans>() ?? _booleans;
+        // Its steps without the booleans (an envelope asked for before any build with services): a key no stamp tells, so what is
+        // made of it is never taken again at a later revision (docs/plan-boolean-cache.md) — the next one makes it with them.
+        if (booleans == null && e.Attrs["features"] is JsonArray { Count: > 0 }) BuildReads.Untold(m, NoBooleansKey);
         var (solid, sketchPlan, problem) = Base(e, m, services, null);
         if (solid == null) return new ElementGeometry([], Diagnostics: [problem ?? "The solid could not be built from its sketch."]);
         var problems = new List<string>();
         var features = e.Attrs["features"] as JsonArray;
         if (features is { Count: > 0 })
         {
-            var (done, issues) = Features.Apply(solid, features, new Features.Context(booleans, f =>
-            {
-                var t = Json.Number(f["thickness"]) ?? 0;
-                if (t <= 1e-6) return (null, "a shell needs a thickness.");
-                var open = (string?)f["open"] ?? "none";
-                var (inner, _, why) = Base(e, m, services, new Inner(t, open is "start" or "both", open is "end" or "both"));
-                return (inner, why);
-            }));
+            var (done, issues) = Features.Apply(solid, features, StepContext(e, m, services, booleans));
             problems.AddRange(issues);
             if (done == null) return new ElementGeometry([], Diagnostics: problems.Count > 0 ? problems : ["Nothing is left of the solid."]);
             solid = done;
@@ -80,6 +98,32 @@ public sealed partial class StudioModule
         return new ElementGeometry(parts, plan, plan.SelectMany(p => p.Points).ToList(), problems.Count > 0 ? problems : null);
     }
 
+    /// <summary>What a solid's steps are done with: the booleans, and a shell's inner body (the operation again, its outline inset).</summary>
+    internal static Features.Context StepContext(Entity e, IModelView m, IServices? services, ISolidBooleans? booleans) => new(booleans, f =>
+    {
+        var t = Json.Number(f["thickness"]) ?? 0;
+        if (t <= 1e-6) return (null, "a shell needs a thickness.");
+        var open = (string?)f["open"] ?? "none";
+        var (inner, _, why) = Base(e, m, services, new Inner(t, open is "start" or "both", open is "end" or "both"));
+        return (inner, why);
+    });
+
+    /// <summary>
+    /// A Studio solid's body where its steps are done (before it is placed, uncut by priorities): its operation's body and the
+    /// first <paramref name="steps"/> of its steps on it (all of them when null); null and why when there is none.
+    /// </summary>
+    internal static (Solid? Solid, string? Problem) StepBody(Entity e, IModelView m, IServices? services, int? steps = null)
+    {
+        if (services?.Get<ISolidBooleans>() is { } b) _booleans = b;
+        var booleans = services?.Get<ISolidBooleans>() ?? _booleans;
+        var (solid, _, problem) = Base(e, m, services, null);
+        if (solid == null) return (null, problem ?? "The solid could not be built from its sketch.");
+        if (e.Attrs["features"] is not JsonArray { Count: > 0 } all) return (solid, null);
+        var list = steps is { } k ? new JsonArray([.. all.Take(k).Select(x => x?.DeepClone())]) : all;
+        var (done, _) = Features.Apply(solid, list, StepContext(e, m, services, booleans));
+        return done == null ? (null, "Nothing is left of the solid.") : (done, null);
+    }
+
     /// <summary>
     /// A placed part (<see cref="Parts"/>): its bodies as its part's definition makes them, then its own steps on each, cut as any
     /// Studio solid. Untouched by steps or cuts, it is an instance of the body its part and values share (decision 520 P3): the
@@ -89,6 +133,9 @@ public sealed partial class StudioModule
     {
         if (services?.Get<ISolidBooleans>() is { } b) _booleans = b;
         var booleans = services?.Get<ISolidBooleans>() ?? _booleans;
+        // The part's own joins, cuts and intersections need the booleans too: a project opened before any part command
+        // ran built its parts without them (a basket capital came out as its bell alone).
+        PartBodies.Use(services);
         var (parts, problems, shared) = Parts.BuildShared(e, m);
         if (parts.Count > 0 && e.Attrs["features"] is JsonArray { Count: > 0 } features)
         {
@@ -103,15 +150,21 @@ public sealed partial class StudioModule
             if (done.Count == 0) return new ElementGeometry([], Diagnostics: problems.Count > 0 ? [.. problems.Distinct()] : ["Nothing is left of the part."]);
             parts = done;
         }
-        if (parts.Count > 0 && !IsVoid(e) && !raw && !Cutters.IsWhole(e))
+        // Cut by the elements ranked over it only when it asks (decision 4334): a part is a type drawn as instances of one body, so a
+        // column, a wall or a roof standing in it leaves it whole (the Sagrada Família example's findings 1 and 12).
+        if (parts.Count > 0 && !IsVoid(e) && !raw && !Cutters.IsWhole(e) && Parts.CutByOthers(m, e))
         {
             // Its own bodies only: its cutter bodies (decision 1233) are what it takes away, never cut themselves.
             // Nor its driving bodies (decision 3180), references only.
             static bool Apart(GeometryPart p) => p.Key?.StartsWith(Cutters.KeyPrefix, StringComparison.Ordinal) == true || PartPanels.IsDrivingPart(p);
             var own = parts.Where(p => !Apart(p)).ToList();
-            var cut = CutPriorities.Apply(e, m, services, own, problems);
+            // A cut asked for keeps the body closed and names what cut it (decision 4335).
+            var by = new List<Entity>();
+            var cut = CutPriorities.Apply(e, m, services, own, problems, cut: by);
             if (cut.Count != own.Count || cut.Where((p, i) => !ReferenceEquals(p, own[i])).Any()) shared = null;
             if (shared == null || own.Count != parts.Count) parts = [.. cut, .. parts.Where(Apart)];
+            if (by.Count > 0)
+                problems.Add($"„{e.Name}” is cut by {string.Join(", ", by.Select(x => $"„{x.Name}”"))} (the cut order; it asks to be cut by others): its copies are no longer drawn as one body.");
         }
         if (IsVoid(e)) shared = null;
         return new ElementGeometry(parts, Diagnostics: problems.Count > 0 ? [.. problems.Distinct()] : null, Instance: shared);
@@ -133,6 +186,12 @@ public sealed partial class StudioModule
             case "primitive":
             {
                 var (body, why) = PrimitiveBody(e, inner);
+                return (body, null, why);
+            }
+            case LightStrings.CableOperation:
+            {
+                if (inner != null) return (null, null, "a light string's cable is not hollowed.");
+                var (body, why) = LightStrings.CableBody(e);
                 return (body, null, why);
             }
             case SubDOperation:
@@ -230,6 +289,13 @@ public sealed partial class StudioModule
                     s1 -= sg * (inner.OpenEnd ? -Past : inner.By);
                     if (Math.Sign(s1 - s0) != sg) return (null, null, "the walls are thicker than the solid is deep.");
                 }
+                // Twisted or grown (decision 4349): the part's own code, about the outline's middle as drawn unless given.
+                var change = ExtrusionChangeOf(e.Attrs);
+                if (Math.Abs(change.Twist) > 1e-12 || Math.Abs(change.ScaleEnd - 1) > 1e-12)
+                {
+                    var made = Solids.ExtrudeChanged(outer2, holes2, p => plane.World(p) + shift, n, start, depth, s0, s1, change, change.Centre(outline.Loop));
+                    return (made.Solid, null, made.Problem);
+                }
                 var taper = e.Num("taper");
                 if (Math.Abs(taper) > 1e-9)
                 {
@@ -291,7 +357,14 @@ public sealed partial class StudioModule
                 if (inner != null) return (null, null, "a Follow Me solid is not hollowed.");
                 var (path, gProblem) = FollowedLine(m, services, e);
                 if (path == null) return (null, null, gProblem);
-                var fm = Solids.FollowMe(W(outer2), holes2.Select(h => (IReadOnlyList<Vec3>)W(h)).ToList(), path, new Solids.SweepShape { Upright = Flag(e.Attrs["upright"]) }, Vec3.UnitZ);
+                // Along edges of another element (decision 3803): the profile carried as the path's start has moved since it was drawn.
+                // Placed since (moved with the element it runs along): the path taken back into the solid's own place first, as the profile is.
+                if (e.Attrs[PathRefKey] is JsonArray && Placed(e) is { } xf) path = [.. path.Select(q => Unplaced(xf, q))];
+                var follow = AlongEdges(e, path);
+                List<Vec3> Wf(IReadOnlyList<Vec2> l) => [.. W(l).Select(follow)];
+                // A profile that did not stand at the path's start, slid or placed there (forum topic 613).
+                var (fo, fh) = ProfileOnPath(e, path, outer2, holes2, Wf) ?? (Wf(outer2), holes2.Select(h => (IReadOnlyList<Vec3>)Wf(h)).ToList());
+                var fm = Solids.FollowMe(fo, fh, path, new Solids.SweepShape { Upright = Flag(e.Attrs["upright"]) }, Vec3.UnitZ);
                 return (fm.Solid, null, fm.Problem);
             }
             case "loft":
@@ -328,7 +401,7 @@ public sealed partial class StudioModule
                         return (null, null, "The loft's guide is missing: draw it again to rebuild.");
                     guide = Geo.Polylines(rs)[0].Select(p => rp.World(p)).ToList();
                 }
-                var lofted = Solids.LoftThrough(loops, worlds, guide, Flag(e.Attrs["smooth"]), exact);
+                var lofted = Solids.LoftThrough(loops, worlds, guide, Flag(e.Attrs["smooth"]), exact, match: Solids.MatchOf(e.Str("match")) ?? Solids.LoftMatch.Auto);
                 return (lofted.Solid, null, lofted.Problem);
             }
             case "revolve":

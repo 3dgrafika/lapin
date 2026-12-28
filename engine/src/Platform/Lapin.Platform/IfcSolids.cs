@@ -95,6 +95,8 @@ public interface IIfcExportFilter
     IEnumerable<string> PrivateKeys => [];
     /// <summary>Whether this element's attribute is left out of its intent set (a module writes it in a set of its own: a SubD solid's cage in Lapin_SubD).</summary>
     bool IsPrivate(Entity element, string key) => false;
+    /// <summary>Whether this element is left out of the file (an element of a design option that is not its set's primary, docs/plan-design-options.md).</summary>
+    bool SkipsElement(IModelView model, Entity element) => false;
 }
 
 /// <summary>
@@ -141,6 +143,15 @@ public interface IIfcSystems
 public interface IIfcRecesses
 {
     Solid? RecessOf(IModelView model, IServices services, Entity element);
+}
+
+/// <summary>
+/// A module's path elements whose axis runs in space, not level (a sloped beam, decision 3782): the IFC export writes their Axis
+/// representation as a Curve3D through these points (world metres); null for the others, whose axis stays the plan's Curve2D.
+/// </summary>
+public interface IIfcAxes
+{
+    IReadOnlyList<Vec3>? AxisOf(IModelView model, Entity element);
 }
 
 /// <summary>A module's elements whose bodies the IFC export writes as constructive solids rather than as B-reps; null for the others.</summary>

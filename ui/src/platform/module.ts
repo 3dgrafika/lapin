@@ -12,6 +12,7 @@ import type { NodeDto } from '../engine/protocol';
 import type { Icon } from '../icons';
 import type { DrawMethods } from './drawMethods';
 import type { AssistantToolSet } from '../assistant/contract';
+import type { ClassLayout, PropertyDescriptor, PropertyRegistry } from '../shell/props/descriptors';
 
 export interface Vec2 { x: number; y: number }
 
@@ -68,6 +69,12 @@ export type Gesture =
      * are asked as the cursor moves; null: nothing to check here.
      */
     placing?: (entity: NodeDto, at: Vec2) => PlacingWhat | null;
+    /**
+     * In 3D, what the click on this element would make, asked of the engine while the cursor is over it (an Attach tool's
+     * `element.attachPreview`): the answer's `elements[].outline` (model points) drawn as a ghost, its `problems` said by the
+     * view (viewport/pickGhost.tsx); null: nothing to show over this one.
+     */
+    hover3d?: (entity: NodeDto) => { query: string; args: Record<string, unknown> } | null;
   }
   /**
    * An element picked, then a point (a bar cut: one end of the lap on the bar, then the other): the first click's point and the
@@ -81,13 +88,18 @@ export type Gesture =
    */
   | { kind: 'face'; /** IFC classes it can be used on; '*': any element. */ types: string[]; query?: string;
     /** In 3D, completes with the click's ray (`ToolInput.ray`) even where no element is hit: a tool that finds what it picks itself (a part's driving body, drawn as a ghost: decision 3182). */
-    ray?: boolean };
+    ray?: boolean;
+    /** What the HUD says the tool asks for, after its label (Align in 3D: the reference face, then the face to move). */
+    hint?: string };
 
 /** Where a face pick landed: the point (model x, y, z; in plan x, y only) and, in 3D, the normal of the triangle hit. */
-export interface FaceHit { point: number[]; normal?: number[] }
+/** Where a ray hit a face: the point, the triangle's normal, and (for a face tool, on a mesh) the flat face's outline from its coplanar neighbours. */
+export interface FaceHit { point: number[]; normal?: number[]; outline?: number[][] }
 
 export interface ToolInput {
   points: Vec2[]; entity?: NodeDto; face?: FaceHit;
+  /** In 3D, the keys held on a face or pick tool's click (Ctrl/Shift on Align's pick: one element after another, decision 4151). */
+  mods?: { shift: boolean; ctrl: boolean; alt: boolean };
   /** In 3D, the click's ray in the world (a face tool's, decision 3182): where it starts and the unit direction it runs. */
   ray?: { origin: number[]; dir: number[] };
   /** The length typed in the live input (m) when the last point came from it, so a tool may measure along its own path rather than the screen. */
@@ -100,6 +112,8 @@ export interface ToolInput {
   heights?: number[];
   /** Screen rotation of the active 2D view (degrees, counter-clockwise): text tools align to the screen X-axis (forum #110). */
   rotation?: number;
+  /** In a section or an elevation, the view's frame: (x, y) is origin + right·x + up·y in the model (metres); clip is its visible interval along dir from origin (from the cut to a finite far limit, or to null when open; absent: no clip). */
+  frame?: { origin: number[]; right: number[]; up: number[]; dir?: number[]; depth?: number; clip?: { from: number; to: number | null }; x0?: number; x1?: number };
   /** True when a centre-start-end arc gesture completed as a full circle (e.g. double-click on start point: forum topic 293). */
   fullCircle?: boolean;
 }
@@ -141,6 +155,8 @@ export interface ToolDef {
    * or the one picked or on last), and a small arrow beside it opens the list. Without it a pulldown's button opens the list.
    */
   split?: boolean;
+  /** A button that stays lit while it is true (a choice among buttons: the shell's Built model); asked again with `refreshRibbon`. */
+  lit?: () => boolean;
   /** A button that works only for some selections (Create similar): false greys it out; asked as the selection changes. */
   enabled?: () => boolean;
   /** The mode the tool is in now (a chain tool's Line or Arc): its gesture follows it, so a change starts the gesture over. */
@@ -183,6 +199,8 @@ export interface ToolDef {
   snapPoints?: (storeyId: string | null) => Vec2[];
   /** The tool places by an insertion anchor (forum topic 226): all nine points of the element's box, or the three along a wall (a door, a window). F4 steps it; its selector is in the bar. */
   anchor?: 'box' | 'along';
+  /** The tool whose anchor this one places by, when not its own: the Opening tool's, the kind it puts (a door's, a wall opening's), so F4 steps what the bar shows. */
+  anchorTool?: string;
 }
 
 /** A tool's types, for a quick slot holding the tool with one of them and for the catalog (decision 263). */
@@ -256,6 +274,11 @@ export interface RibbonTabDef {
   order: number;
   /** The context its label is translated in, when the same English word means something else elsewhere (Planning: the schedule, not urbanism). */
   i18nCtx?: string;
+  /**
+   * A contextual tab (decision 3676): shown only while the edit scope that carries it is on (`Scope.tab`), after the others,
+   * coloured apart, and the current tab while it is shown. Never listed in a workspace.
+   */
+  contextual?: boolean;
 }
 
 /** A kind of view a module adds to the panes (the planning module's Gantt): its tab's label and what draws it. */
@@ -269,6 +292,9 @@ export interface GripStep { command: string; args: Record<string, unknown> }
  * slab's vertices and edge middles, a circle's radius. Grips of several
  * selected elements at one point become one grip that moves them all.
  */
+/** The keys held with a grip's drag (`Grip.step`). */
+export interface GripMods { alt?: boolean; ctrl?: boolean; shift?: boolean }
+
 export interface Grip {
   /** Unique within its element. */
   key: string;
@@ -304,9 +330,10 @@ export interface Grip {
   view?: string;
   /**
    * What dragging it to a point does, as one engine command; `alt`: Alt was held at the drop (a wall's end then joins nothing,
-   * decision 1076); `ctrl`: Ctrl/⌘ was held (an arc's end keeps its radius, its middle its centre: issue #189, decision 1132).
+   * decision 1076); `ctrl`: Ctrl/⌘ was held (an arc's end keeps its radius, its middle its centre: issue #189, decision 1132);
+   * `shift`: Shift was held when the drag began (a grid axis's end: every end lined up with it moves, forum topic 421 §5a).
    */
-  step?: (to: Vec2, mods?: { alt?: boolean; ctrl?: boolean }) => GripStep | null;
+  step?: (to: Vec2, mods?: GripMods) => GripStep | null;
   /**
    * An end of an arc (issue #189, decision 1132): its circle. A drag moves the end alone, the arc redrawn through its other end
    * and its middle as they are (a three-point arc); Ctrl/⌘ held while dragging keeps the end on this circle (the radius kept,
@@ -435,6 +462,16 @@ export interface Vec3 { x: number; y: number; z: number }
  * vertical one is dragged on a plane through it facing the camera; the other elements' corners, edges and faces give the
  * point it goes to (their height, or their place across), and the distance can be typed.
  */
+/** A module's free turns and scales for the 3D view's gizmo (`ModuleUi.gizmo3d`). */
+export interface Gizmo3DOps {
+  /** Whether this element is the module's to turn about any axis and to scale. */
+  owns: (node: NodeDto) => boolean;
+  /** Turned by `degrees` (right-handed) about `axis` through `centre`, all in the model. */
+  turn: (ids: string[], centre: Vec3, axis: Vec3, degrees: number) => Promise<unknown>;
+  /** Scaled by `factor` about `centre`, every way, or along `axis` alone. */
+  scale?: (ids: string[], centre: Vec3, factor: number, axis: Vec3 | null) => Promise<unknown>;
+}
+
 export interface Grip3D {
   /** Unique within its element. */
   key: string;
@@ -520,6 +557,31 @@ export interface PropertySectionDef {
   fieldKeys?: (node: NodeDto) => string[] | null;
 }
 
+/** What a row of a panel built from descriptor files is given (forum topic 571): the element, the property and its descriptor. */
+export interface PropRowProps {
+  node: NodeDto;
+  name: string;
+  d: PropertyDescriptor;
+  /** The letter of the picture its sub-category shows, while the picture is open. */
+  letter?: string;
+}
+
+/**
+ * A class's Properties panel built from descriptor files (forum topic 571; docs/plan-properties-descriptors.md): where its
+ * properties go (`layout`, data) and the rows that draw them, by property name (a row draws nothing where the property does
+ * not apply). The panel places the modules' sections the layout names (`@id`) and puts the others where they were. A class
+ * without one keeps the panel it had.
+ */
+export interface PropertyLayoutDef {
+  classes: string[];
+  layout: ClassLayout;
+  rows: Record<string, ComponentType<PropRowProps>>;
+  /** The ids of the sections its rows stand in for (the wall's Wall section): not shown while the layout is. */
+  replaces?: string[];
+  /** The element's tools (Flip, Reverse…), which are not properties: a strip at the top of its Model tab. */
+  tools?: ComponentType<{ node: NodeDto }>;
+}
+
 /** One action of the File menu (shell/fileActions.ts), by its stable id ("file.save"): what a module may replace. */
 export interface FileAction {
   id: string;
@@ -559,9 +621,10 @@ export interface Replaces {
 }
 
 /** What a door or window being placed asks of the modules: where along its host's axis (m from its start), how wide, of which type. */
-export interface PlacementRequest { kind: 'door' | 'window'; host: NodeDto; along: number; width: number; typeId: string | null }
+export interface PlacementRequest { kind: 'door' | 'window' | 'opening'; host: NodeDto; along: number; width: number; typeId: string | null }
 /** What a door or window tool says of what it would put (`placing`): its size and type, and how far along the wall its centre lies from the cursor's place (the insertion anchor and the grid). */
-export type PlacingWhat = { kind: 'door' | 'window'; width: number; typeId: string | null; shift?: number };
+/** What is placed along a host: a door, a window, or an opening of a shape with nothing in it (forum topic 528: no type). */
+export type PlacingWhat = { kind: 'door' | 'window' | 'opening'; width: number; typeId: string | null; shift?: number };
 /** The answer: whether it fits, the reason when it does not (a sentence, shown by the cursor), and the place along the host's axis where it does. */
 export interface PlacementVerdict { ok: boolean; message?: string; snapAlong?: number }
 
@@ -601,7 +664,12 @@ export interface DrawingOverlayProps {
   /** Pixels per metre. */
   scale: number;
   view: { id: string | null };
-  drawing: { kind?: string; frame?: { origin: number[]; right: number[]; up: number[]; dir: number[] }; developed: boolean; marks?: MarkDto[] } | null;
+  drawing: {
+    kind?: string; frame?: { origin: number[]; right: number[]; up: number[]; dir: number[] }; depth?: number;
+    clip?: { from: number; to: number | null };
+    frames?: { origin: number[]; right: number[]; up: number[]; dir: number[]; x0: number; x1: number; clip?: { from: number; to: number | null } | null }[];
+    developed: boolean; marks?: MarkDto[];
+  } | null;
 }
 
 export interface LapinModule {
@@ -628,6 +696,10 @@ export interface LapinModule {
    */
   assistant?: () => AssistantToolSet | null;
   propertySections?: PropertySectionDef[];
+  /** What its properties are (forum topic 571): added to the shell's registry, a name already there kept as it was. */
+  propertyRegistry?: PropertyRegistry;
+  /** Classes whose Properties panel it builds from a layout (forum topic 571). */
+  propertyLayouts?: PropertyLayoutDef[];
   /**
    * The properties panel of a part of an element selected on its own (`owner#tag`, as a grid's axis is: a stair's railing,
    * `stairId#railing:left`), by the owner's IFC class; null when it does not show that tag.
@@ -671,11 +743,19 @@ export interface LapinModule {
   expandSelection?: (id: string, node: NodeDto | undefined) => readonly string[] | null;
   /** Shown over the active pane's model view (not over a module's own view): a card the selection is dragged from. */
   overlays?: ComponentType[];
+  /** Groups of the project browser's Project tab the module adds (the ideation boards), after the documents, in the Other segment. */
+  browserSections?: ComponentType[];
   /**
    * Drawn over every 3D view's canvas, projected by the camera it is given (the structural analysis' diagrams), or put in its
    * scene (the shells' contours: objects that take no ray, the view asked to draw again after). Nothing in it takes the pointer.
    */
   overlays3d?: ComponentType<Overlay3DProps>[];
+  /**
+   * What the 3D view's gizmo may do to this module's elements beyond the platform's move and turn about an upright axis
+   * (element.transform): turn them about any axis and scale them (viewport/gizmoModel.ts; in-app idea #322, forum topic 541).
+   * Asked only when every element selected is one `owns` accepts; each call is one undo step.
+   */
+  gizmo3d?: Gizmo3DOps;
   /**
    * Drawn inside every plan view's SVG, over its elements and grips, in the plan's own coordinates (`PlanOverlayProps`).
    * Nothing in it takes the pointer unless it asks: an element that should be clicked carries `data-overlay-hit` (and

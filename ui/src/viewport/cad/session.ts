@@ -14,7 +14,8 @@ import type { Vec2 } from '../../platform/module';
 import { notify, select, useUi } from '../../app/store';
 import { execute, query, undo, useSession } from '../../engine/session';
 import { beginMove3d } from '../moveIn3d';
-import { useWorkPlane } from '../sketch/sketch3d';
+import { movable, setFilter as setSubFilter, subMoveHook, useSubPick } from '../subPick';
+import { sketchPlaneOpen } from '../sketch/sketch3d';
 import { deleteElements } from '../../engine/dependents';
 import { ucsOf, useLocation } from '../../app/location';
 import { directionFrom, directionOf, normalizeTurn, rotatedShape, rotationFromReference } from './rotate';
@@ -23,20 +24,22 @@ import { lengthText, parseLength } from '../../engine/unitsStore';
 import { splinePoints } from './smoothCurve';
 import { arcThrough, arcTangent, bounds, bulgeAboutCentre, bulgeOfRadius, bulgeThrough, dist, ellipseAt, ellipseOf, ellipsePoints, fromJson, nearestLine, normAngle, sideHeading, tangentBulge, toJson, type Shape } from './shapes';
 import { mapShape } from '../insetMap';
-import { tp } from './prompts';
+import { keywordIn, localPrompt, tp } from './prompts';
 import { SNAP_CODES, type SnapOverride } from './snaps';
+import { COMPOUND_CODES, type Compound } from './snapCompoundTypes';
 import { liveBegin, liveEnd } from '../liveInput';
+import { setDatum, useDatum } from '../datumState';
 import { previousRef } from '../angleDims';
 import { traceBegin, traceEnd } from '../moveTrace';
 import { lassoTest, type RegionTest } from '../selectBox';
 import { clearMarquee, hasArea, idsInMarquee, rectPoly, setMarquee, useMarquee, type Marquee } from '../marquee';
 import { pt, xy } from '../../platform/vec';
 import { isPathElement } from '../../modules/core/autoJoin';
-import { usePrefs } from '../../app/prefs';
 import type { Aimed } from './aim';
 import type { Outcome } from './commandPreview';
-import { drawConstrainedArgs, inferConstraints, newShapeId, newShapeIndex, sketchViews, type ConstraintSpec, type DrawHints, type Drawn, type PlacedPoint } from './recorded';
-import { viewHasConstraints } from './sketchStore';
+import { drawConstrainedArgs, inferConstraints, newShapeId, newShapeIndex, type ConstraintSpec, type DrawHints, type Drawn, type PlacedPoint } from './recorded';
+import { recordsConstraints } from './recordSwitch';
+import { TOOL_ALIASES, entryOfWord, helpLines, helpOverview } from './vocabulary';
 import type { ViewFrame } from '../viewFrame';
 
 /** What a 2D view lends the command line: its view, and what lies under a point. */
@@ -54,8 +57,8 @@ export interface CadHost {
   pickDrafts?(p: Vec2): { id: string; shape: Shape; d: number }[];
   /** A level's line under a point in a section or an elevation (a storey's): the storey and the line's height in the view. */
   pickLevel?(p: Vec2): { id: string; y: number } | null;
-  /** Anything selectable under a point (a drafted shape, an annotation, an element). */
-  pickAny(p: Vec2): string | null;
+  /** Anything selectable under a point (a drafted shape, an annotation, an element); `linked`: a linked element too (the tag tool's only, decision 4491). */
+  pickAny(p: Vec2, o?: { linked?: boolean }): string | null;
   /** A model element under a point, drafting and annotations left out (the one Tab chose first). */
   pickModel?(p: Vec2): string | null;
   /** A drafted shape's geometry, for previews. */
@@ -87,6 +90,8 @@ export interface Step {
   pick?: (hit: { id: string; shape: Shape }, at: Vec2) => Next;
   /** In a plan, an element clicked where no drafted shape is (FILLET's walls and railings): its id and the point clicked. */
   pickElement?: (id: string, at: Vec2) => Next;
+  /** What a pick on nothing says, instead of "Nothing drafted there." (a constraint's: what it takes; in-app report #372). */
+  nothing?: string;
   /** A typed length, read in the project's unit unless it carries its own (2000 in a project in millimetres is 2 m); metres. */
   value?: (v: number) => Next;
   /**
@@ -109,6 +114,11 @@ export interface Step {
   escape?: () => void | Promise<void>;
   /** An element clicked in the 3D view (where a click has no point on a drawing): the step takes it, rather than the selection. */
   element?: (id: string) => Next;
+  /**
+   * A point of the model clicked in the 3D view (CPLANE's Face and 3Point, decision 3801): the element and the face's way when
+   * the click met one, else the point on the work plane (no element, no normal).
+   */
+  model?: (hit: { id: string | null; point: { x: number; y: number; z: number }; normal: { x: number; y: number; z: number } | null }) => Next;
   /** The previous point of the line or polyline being drawn (decision 738): the live box measures the angle to that segment too. */
   angleFrom?: Vec2;
   /** A line's or polyline's segment (decision 738): its angle at its start is drawn (to `angleFrom`, the element it starts on, or X). */
@@ -117,11 +127,24 @@ export interface Step {
   rect?: string;
   /** The element under the cursor is lit while the step waits for one (Match properties' targets, decision 490). */
   hover?: boolean;
+  /** A step that takes the elements of links held apart (the tag tool's, decision 4491): its view offers and lights them; no other step does. */
+  linked?: boolean;
   /** A pick step that takes elements in a section or an elevation too, by their drawn lines (ALIGN), not in a plan only. */
   pickInViews?: boolean;
+  /** A pick step that takes the element under the click in the 3D view by the ray (SUBTRACT's target and cutters), through `element`; with none under it, the click is a pick on the work plane as before. */
+  elementsIn3d?: boolean;
+  /**
+   * A pick step that takes a drafted shape clicked in the 3D view on whatever plane it was drawn (a section's, a reference plane's,
+   * a plan's), lit under the cursor first, not only one on the work plane (SWEEP's path and profile, REVOLVE's; forum topic 613).
+   */
+  draftsIn3d?: boolean;
   /** A pick step whose point matters (SPLITELEMENT's cut): the cursor snaps as for a point, the marker shows, and `pickElement` / `pick` get the snapped point; the element is still the one under the raw cursor. */
   snap?: boolean;
-  /** A pick step on the drafted shapes' own curves (the constraint tools): the cursor is the pointer's own, no snap takes it to a centre far off the curve it is on. */
+  /**
+   * The cursor is the pointer's own, no snap moves it: a pick step on the drafted shapes' own curves (the constraint tools), where
+   * no snap takes it to a centre far off the curve it is on; or a point step whose point only says where (HATCH's click inside an
+   * area, forum topic 608: a Nearest snap took it onto the outline), which a click in any view gives as the pointer's own point.
+   */
   raw?: boolean;
   /**
    * A pick step that takes an element it wants before a drafted line under the point (Split element): a wall traced over an
@@ -137,7 +160,7 @@ export interface Step {
    * What a click at this point takes, lit before it, and what it is (ALIGN's face, axis or line; decision 1791). A step with it
    * does not light whole elements under the cursor.
    */
-  highlight?: (at: Vec2) => { shapes: Shape[]; label?: string } | null;
+  highlight?: (at: Vec2) => { shapes: Shape[]; label?: string; /** The element's other candidate lines, lit lightly (ALIGN, report 390). */ others?: Shape[] } | null;
 }
 
 /**
@@ -149,7 +172,7 @@ export function pickUnder(step: Step, host: CadHost, p: Vec2): { element: string
   const model = canElement && step.elementsFirst ? host.pickModel?.(p) ?? null : null;
   const wanted = model && step.elementsFirst!(model) ? model : null;
   const hit = wanted ? null : host.pickDraft(p);
-  const element = wanted ?? (!hit && canElement ? host.pickAny(p) : null);
+  const element = wanted ?? (!hit && canElement ? host.pickAny(p, { linked: step.linked }) : null);
   if (element) return { element };
   return hit ? { hit } : null;
 }
@@ -175,6 +198,8 @@ interface CadState {
   osnap: boolean;
   /** Object Snap Override (forum topic 154): the one snap (or none) the next point uses; Ctrl + right click or a typed code (MID, END…) arms it, the point taken or Esc lets it go. */
   snapOverride: SnapOverride | null;
+  /** A snap of the override menu that takes more than one point (forum topics 154, 538): temporary track point, From, Mid between 2 points, .X and .Y filters. */
+  snapCompound: Compound | null;
   /** "Grid only": a lasting mode where only the grid's axes, their crossings and ends snap. */
   gridOnly: boolean;
   ortho: boolean;
@@ -203,6 +228,10 @@ interface CadState {
   plineArc: boolean;
   /** RECTANGLE draws by three clicks, turned by its first side (R), or by two opposite corners (C) (forum topic 353); kept for the next one. */
   rectRotated: boolean;
+  /** POLYGON's number of sides, kept for the next one (forum topic 497, decision 3679). */
+  polySides: number;
+  /** POLYGON's radius runs to the middle of a side (circumscribed about the circle) rather than to a vertex (inscribed in it); kept for the next one. */
+  polyCircum: boolean;
   /** The fill new polylines, rectangles, circles, ellipses and splines take (in-app report #226, decision 1124); null: none. */
   fill: DrawFill | null;
   /**
@@ -210,12 +239,14 @@ interface CadState {
    * them, over their layer's, while it runs and is repeated; another command lets them go.
    */
   pen: { color?: string; weight?: number; lineType?: string; for: string } | null;
+  /** The line type new shapes take over their layer's (audit P13); null: their layer's, as before. Follows the project's for new lines. */
+  lineType: string | null;
 }
 
 export const useCad = create<CadState>(() => ({
   buffer: '', takeAll: false, history: [], command: null, step: null, last: null, cursor: null, aim: null, lastPoint: null,
-  osnap: true, snapOverride: null, gridOnly: false, ortho: false, polar: true, layer: '0', role: '', host: null,
-  offset: 0.5, offsetThrough: false, offsetFrom: 'axis', trimFace: 'axis', radius: 0, filletLine: 'axis', chamfer: 0.1, pattern: 'LINES45', hatchScale: 1, hatchUnits: null, plineArc: false, rectRotated: false, fill: null, pen: null,
+  osnap: true, snapOverride: null, snapCompound: null, gridOnly: false, ortho: false, polar: true, layer: '0', role: '', host: null,
+  offset: 0.5, offsetThrough: false, offsetFrom: 'axis', trimFace: 'axis', radius: 0, filletLine: 'axis', chamfer: 0.1, pattern: 'LINES45', hatchScale: 1, hatchUnits: null, plineArc: false, rectRotated: false, polySides: 6, polyCircum: false, fill: null, pen: null, lineType: null,
 }));
 
 /** The lines the command line keeps: its last two under a view, all of them in the Prompt history (F2, in-app report #248). */
@@ -223,7 +254,7 @@ export const HISTORY_LINES = 2000;
 const log = (line: string) => useCad.setState((s) => ({ history: [...s.history, line].slice(-HISTORY_LINES) }));
 /** A step's answer as the history keeps it, after its prompt as AutoCAD writes it ("LINE: Next point: @3,0"; a click: the prompt alone). */
 const answered = (s: { command: string | null; step: Step | null }, input = ''): string =>
-  s.step ? `${s.command ? `${s.command}: ` : ''}${s.step.prompt}${input ? ` ${input}` : ''}` : input;
+  s.step ? `${s.command ? `${s.command}: ` : ''}${localPrompt(s.step.prompt)}${input ? ` ${input}` : ''}` : input;
 const fmt = (v: number) => String(Math.round(v * 1000) / 1000);
 /** A length as the prompt shows it, in the project's unit with its label ("500 mm"). */
 const len = (m: number) => lengthText(m);
@@ -237,7 +268,13 @@ async function advance(next: Next): Promise<void> {
   if (g !== generation) return;
   if (step) useCad.setState({ step });
   else useCad.setState({ step: null, command: null });
-  // A point asked for from a base: its length and angle can be typed at the cursor.
+  // The step is answered: a From's temporary reference point (viewport/datum.ts) was for that point.
+  if (useDatum.getState().pt) setDatum(null);
+  resumeLive(step ?? null);
+}
+
+/** A point asked for from a base: its length and angle can be typed at the cursor. Nothing asked from a base: the box is put away. */
+export function resumeLive(step: Step | null = useCad.getState().step): void {
   if (step && step.want === 'point' && step.base) {
     const ref = step.trace || step.rect ? null : previousRef(step.base, step.angleFrom);
     liveBegin('cad', step.base, (p, typed, angle) => void feedPoint(p, { length: typed, angle }), { delta: !!step.trace, ...(step.rect ? { rect: step.rect } : {}), ...(ref ? { ref } : {}), ...(step.angles ? { angles: true } : {}) });
@@ -245,6 +282,14 @@ async function advance(next: Next): Promise<void> {
   else liveEnd('cad');
   if (step?.trace && step.base) traceBegin('cad', step.base, step.trace);
   else traceEnd('cad');
+}
+
+/** Esc while a command holds From's reference point (forum topic 538, viewport/datum.ts): it is dropped, the command goes on asking. False when none is held. */
+export function dropCommandDatum(): boolean {
+  if (useCad.getState().step?.want !== 'point' || !useDatum.getState().pt) return false;
+  setDatum(null);
+  resumeLive();
+  return true;
 }
 
 function host(): CadHost | null {
@@ -260,10 +305,12 @@ function host(): CadHost | null {
 async function draw(shapes: Shape[], hints?: DrawHints): Promise<string[]> {
   const h = host();
   if (!h || !shapes.length) return [];
-  const { layer, role, command, fill, pen } = useCad.getState();
+  const { layer, role, command, fill, pen, lineType } = useCad.getState();
   // The fill chosen before drawing goes with the shapes, in the same step (decision 1124).
   const infill = role ? null : drawFillArgs(command, fill);
-  const filled = { ...(infill ? { infill } : {}), ...penArgs(pen, command) };
+  // The bar's line type (audit P13) under Create similar's own; shapes drawn for a role keep their layer's.
+  const own = penArgs(pen, command);
+  const filled = { ...(infill ? { infill } : {}), ...(lineType && !role && !own.lineType ? { lineType } : {}), ...own };
   // Drawn over an inset view: on its source, in its own coordinates, so it shows here through the inset at the inset's scale.
   const into = h.insetUnder?.(shapes.flatMap((s) => { const b = bounds(s); return [b.min, b.max]; }));
   if (into) {
@@ -359,8 +406,8 @@ function draftsOf(viewId: string): Map<string, Shape> {
  * engine adds and solves them with the drawing; a batch the solver refuses is tried one by one there, so what holds stays.
  */
 function recordWhileDrawing(viewId: string, role: string, shapes: Shape[], hints?: DrawHints): ConstraintSpec[] {
-  if (!usePrefs.getState().constrainWhileDrawing) { prevDrawn = null; return []; }
-  if (!(viewHasConstraints(viewId) || role || sketchViews(useSession.getState().nodes.values()).has(viewId))) { prevDrawn = null; return []; }
+  // Record constraints (decision 3804): a sketch as before; plain Draft only with its own switch on (off by default).
+  if (!recordsConstraints(viewId, role)) { prevDrawn = null; return []; }
   const world = draftsOf(viewId);
   if (prevDrawn) world.set(prevDrawn.id, prevDrawn.shape);
   return shapes.flatMap((shape, i) => {
@@ -665,6 +712,84 @@ function ellipse(): Step {
   };
 }
 
+/** The most sides POLYGON takes. */
+export const POLYGON_MAX_SIDES = 1000;
+/**
+ * A regular polygon about `c`: `n` sides, `r` the radius to a vertex (inscribed) or to the middle of a side (circumscribed). A vertex
+ * (inscribed) or a side's middle (circumscribed) lies at `angle`, so the cursor gives size and turn together (forum topic 497).
+ * A closed polyline, anticlockwise.
+ */
+export function regularPolygon(c: Vec2, n: number, r: number, angle: number, circumscribed: boolean): Shape {
+  const R = circumscribed ? r / Math.cos(Math.PI / n) : r;
+  const a0 = circumscribed ? angle - Math.PI / n : angle;
+  const pts: Vec2[] = [];
+  for (let k = 0; k < n; k++) pts.push({ x: c.x + R * Math.cos(a0 + (2 * Math.PI * k) / n), y: c.y + R * Math.sin(a0 + (2 * Math.PI * k) / n) });
+  return { type: 'polyline', pts, closed: true };
+}
+/** The regular polygon of `n` sides built on the edge a → b, anticlockwise: it lies to the left of the edge. */
+export function edgePolygon(a: Vec2, b: Vec2, n: number): Shape {
+  const pts: Vec2[] = [a, b];
+  let e = { x: b.x - a.x, y: b.y - a.y };
+  const t = (2 * Math.PI) / n, cos = Math.cos(t), sin = Math.sin(t);
+  for (let k = 2; k < n; k++) {
+    e = { x: e.x * cos - e.y * sin, y: e.x * sin + e.y * cos };
+    const q = pts[k - 1];
+    pts.push({ x: q.x + e.x, y: q.y + e.y });
+  }
+  return { type: 'polyline', pts, closed: true };
+}
+
+/**
+ * POLYGON (forum topic 497, decision 3679): the number of sides (typed; kept for the next polygon), then the centre and the radius,
+ * inscribed in the circle (to a vertex) or circumscribed about it (to the middle of a side), the cursor setting size and turn
+ * together; or Edge (E): the two ends of one side, the polygon standing to its left. A plain closed polyline, so grips, offset, trim,
+ * fillet and the DXF export take it as any other; the Fill of the bar goes with it.
+ */
+function polygon(): Step {
+  const sides = () => useCad.getState().polySides;
+  const bad = () => log(tp('The number of sides is a whole number from 3 to {0}.', String(POLYGON_MAX_SIDES)));
+  const setSides = (n: number): boolean => {
+    if (!Number.isInteger(n) || n < 3 || n > POLYGON_MAX_SIDES) { bad(); return false; }
+    useCad.setState({ polySides: n });
+    return true;
+  };
+  const start = (asked: boolean): Step => ({
+    prompt: asked ? 'Centre of the polygon [Edge]' : tp('Number of sides <{0}>, or the centre of the polygon [Edge]', String(sides())), want: 'point',
+    scalar: (n) => (setSides(n) ? start(true) : start(asked)),
+    keywords: { E: edge, EDGE: edge },
+    point: (c) => radius(c),
+  });
+  const radius = (c: Vec2): Step => {
+    const circ = useCad.getState().polyCircum;
+    const turn = (p: Vec2) => Math.atan2(p.y - c.y, p.x - c.x);
+    const mode = (v: boolean) => (): Step => { useCad.setState({ polyCircum: v }); return radius(c); };
+    const make = (r: number, a: number) => regularPolygon(c, sides(), r, a, circ);
+    return {
+      prompt: circ ? 'Circumscribed: radius to the middle of a side (a point or a value) [Inscribed]' : 'Inscribed: radius to a vertex (a point or a value) [Circumscribed]', want: 'point', base: c, lengthIsValue: true,
+      keywords: { I: mode(false), INSCRIBED: mode(false), C: mode(true), CIRCUMSCRIBED: mode(true) },
+      // Enter takes the way already chosen (as CAD's, where it answers the Inscribed / Circumscribed question): the step waits on.
+      enter: () => radius(c),
+      preview: (p) => (dist(c, p) > 1e-9 ? [make(dist(c, p), turn(p)), { type: 'line', a: c, b: p }] : []),
+      point: async (p) => { if (dist(c, p) < 1e-9) return radius(c); await draw([make(dist(c, p), turn(p))]); return null; },
+      value: async (r) => {
+        if (!(r > 0)) return radius(c);
+        const cur = useCad.getState().cursor;
+        await draw([make(r, cur ? turn(cur) : 0)]);
+        return null;
+      },
+    };
+  };
+  const edge = (): Step => ({
+    prompt: 'First end of the edge', want: 'point',
+    point: (a) => ({
+      prompt: 'Second end of the edge (the polygon lies to its left)', want: 'point', base: a,
+      preview: (b) => (dist(a, b) > 1e-9 ? [edgePolygon(a, b, sides())] : []),
+      point: async (b) => { if (dist(a, b) < 1e-9) return null; await draw([edgePolygon(a, b, sides())]); return null; },
+    }),
+  });
+  return start(false);
+}
+
 /** The arc that goes on from the last line's or arc's end, tangent to it: only its end point is picked. */
 function arcContinued(): Step | null {
   const h = host();
@@ -822,16 +947,40 @@ export function frameArg(at: Vec2): { frame?: ViewFrame } {
 }
 
 function moveOrCopy(copy: boolean): Step | null | void | Promise<Step | null | void> {
+  // An edge, a corner or a line across a face picked in 3D: MOVE moves it, the faces round it following (docs/plan-studio-move-edges.md S3).
+  const sub = useSubPick.getState().picked;
+  if (!copy && in3dModel() && movable(sub) && subMoveHook.start) { void subMoveHook.start(sub); return null; }
   // In the 3D view, a move in 3D snapped to the bodies (docs/plan-3d-modelling.md, report #104): Move3D.tsx takes it.
   // A sketch's work plane open, or only drafted shapes selected: the plane's own move (decision 375).
   if (in3dModel()) return withSelection((ids) => { if (!draftsOnly(ids)) { beginMove3d(ids, copy); return null; } return moveOnPlane(copy, ids); });
   return withSelection((ids) => moveOnPlane(copy, ids));
 }
 
+/**
+ * MOVEEDGE / MOVEVERTEX (Rhino's MoveEdge, decision 4436): what is picked moved at once; else the selection filter opened with Edges
+ * and Vertices on, and the move begun as soon as one is picked.
+ */
+function moveSub(): null {
+  const sub = useSubPick.getState().picked;
+  if (movable(sub) && subMoveHook.start) { void subMoveHook.start(sub); return null; }
+  useUi.setState({ view: '3d', tool: null });
+  const f = useSubPick.getState().filter;
+  setSubFilter({ open: true, edges: true, vertices: true, faces: f.faces, boundaries: f.boundaries });
+  useSubPick.setState({ moveNext: true });
+  notify('Pick an edge, a vertex or a line across a face: it moves at once.');
+  return null;
+}
+
 /** Whether a move is the 3D view's own: in 3D, no sketch's work plane open. */
-const in3dModel = () => useUi.getState().view === '3d' && !useWorkPlane.getState().plane;
+const in3dModel = () => useUi.getState().view === '3d' && !sketchPlaneOpen();
 /** Drafted shapes and annotations only: they lie on their view's plane. */
 const draftsOnly = (ids: readonly string[]) => { const nodes = useSession.getState().nodes; return ids.every((id) => nodes.get(id)?.type === 'IfcAnnotation'); };
+
+/** Whether every id is a linear or aligned dimension string (not an angle, a level…). */
+const onlyDimensionStrings = (ids: readonly string[]) => {
+  const nodes = useSession.getState().nodes;
+  return ids.length > 0 && ids.every((id) => { const n = nodes.get(id); return n?.type === 'IfcAnnotation' && n.props.predefinedType === 'DIMENSION' && !n.props.dimKind; });
+};
 
 /** What the banner says while MOVE or COPY waits: how to switch to the other (forum topic 435: Ctrl+D moves, Ctrl+Shift+D copies). */
 export const moveHint = (copy: boolean): string => copy
@@ -842,11 +991,15 @@ function moveOnPlane(copyFirst: boolean, ids: string[]): Step {
   // C switches between moving and copying at either step, as ROTATE's [Copy] does (forum topic 435, decision 2290).
   let copy = copyFirst;
   const flag = () => `[Copy] (Copy: ${copy ? 'yes' : 'no'})`;
+  // Only dimension strings selected (forum topic 415, D3): a distance typed moves their lines off what they measure, square to
+  // them, the measured points staying (a chain of a group with the chains beyond it).
+  const dims = onlyDimensionStrings(ids);
   const first = (): Step => {
     const toggle = () => { copy = !copy; return first(); };
     return {
-      prompt: `Base point ${flag()}`, want: 'point', hint: moveHint(copy),
+      prompt: dims ? `Base point, or a distance off what they measure ${flag()}` : `Base point ${flag()}`, want: 'point', hint: moveHint(copy),
       keywords: { C: toggle, COPY: toggle },
+      ...(dims && !copy ? { value: async (n: number) => { await execute('drafting.offsetDimensions', { ids, distance: n }); return null; } } : {}),
       point: (base) => {
         // What is moved, where it is now: the ghost left at the start, and what the preview carries.
         const ghost = shapesOf(ids);
@@ -1000,15 +1153,24 @@ function offset(): Step {
  * first. Boundary (forum topic 235) is that: a boundary of any kind first, then lines and elements brought to its line.
  */
 function trimOrExtend(kind: 'trim' | 'extend'): Step {
+  let eraseUncrossed = kind === 'trim';
   const step = (): Step => ({
-    prompt: kind === 'trim' ? 'Pick the piece to cut away [Boundary] (Enter to finish)' : 'Pick the end to extend [Boundary] (Enter to finish)', want: 'pick',
-    keywords: { B: () => trimExtendElements(), BOUNDARY: () => trimExtendElements() },
-    pick: async (hit, at) => { await execute(`drafting.${kind}`, { id: hit.id, at: xy(at) }); return step(); },
+    prompt: kind === 'trim'
+      ? `Pick the piece to cut away [Boundary / Erase uncrossed: ${eraseUncrossed ? 'On' : 'Off'}] (Enter to finish)`
+      : 'Pick the end to extend [Boundary] (Enter to finish)',
+    want: 'pick',
+    keywords: kind === 'trim'
+      ? { B: () => trimExtendElements(), BOUNDARY: () => trimExtendElements(), E: () => { eraseUncrossed = !eraseUncrossed; return step(); }, ERASE: () => { eraseUncrossed = !eraseUncrossed; return step(); } }
+      : { B: () => trimExtendElements(), BOUNDARY: () => trimExtendElements() },
+    pick: async (hit, at) => {
+      await execute(`drafting.${kind}`, kind === 'trim' ? { id: hit.id, at: xy(at), deleteIfNoCrossing: eraseUncrossed } : { id: hit.id, at: xy(at) });
+      return step();
+    },
     // The piece cut away, or the end carried on, in halftone before the click (forum topic 421, decision 1792).
     outcome: (at) => {
       const u = pickedAt(at);
       if (!u) return null;
-      if ('hit' in u) return { command: `drafting.${kind}`, args: { id: u.hit.id, at: xy(at) } };
+      if ('hit' in u) return { command: `drafting.${kind}`, args: kind === 'trim' ? { id: u.hit.id, at: xy(at), deleteIfNoCrossing: eraseUncrossed } : { id: u.hit.id, at: xy(at) } };
       return nodeOf(u.element)?.type === 'IfcWall' ? { command: `architecture.${kind}Wall`, args: { id: u.element, at: xy(at) } } : null;
     },
     pickElement: async (id, at) => {
@@ -1046,7 +1208,7 @@ const isLineElement = (id: string) => {
   return (LINE_CLASSES.includes(n.type) && Array.isArray(n.props.points)) || Array.isArray(n.props.path);
 };
 /** What Split, Trim/Extend and Offset take by its line: an axis or a polyline. */
-const isEditableLine = (id: string) => isAxisElement(id) || isLineElement(id);
+export const isEditableLine = (id: string) => isAxisElement(id) || isLineElement(id);
 
 /**
  * The straight line of an element nearest the pick, as a boundary (forum topic 235): a railing's, a path's or an MEP run's
@@ -1203,15 +1365,18 @@ function splitElement(): Step {
  * the corner: architecture.filletRailings). A fillet's radius on walls is their axis's, or the inside or outside face's of
  * the bend (Axis/Inside/Outside); walls or railings that differ are filleted with the first one's when Yes is answered.
  */
-function corner(kind: 'fillet' | 'chamfer'): Step {
+function corner(kind: 'fillet' | 'chamfer', connect = false): Step {
   const fillet = kind === 'fillet';
-  const size = () => (fillet ? useCad.getState().radius : useCad.getState().chamfer);
+  // CONNECT is FILLET with a radius of nothing (report #320, decision 3716): each piece cut back or carried on to where they cross,
+  // the remembered radius untouched; Combine (C) then joins the two into one polyline.
+  let combine = false;
+  const size = () => (connect ? 0 : fillet ? useCad.getState().radius : useCad.getState().chamfer);
   const classOf = (id: string) => useSession.getState().nodes.get(id)?.type;
   const lineWord = () => ({ axis: 'Axis', inside: 'Inside', outside: 'Outside' })[useCad.getState().filletLine];
   const kinds: Record<string, 'Walls' | 'Railings'> = { IfcWall: 'Walls', LapinRailing: 'Railings' };
   const elementCorner = (a: string, atA: Vec2 | null): Next => {
     const what = kinds[classOf(a) ?? ''];
-    if (!what) { log('Fillet and chamfer take two lines, two walls or a railing.'); return first(); }
+    if (!what || (connect && what !== 'Walls')) { log(connect ? 'Connect takes two lines or two walls.' : 'Fillet and chamfer take two lines, two walls or a railing.'); return first(); }
     const send = async (b: string, atB: Vec2 | null, matchFirst = false): Promise<Step | null> => {
       if (kinds[classOf(b) ?? ''] !== what) { log(what === 'Walls' ? 'Pick another wall.' : 'Pick the railing again on another segment, or another railing.'); return second; }
       const args = argsFor(b, atB);
@@ -1227,7 +1392,7 @@ function corner(kind: 'fillet' | 'chamfer'): Step {
     };
     const argsFor = (b: string, atB: Vec2 | null): Record<string, unknown> => {
       const args: Record<string, unknown> = { a, b, ...(atA ? { atA: xy(atA) } : {}), ...(atB ? { atB: xy(atB) } : {}), ...(fillet ? { radius: size() } : { distance: size() }) };
-      if (what === 'Walls' && fillet) args.line = useCad.getState().filletLine;
+      if (what === 'Walls' && fillet) args.line = connect ? 'axis' : useCad.getState().filletLine;
       return args;
     };
     const second: Step = {
@@ -1257,12 +1422,14 @@ function corner(kind: 'fillet' | 'chamfer'): Step {
     },
   });
   const first = (): Step => ({
-    prompt: fillet
+    prompt: connect
+      ? `First line or wall, on the part to keep [Combine: ${combine ? 'Yes' : 'No'}]`
+      : fillet
       ? `First line, wall or railing (radius ${len(size())}; type a value to change) [Polyline/Axis/Inside/Outside: ${lineWord()}]`
       : `First line, wall or railing (distance ${len(size())}; type a value to change) [Polyline]`,
     want: 'pick',
-    value: (v) => { if (v >= 0) useCad.setState(fillet ? { radius: v } : { chamfer: v }); return first(); },
-    keywords: fillet ? {
+    value: (v) => { if (!connect && v >= 0) useCad.setState(fillet ? { radius: v } : { chamfer: v }); return first(); },
+    keywords: connect ? { C: () => { combine = !combine; return first(); }, COMBINE: () => { combine = !combine; return first(); } } : fillet ? {
       A: () => { useCad.setState({ filletLine: 'axis' }); return first(); }, AXIS: () => { useCad.setState({ filletLine: 'axis' }); return first(); },
       I: () => { useCad.setState({ filletLine: 'inside' }); return first(); }, INSIDE: () => { useCad.setState({ filletLine: 'inside' }); return first(); },
       O: () => { useCad.setState({ filletLine: 'outside' }); return first(); }, OUTSIDE: () => { useCad.setState({ filletLine: 'outside' }); return first(); },
@@ -1271,14 +1438,18 @@ function corner(kind: 'fillet' | 'chamfer'): Step {
     pick: (a, atA) => {
       const argsFor = (b: string, atB: Vec2) => {
         const s = useCad.getState();
-        return fillet ? { a: a.id, atA: xy(atA), b, atB: xy(atB), radius: s.radius } : { a: a.id, atA: xy(atA), b, atB: xy(atB), d1: s.chamfer, d2: s.chamfer };
+        return fillet ? { a: a.id, atA: xy(atA), b, atB: xy(atB), radius: connect ? 0 : s.radius } : { a: a.id, atA: xy(atA), b, atB: xy(atB), d1: s.chamfer, d2: s.chamfer };
       };
       return {
         prompt: 'Second line', want: 'pick',
         // The arc (or the chamfer's line) and both lines brought to it, in halftone before the click (decision 1792).
         outcome: (at) => { const u = pickedAt(at); return u && 'hit' in u ? { command: `drafting.${kind}`, args: argsFor(u.hit.id, at) } : null; },
         pick: async (b, atB) => {
-          await execute(`drafting.${kind}`, argsFor(b.id, atB));
+          const done = await execute(`drafting.${kind}`, argsFor(b.id, atB));
+          if (connect && combine && done !== null && a.id !== b.id) {
+            const r = await execute('drafting.join', { ids: [a.id, b.id] }) as { joined?: number } | null;
+            log(r?.joined ? 'Combined into one polyline.' : 'The two did not meet end to end: they were connected, not combined.');
+          }
           return null;
         },
       };
@@ -1331,6 +1502,8 @@ function hatch(byPoints = false): Step {
   };
   const step = (): Step => ({
     prompt: `Click inside an area [Draw/Units] [pattern ${useCad.getState().pattern}, scale ${fmt(useCad.getState().hatchScale)}, ${UNITS_WORD[useCad.getState().hatchUnits ?? '']} size: type a pattern name or a scale]`, want: 'point',
+    // Where the pointer is, not snapped (forum topic 608): a Nearest snap took a click inside a small circle onto its outline.
+    raw: true,
     hint: 'A click inside fills the outline round it, and the hatch follows that outline when it is edited · D draws the hatch by its points · U: its size on paper or real',
     point: async (p) => {
       const h = host(); if (!h) return null;
@@ -1451,7 +1624,7 @@ function layer(): Step {
 }
 
 /** What a drafted shape is for (Studio's operations find their parts by it); draft: construction lines, never printed. */
-export const ROLES = ['draft', 'profile', 'hole', 'path', 'rail', 'axis', 'endProfile', 'boundary', 'riser'] as const;
+export const ROLES = ['draft', 'profile', 'hole', 'path', 'rail', 'axis', 'endProfile', 'boundary', 'riser', 'landing'] as const;
 export const roleLabel = (r: string) => ({ draft: 'construction', endProfile: 'end profile' } as Record<string, string>)[r] ?? r;
 
 export type Starter = () => Step | null | void | Promise<Step | null | void>;
@@ -1465,8 +1638,10 @@ export const COMMANDS: CommandDef[] = [
   { names: ['CIRCLE', 'C'], label: 'Circle', start: circle },
   { names: ['ARC', 'A'], label: 'Arc', start: arc },
   { names: ['ELLIPSE', 'ELL'], label: 'Ellipse', start: ellipse },
+  { names: ['POLYGON', 'POL'], label: 'Polygon', start: polygon },
   { names: ['MOVE', 'M', 'MV'], label: 'Move', start: () => moveOrCopy(false) },
   { names: ['COPY', 'CO', 'CP'], label: 'Copy', start: () => moveOrCopy(true) },
+  { names: ['MOVEEDGE', 'MOVEVERTEX'], label: 'Move edge or vertex', start: moveSub },
   { names: ['ROTATE', 'RO'], label: 'Rotate', start: () => rotate() },
   // The ribbon's Rotate: the same command, starting in the Reference flow (hinge, reference point, target point).
   { names: ['ROTATEREF'], label: 'Rotate', start: () => rotate('reference') },
@@ -1482,15 +1657,19 @@ export const COMMANDS: CommandDef[] = [
   { names: ['SPLITELEMENT', 'SPLIT'], label: 'Split element', start: splitElement },
   { names: ['FILLET', 'F'], label: 'Fillet', start: () => corner('fillet') },
   { names: ['CHAMFER', 'CHA'], label: 'Chamfer', start: () => corner('chamfer') },
+  // Connect two lines (or walls) at their intersection, trimming or extending each: FILLET with no radius (in-app idea #320, decision 3716).
+  { names: ['CONNECT', 'CORNER', 'CON'], label: 'Connect', start: () => corner('fillet', true) },
   { names: ['HATCH', 'H', 'BHATCH'], label: 'Hatch', start: () => hatch() },
   { names: ['HATCHDRAW', 'HATCHPOINTS'], label: 'Hatch by points', start: () => hatch(true) },
   { names: ['TEXT', 'T', 'DT', 'MTEXT'], label: 'Text', start: text },
   { names: ['LAYER', 'LA'], label: 'Layer', start: layer },
   { names: ['MARQUEE'], label: 'Marquee', start: marquee },
+  // HELP: Space ends a typed word, so the word is asked for after it (HELP ↵ SWEEP1 ↵); `HELP SWEEP1` pasted or `?SWEEP1` also work.
+  { names: ['HELP', '?'], label: 'Help', start: helpStart },
 ];
 
 /** Words the command line also takes for a tool of the ribbon (MEASURE, DIST: the Measure tool, as CAD users type it). */
-export const TOOL_WORDS: Record<string, string> = { MEASURE: 'measure', MEA: 'measure', DIST: 'measure', DISTANCE: 'measure' };
+export const TOOL_WORDS: Record<string, string> = { MEASURE: 'measure', MEA: 'measure', DIST: 'measure', DISTANCE: 'measure', ...TOOL_ALIASES };
 
 /** What a word no command knows may still be (a keyboard shortcut's letters, ZF ↵): true when it ran something. */
 let fallback: (text: string) => boolean = () => false;
@@ -1503,7 +1682,42 @@ export const setLabelFallback = (f: typeof labelFallback) => { labelFallback = f
 let aliasHook: (text: string) => { cad: string } | { done: true } | null = () => null;
 export const setAliasHook = (f: typeof aliasHook) => { aliasHook = f; };
 
-export const findCommand = (name: string) => COMMANDS.find((c) => c.names.includes(name.trim().toUpperCase()));
+/**
+ * Direct input (decision 3800, stage U3): a command that, in the 3D view with Direct input on, is drawn SketchUp's way instead
+ * (the same word, another style of input): the hook answers what starts in its place, or null when the command runs as the CAD
+ * command it is. Set by `viewport/sketch/directInput.ts`.
+ */
+let routeHook: (command: string) => (() => void) | null = () => null;
+export const setRouteHook = (f: typeof routeHook) => { routeHook = f; };
+
+/** What Direct input makes of a typed value that the command line's grammar would read otherwise (`1200,600` as a size, `1200<30`, `r300`). */
+export type TypedAnswer = { point: Vec2; size?: { w: number; h: number }; length?: number } | { value: number } | null;
+let typedHook: (o: { command: string | null; step: Step; text: string; cursor: Vec2 | null }) => TypedAnswer = () => null;
+export const setTypedHook = (f: typeof typedHook) => { typedHook = f; };
+
+/**
+ * A command by one of its names; failing that, by a Rhino word of the vocabulary (decision 3800: Rhino's names are aliases beside
+ * today's, never replacing one: a word a command already owns went first).
+ */
+export const findCommand = (name: string) => {
+  const w = name.trim().toUpperCase();
+  const own = COMMANDS.find((c) => c.names.includes(w));
+  if (own) return own;
+  const e = entryOfWord(w);
+  return e && !e.tool ? COMMANDS.find((c) => c.names.includes(e.command)) : undefined;
+};
+
+/** HELP: which command's words, where it runs and what it asks (Enter alone: the list of every command). */
+function helpStart(): Step {
+  return { prompt: 'Command word (Enter: every command)', want: 'text', text: (w) => { helpOf(w.trim()); return null; }, enter: () => { helpOf(''); return null; } };
+}
+
+/** HELP and HELP <word> (or ?): the words of a command, where it runs and what it asks; with no word, every command's words. */
+function helpOf(word: string): void {
+  if (!word) { for (const l of ['Commands and their words (HELP <word> says more):', ...helpOverview()]) log(l); return; }
+  const lines = helpLines(word, findCommand(word)?.names);
+  for (const l of lines ?? [`„${word}” is not a command. HELP lists them.`]) log(l);
+}
 
 /** A module's own command for the command line (Studio's EXTRUDE…). */
 export function registerCommand(c: CommandDef): void {
@@ -1514,6 +1728,7 @@ export function registerCommand(c: CommandDef): void {
 export const cadLog = log;
 export const cadHost = host;
 export { moved as movedShape };
+export { draw as drawShapes };
 
 // ─── Input ─────────────────────────────────────────────────────────────────
 
@@ -1564,6 +1779,8 @@ async function runCommand(name: string): Promise<boolean> {
   cancel(true);
   resetRecording();
   useUi.setState({ tool: null });
+  const direct = routeHook(c.names[0]);
+  if (direct) { useCad.setState({ last: c.names[0], buffer: '' }); direct(); return true; }
   log(`> ${c.names[0]}`);
   // Create similar's pen stays with its command (repeated too), not with another (decision 1196).
   const pen = useCad.getState().pen;
@@ -1578,7 +1795,8 @@ export function cancel(quiet = false): void {
   if (s.step?.escape) void Promise.resolve(s.step.escape()).catch(() => undefined);
   generation++;
   resetRecording();
-  useCad.setState({ command: null, step: null, buffer: '', snapOverride: null });
+  if (s.step && useDatum.getState().pt) setDatum(null);
+  useCad.setState({ command: null, step: null, buffer: '', snapOverride: null, snapCompound: null });
   liveEnd('cad');
   traceEnd('cad');
 }
@@ -1629,7 +1847,7 @@ const feed = serial(async (p: Vec2, typed: { length?: number; angle?: number } |
     const under = pickUnder(s.step, s.host, p);
     const at = s.step.snap && snapped ? snapped : p;
     if (under && 'element' in under) { await advance(s.step.pickElement!(under.element, at)); return; }
-    if (!under) { log(s.step.pickElement ? 'Nothing to pick there.' : 'Nothing drafted there.'); return; }
+    if (!under) { log(s.step.nothing ?? (s.step.pickElement ? 'Nothing to pick there.' : 'Nothing drafted there.')); return; }
     await advance(s.step.pick?.(under.hit, at));
     return;
   }
@@ -1639,10 +1857,36 @@ const feed = serial(async (p: Vec2, typed: { length?: number; angle?: number } |
 /** A point clicked in a view (already snapped), or typed at its cursor (`typed`: the length and angle). How it was found, and whether Ctrl placed it free, is read now. */
 export const feedPoint = (p: Vec2, typed?: { length?: number; angle?: number }, snapped?: Vec2): Promise<void> => feed(p, typed, ctrlHeld, useCad.getState().aim, snapped, typed ? 0 : performance.now());
 
+/** The point a click gives a step: the pointer's own for a pick, a selection or a `raw` step (forum topic 608), else the aimed (snapped) one. */
+export const clickPoint = (step: Pick<Step, 'want' | 'raw'>, raw: Vec2, aimed: Vec2): Vec2 =>
+  step.want === 'pick' || step.want === 'select' || step.raw ? raw : aimed;
+
 /** An element clicked in the 3D view while a step takes elements (`element`): true when it took it. */
 export function feedElement(id: string): boolean {
   if (!useCad.getState().step?.element) return false;
   void serial(async () => { const step = useCad.getState().step; if (step?.element) await advance(step.element(id)); })();
+  return true;
+}
+
+/** A drafted shape clicked in the 3D view while a pick step takes one there (`draftsIn3d`): true when it took it. */
+export function feedPick(id: string): boolean {
+  const step = useCad.getState().step;
+  const n = useSession.getState().nodes.get(id);
+  const shape = n?.props.shape ? fromJson(n.props.shape as Record<string, unknown>) : null;
+  if (step?.want !== 'pick' || !step.pick || !shape) return false;
+  void serial(async () => {
+    const s = useCad.getState();
+    if (s.step?.want !== 'pick' || !s.step.pick) return;
+    log(answered(s));
+    await advance(s.step.pick({ id, shape }, { x: 0, y: 0 }));
+  })();
+  return true;
+}
+
+/** A point of the model clicked in the 3D view while a step takes one (`model`): true when it took it. */
+export function feedModel(hit: Parameters<NonNullable<Step['model']>>[0]): boolean {
+  if (!useCad.getState().step?.model) return false;
+  void serial(async () => { const step = useCad.getState().step; if (step?.model) await advance(step.model(hit)); })();
   return true;
 }
 
@@ -1674,22 +1918,39 @@ export const submit = serial(async (raw: string): Promise<void> => {
     if (!text) { if (s.last) await runCommand(s.last); return; }
     const alias = aliasHook(text);
     if (alias) { if ('cad' in alias) await runCommand(alias.cad); return; }
+    // Pasted whole, or ?word: the word is taken at once.
+    const help = /^(?:HELP\s+|\?\s*)(\S.*)$/i.exec(text);
+    if (help) { helpOf(help[1].trim()); return; }
     if (!(await runCommand(text)) && !fallback(text) && !labelFallback(text)) log(`Unknown command „${text}”.`);
     return;
   }
   const step = s.step;
   if (!text) { log(answered(s)); await advance(step.enter ? step.enter() : null); return; }
   log(answered(s, text));
+  // Direct input's own grammar (1200,600 as a rectangle's size, 1200<30, r300) where the command line would read it otherwise.
+  const alt = step.want === 'point' ? typedHook({ command: s.command, step, text, cursor: s.cursor }) : null;
+  if (alt && 'point' in alt && step.point) {
+    useCad.setState({ lastPoint: alt.point });
+    noteFed(alt.point, alt.size ? { typed: { size: alt.size } } : { typed: { length: alt.length } });
+    await advance(step.point(alt.point));
+    return;
+  }
+  if (alt && 'value' in alt && step.value) { await advance(step.value(alt.value)); return; }
   if (step.want === 'text' && step.text) { await advance(step.text(raw)); return; }
   const kw = text.toUpperCase();
   if (step.keywords?.[kw]) { await advance(step.keywords[kw]()); return; }
+  // An option word in the language chosen (Spanish: DESHACER for UNDO); the English words and letters above keep working.
+  const local = step.keywords ? keywordIn(text, Object.keys(step.keywords)) : null;
+  if (local) { await advance(step.keywords![local]()); return; }
   // AutoCAD's snap codes while a point is asked (MID, END, CEN…): the next point takes only that snap. A step's own keyword of the same name went first.
-  if (step.want === 'point' && SNAP_CODES[kw]) { useCad.setState({ snapOverride: SNAP_CODES[kw] }); return; }
+  if (step.want === 'point' && SNAP_CODES[kw]) { useCad.setState({ snapOverride: SNAP_CODES[kw], snapCompound: null }); return; }
+  if (step.want === 'point' && COMPOUND_CODES[kw]) { useCad.setState({ snapCompound: { kind: COMPOUND_CODES[kw], pts: [] }, snapOverride: null }); return; }
   const n = step.scalar ? parseScalar(text, step.want !== 'point') : null;
   if (n != null && step.scalar) { await advance(step.scalar(n)); return; }
   if (step.want === 'point' || step.want === 'select' || step.want === 'pick' || step.want === 'none') {
     const frame = s.host?.isPlan?.() ? ucsOf(useLocation.getState().loc) : null;
-    const parsed = parseCoordinateInput(text, { last: step.base ?? s.lastPoint, frame });
+    // From's reference point (viewport/datum.ts) is where @dx,dy is measured from while it is set.
+    const parsed = parseCoordinateInput(text, { last: useDatum.getState().pt ?? step.base ?? s.lastPoint, frame });
     if (parsed?.kind === 'point' && step.point) {
       useCad.setState({ lastPoint: parsed.pt });
       // A rectangle's corner typed as @width,height: its size is what was typed.
@@ -1715,5 +1976,5 @@ export const submit = serial(async (raw: string): Promise<void> => {
     if (l != null && step.value) { await advance(step.value(l)); return; }
   }
   if (/^[a-z][a-z0-9_.-]*$/i.test(text) && step.text) { await advance(step.text(text)); return; }
-  log(`„${text}”? ${step.prompt}`);
+  log(`„${text}”? ${localPrompt(step.prompt)}`);
 });

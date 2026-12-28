@@ -16,6 +16,7 @@ import { useUi } from '../../app/store';
 import { execute, query, useSession } from '../../engine/session';
 import { PendingDialog } from './PendingDialog';
 import { MarkerSymbolsStandards, SymbolPicker, useSymbolList } from './symbols/SlotPicker';
+import { DEFAULT_SECTION_LINE_ENDS, SECTION_HEADS, SECTION_LINES } from './symbols/sectionEnds';
 import { LineTypesTab } from './lineTypes/LineTypesTab';
 import { SpotMarkPicker } from './symbols/SpotMarkPicker';
 import { POLISH_SPOT_MARKS } from './symbols/spotMark';
@@ -30,14 +31,16 @@ import { LeaderEditor, type LeaderEntry } from './LeaderEditor';
 import { MarkerEditor, type MarkerEntry } from './MarkerEditor';
 import { BUILDUP_DEFAULTS, type BuildupEntry } from './buildupTag';
 import { EXT_SUPPRESS, EXT_SUPPRESS_LABELS } from './dimensionLines';
+import { LEADER_ENDS, LEADER_END_LABELS } from './leaderEnds';
 import { TagRulesEditor } from './TagRulesEditor';
 import type { TagRuleDto } from './tagRules';
 import { FieldPicker } from '../../shell/FieldPicker';
 import { parseDecimal } from '../../shell/parseDecimal';
 import { parseScaleText, scaleText, type Unit } from '../../engine/unitsStore';
 import { openingFormat } from './openingFormat';
-import { DEFAULT_FLOOR_SLOPE_MARKS, DRAWING_LANGUAGES, clearHeightLessThreshold, clearHeightLessThresholdArg, drawingLangArg, floorSlopeMarkChoices, floorSlopeMarksArg } from './drawingOptions';
+import { DEFAULT_FLOOR_SLOPE_MARKS, DRAWING_LANGUAGES, SLOPE_INPUTS, SLOPE_NOTATIONS, clearHeightLessThreshold, clearHeightLessThresholdArg, drawingLangArg, floorSlopeMarkChoices, floorSlopeMarksArg, slopeNotationArg } from './drawingOptions';
 import { DEFAULT_KEY_FORMAT, isKeyFormat, keyFormatArg, writeKey } from './materialKeys';
+import { renumberMaterialKeys } from './renumberKeys';
 import { LANGUAGES, t as tr } from '../../i18n';
 import { ProjectFontsPanel, type KeptFontRow, type LibraryFontRow } from './ProjectFontsPanel';
 import { SheetNumberingTab } from './SheetNumberingTab';
@@ -55,12 +58,16 @@ const FONT_HELP = "Font: sans, serif and mono are Lapin's own (all print in Lapi
 const FONT_MISSING = 'This font is not installed on this computer: the texts print in Lapin Sans here. Install it, or choose another.';
 const FONT_KEEP = 'Keep this font in the project, so it opens with it on any computer and in the browser';
 const FONT_RESTRICTED = 'The licence of this font does not allow embedding it in a PDF: the texts print in Lapin Sans.';
-type Book = { textStyles: Entry[]; dimStyles: Entry[]; axisStyles: Entry[]; tagTypes: Entry[]; defaultAxisStyle: string; layers: Entry[]; layerGroups: Entry[]; units?: string; lineCap?: string; sectionMarkSize?: number; sectionMarkText?: number; elevationMarkSize?: number; elevationMarkText?: number; areaRounding?: number; suppressZeros?: boolean; levelDecimals?: number; levelZeros?: string; floorSlopeMarks?: number | null; drawingLang?: string | null; materialKeyFormat?: string | null; clearHeightLessThreshold?: boolean | null; spotMarkFinish?: string | null; spotMarkStructure?: string | null; scales?: number[]; scaleChoices?: number[]; areaUnit?: string; volumeUnit?: string; areaUnitShown?: string; volumeUnitShown?: string; planScale?: number; sectionScale?: number; elevationScale?: number; tagRules?: TagRuleDto[]; tableStyles?: { id: string; name: string; cells?: boolean; table?: { rows?: unknown[]; cols?: unknown[] } }[] };
+type Book = { textStyles: Entry[]; dimStyles: Entry[]; axisStyles: Entry[]; tagTypes: Entry[]; defaultAxisStyle: string; layers: Entry[]; layerGroups: Entry[]; units?: string; lineCap?: string; sectionMarkSize?: number; sectionMarkText?: number; elevationMarkSize?: number; elevationMarkText?: number; areaRounding?: number; suppressZeros?: boolean; levelDecimals?: number; levelZeros?: string; floorSlopeMarks?: number | null; slopeNotation?: string | null; slopeInput?: string | null; drawingLang?: string | null; materialKeyFormat?: string | null; clearHeightLessThreshold?: boolean | null; spotMarkFinish?: string | null; spotMarkStructure?: string | null; sectionHeads?: string | null; sectionLine?: string | null; sectionLineEnds?: number | null; scales?: number[]; scaleChoices?: number[]; areaUnit?: string; volumeUnit?: string; areaUnitShown?: string; volumeUnitShown?: string; planScale?: number; sectionScale?: number; elevationScale?: number; tagRules?: TagRuleDto[]; tableStyles?: { id: string; name: string; cells?: boolean; table?: { rows?: unknown[]; cols?: unknown[] } }[] };
 type Col = { key: string; label: string; title?: string; kind: 'text' | 'mm' | 'number' | 'decimals' | 'bool' | 'color' | 'choice' | 'style' | 'group' | 'font'; choices?: string[]; lineType?: boolean; labels?: Record<string, string> };
 type Tab = { id: 'text' | 'dim' | 'axis' | 'tag' | 'layer'; label: string; list: keyof Book; cols: Col[]; fresh: Record<string, unknown> };
 
 /** How a dimension writes an opening's height under its line (decision 338; one line and custom: forum topic 229). */
 const OPENING_HEIGHTS = ['off', 'number', 'h', 'hp', 'slash', 'line', 'custom'] as const;
+/** How a dimension style writes millimetres (forum topic 625), one phrase for the translations. */
+const MILLIMETRES_HELP = 'In metres: the millimetre written as the other digits, or raised after two decimals as German drawings do (2.135 → 2,13⁵, 2.250 → 2,25), the length rounded once to whole millimetres. Only when the unit is metres; Decimals and Trailing zeros are then left aside';
+const ROUNDING_HELP = 'The values written to the nearest step of the unit: 5 in millimetres writes 1234 as 1235 and 1232 as 1230; 0.5 in centimetres, 0.005 in metres (with raised millimetres: 11⁵, 2,13⁵ as DIN 1356); inches in feet and inches. Only what is written: the model keeps its measure. Empty: as measured';
+const CM_BELOW_ONE_HELP = 'With raised millimetres: a length under one metre in centimetres (0.885 → 88⁵, 0.250 → 25)';
 /** The opening text's tokens, one phrase for the translations. */
 const OPENING_TEXT_HELP = 'When Opening height is custom: {h} the height, {p} the sill, | starts a new line, [ ] is written only when there is a sill (a door has none); e.g. H {h}[, S {p}]. Empty: h={h}|p={p}';
 const LINE_TYPES = ['continuous', 'dashed', 'dotted', 'dashdot', 'dashdotdot'];
@@ -89,20 +96,29 @@ const DIM_LINE_COLS: Col[] = [
   { key: 'textColor', label: 'Text colour', title: "The values' colour; empty: the colour of its text style (Text tab), else the style's", kind: 'color' },
 ];
 /** The dimension style fields left empty to say "as before" (sent as null). */
-const NULLABLE = new Set(['textLeader', 'extFixed', 'extWeight', 'dimLineWeight', 'openingText']);
+const NULLABLE = new Set(['textLeader', 'extFixed', 'extWeight', 'dimLineWeight', 'openingText', 'rounding']);
 /** The colours that may be cleared back to the style's. */
 const CLEARABLE = new Set(['extColor', 'dimLineColor', 'textColor']);
 const TABS: Tab[] = [
   { id: 'text', label: 'Text', list: 'textStyles', fresh: { name: 'Text', height: 2.5 }, cols: [
     { key: 'name', label: 'Name', kind: 'text' }, { key: 'height', label: 'Height mm', kind: 'mm' }, { key: 'font', label: 'Font', title: "Lapin's sans, serif or mono (all print in Lapin Sans), or the name of a font installed on this computer, embedded in the PDF", kind: 'font' },
-    { key: 'bold', label: 'B', kind: 'bool' }, { key: 'italic', label: 'I', kind: 'bool' }, { key: 'color', label: 'Colour', kind: 'color' }] },
+    { key: 'bold', label: 'B', kind: 'bool' }, { key: 'italic', label: 'I', kind: 'bool' }, { key: 'color', label: 'Colour', kind: 'color' },
+    // How its leader notes' leaders end (forum topic 560, decision 3870); a note's own choice goes before. None: the filled arrow.
+    { key: 'leaderEnd', label: 'Leader end', title: "How a leader note's leader ends; a note's own choice in its properties goes before", kind: 'choice', choices: [...LEADER_ENDS], labels: LEADER_END_LABELS }] },
   { id: 'dim', label: 'Dimensions', list: 'dimStyles', fresh: { name: 'Dimension' }, cols: [
     { key: 'name', label: 'Name', kind: 'text' }, { key: 'textStyle', label: 'Text', kind: 'style' }, { key: 'arrow', label: 'Arrow', kind: 'choice', choices: ['tick', 'arrow', 'dot', 'none'] },
     { key: 'arrowSize', label: 'Arrow mm', kind: 'mm' }, { key: 'extGap', label: 'Gap mm', kind: 'mm' }, { key: 'extOver', label: 'Over mm', kind: 'mm' },
     { key: 'placement', label: 'Value', kind: 'choice', choices: ['above', 'centered', 'below'] }, { key: 'unit', label: 'Unit', kind: 'choice', choices: ['project', 'mm', 'cm', 'dm', 'm', 'ft-in', 'in'] },
     { key: 'precision', label: 'Decimals', kind: 'decimals' },
+    // The values rounded to a step of the style's unit (forum topic 633, as Revit's rounding increment); empty: as measured.
+    { key: 'rounding', label: 'Round to', title: ROUNDING_HELP, kind: 'number' },
     // Trailing zeros dropped (2.500 → 2.5, 3.000 → 3) or kept, or as the project's standards say (forum #81).
     { key: 'zeros', label: 'Trailing zeros', title: 'Whether a value drops its trailing zeros (2.500 → 2.5, 3.000 → 3) or keeps them; as the project: the Project tab says', kind: 'choice', choices: ['project', 'keep', 'suppress'] },
+    // German-style values (forum topic 625): in metres the millimetre raised after two decimals (2,13⁵), under a metre in
+    // centimetres (88⁵), and a decimal comma.
+    { key: 'millimetres', label: 'Millimetres', title: MILLIMETRES_HELP, kind: 'choice', choices: ['normal', 'superscript'], labels: { normal: 'normal (2.14)', superscript: 'raised (2.13⁵)' } },
+    { key: 'cmBelowOne', label: 'Centimetres below 1 m', title: CM_BELOW_ONE_HELP, kind: 'bool' },
+    { key: 'decimalSeparator', label: 'Decimal mark', title: 'The decimal mark of the values (and of the heights under the line); feet and inches have none', kind: 'choice', choices: ['point', 'comma'], labels: { point: 'point (2.50)', comma: 'comma (2,50)' } },
     // A segment across a door, a window or an opening writes its height under the line, and its sill in some forms (decision 338).
     { key: 'openingHeight', label: 'Opening height', title: 'Under a dimension segment across a door, window or opening: its height (and its sill), read from the model', kind: 'choice', choices: [...OPENING_HEIGHTS] },
     // Its own format, prefixes and all, when Opening height is custom (forum topic 229).
@@ -140,7 +156,7 @@ const TABS: Tab[] = [
  * list and the one picked shows its settings in groups, labels aligned. Each key is a column of the dimension tab above.
  */
 const DIM_GROUPS: { label: string; keys: string[] }[] = [
-  { label: 'Text and value', keys: ['name', 'textStyle', 'textColor', 'placement', 'unit', 'precision', 'zeros'] },
+  { label: 'Text and value', keys: ['name', 'textStyle', 'textColor', 'placement', 'unit', 'precision', 'rounding', 'zeros', 'millimetres', 'cmBelowOne', 'decimalSeparator'] },
   { label: 'Arrows and extension lines', keys: ['arrow', 'arrowSize', 'extGap', 'extOver', 'extSuppress', 'extFixed', 'extWeight', 'extColor', 'extLineType'] },
   { label: 'Dimension line', keys: ['dimLineWeight', 'dimLineColor', 'dimLineType'] },
   { label: 'Values that do not fit', keys: ['autoText', 'textLeader', 'arrowFit'] },
@@ -262,7 +278,7 @@ export function StandardsDialog() {
       // A dimension style's text colour shows its text style's until it has its own (forum topic 173).
       case 'color': return CLEARABLE.has(c.key)
         ? <span className="colour-clearable" style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}><ColourField value={typeof v === 'string' ? v : String((c.key === 'textColor' ? book.textStyles.find((t) => t.id === String(e.textStyle ?? 'standard'))?.color : null) ?? e.color ?? '#000000')} onChange={(v) => put(v)} />
-          {typeof v === 'string' && <button type="button" className="icon" title={c.key === 'textColor' ? "As its text style's colour" : "As the style's colour"} onClick={() => put(null)}><X size={12} /></button>}</span>
+          {typeof v === 'string' && <button type="button" className="icon" title={c.key === 'textColor' ? "As its text style's colour" : "As the style's colour"} aria-label={c.key === 'textColor' ? "As its text style's colour" : "As the style's colour"} onClick={() => put(null)}><X size={12} /></button>}</span>
         : <ColourField value={typeof v === 'string' ? v : '#18181b'} onChange={(v) => put(v)} />;
       case 'choice': {
         // A line type is chosen among Lapin's and the project's own (Line types tab).
@@ -270,7 +286,7 @@ export function StandardsDialog() {
         const isLine = c.key === 'lineType' || c.lineType === true;
         const unset = isLine && (tab.id === 'layer' || c.lineType === true);
         const names = isLine ? withCurrent(lineTypeNames(lineTypes, c.choices), String(v ?? '') || null).filter((x) => !(unset && x === 'continuous')) : c.choices!;
-        return <select value={String(v ?? (c.key === 'extSuppress' ? 'none' : ''))} onChange={(ev) => put(c.lineType && !ev.target.value ? null : ev.target.value)}>{unset && <option value="">continuous</option>}{names.map((x) => <option key={x} value={x}>{c.labels?.[x] ?? CHOICE_LABELS[x] ?? x}</option>)}</select>;
+        return <select value={String(v ?? (c.key === 'extSuppress' ? 'none' : c.key === 'leaderEnd' ? 'arrow' : c.key === 'millimetres' ? 'normal' : c.key === 'decimalSeparator' ? 'point' : ''))} onChange={(ev) => put(c.lineType && !ev.target.value ? null : ev.target.value)}>{unset && <option value="">continuous</option>}{names.map((x) => <option key={x} value={x}>{c.labels?.[x] ?? CHOICE_LABELS[x] ?? x}</option>)}</select>;
       }
       // Lapin's three, or an installed font typed or picked from the list (decision 1601); one missing here or kept out of a PDF by its licence is flagged.
       case 'font': {
@@ -280,7 +296,7 @@ export function StandardsDialog() {
             onKeyDown={(ev) => { if (ev.key === 'Enter') ev.currentTarget.blur(); }}
             onBlur={(ev) => { const t = ev.target.value.trim(); if (!t) ev.target.value = String(v ?? 'sans'); else if (t !== String(v ?? '')) put(t); }} />
           {(status === 'missing' || status === 'restricted') && <span className="warn" data-field="text-font-warning" title={status === 'missing' ? FONT_MISSING : FONT_RESTRICTED}><AlertTriangle size={12} /></span>}
-          {status === 'installed' && <button type="button" className="icon-btn" data-field="text-font-keep" title={FONT_KEEP} onClick={() => void execute('fonts.keep', { family: String(v) })}><Package size={12} /></button>}
+          {status === 'installed' && <button type="button" className="icon-btn" data-field="text-font-keep" title={FONT_KEEP} aria-label={FONT_KEEP} onClick={() => void execute('fonts.keep', { family: String(v) })}><Package size={12} /></button>}
         </span>;
       }
       case 'style': return <select value={String(v ?? 'standard')} onChange={(ev) => put(ev.target.value)}>{book.textStyles.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select>;
@@ -313,7 +329,7 @@ export function StandardsDialog() {
   };
 
   // A marker size typed in the Project tab: empty clears it (the default), a number within its range sets it.
-  const markOption = (input: HTMLInputElement, key: MarkKey, was: number | undefined, min: number, max: number) => {
+  const markOption = (input: HTMLInputElement, key: MarkKey | 'sectionLineEnds', was: number | undefined, min: number, max: number) => {
     const t = input.value.trim();
     if (t === '') { if (was != null) void execute('standards.options', { [key]: null }); return; }
     const n = parseDecimal(t, { min, max });
@@ -403,6 +419,16 @@ export function StandardsDialog() {
       <dd><select data-field="floorSlopeMarks" value={String(book.floorSlopeMarks ?? DEFAULT_FLOOR_SLOPE_MARKS)} onChange={(e) => void execute('standards.options', { floorSlopeMarks: floorSlopeMarksArg(Number(e.target.value)) })}>
         {floorSlopeMarkChoices(book.floorSlopeMarks).map((c) => <option key={c.value} value={String(c.value)}>{c.label}</option>)}
       </select></dd>
+      {/* How roofs' pitches are written (decision 3867): degrees by default, as roof plans always wrote them. */}
+      <dt title="How roofs' pitches are written: the roof plan's slope arrows and the roof tag's {roofPitch}; flat roofs' and gutters' falls stay in percent">Roof pitch notation</dt>
+      <dd><select data-field="slopeNotation" value={book.slopeNotation ?? 'deg'} onChange={(e) => void execute('standards.options', { slopeNotation: slopeNotationArg(e.target.value) })}>
+        {SLOPE_NOTATIONS.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+      </select></dd>
+      {/* The unit roofs' pitches are typed in (forum topic 646): degrees by default; the roofs keep degrees, converted exactly. */}
+      <dt title="The unit a roof's pitch is typed in, in its properties, the roof configurator and the edges' table; the roof keeps its pitch exactly either way (2 % stays 2 %)">Roof pitch input</dt>
+      <dd><select data-field="slopeInput" value={book.slopeInput ?? 'deg'} onChange={(e) => void execute('standards.options', { slopeInput: slopeNotationArg(e.target.value) })}>
+        {SLOPE_INPUTS.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+      </select></dd>
       {/* The language of the words the engine writes on drawings by itself (a channel's IL, a low point, a joinery schedule's rows: forum topic 369); legends keep their own. */}
       <dt title="The language of the words drawings write by themselves (a channel's IL, a low point, the rows and values of door, window and lintel schedules); a legend keeps the language it was placed in">Project language (drawings)</dt>
       <dd><select data-field="drawingLang" value={book.drawingLang ?? 'en'} onChange={(e) => void execute('standards.options', { drawingLang: drawingLangArg(e.target.value) })}>
@@ -410,7 +436,8 @@ export function StandardsDialog() {
       </select></dd>
       {/* Forum topic 255: how a material's key is written from its number, where the material has no code of its own. */}
       <dt title="How a material key tag and a keyed legend write a material's number, where the material has no code of its own (Manage → Materials → Data): {n} the number, {n:00} with two digits">Material key format</dt>
-      <dd className="pair"><MaterialKeyFormat value={book.materialKeyFormat ?? DEFAULT_KEY_FORMAT} /></dd>
+      <dd className="pair"><MaterialKeyFormat value={book.materialKeyFormat ?? DEFAULT_KEY_FORMAT} />
+        <button type="button" className="btn mini" data-field="renumberMaterialKeys" title="Number every keyed material again from 1, in its order now, closing the gaps a deleted material left (keys already on sheets change with them)" onClick={() => void renumberMaterialKeys()}>Renumber keys</button></dd>
       {/* Forum topic 204: whether a door's clear height ({clearHeight} in tags, schedules, formulas) takes its threshold off; the Czech rule does not. */}
       <dt title="A door's clear height ({clearHeight} in tags, schedules and formulas): ticked, the head's inside less the threshold, as before; unticked, less the frame only, the threshold left in (the Czech rule: a 2050 void, a 50 frame → 2000)">Door clear height less the threshold</dt>
       <dd><input type="checkbox" data-field="clearHeightLessThreshold" checked={clearHeightLessThreshold(book.clearHeightLessThreshold)} onChange={(e) => void execute('standards.options', { clearHeightLessThreshold: clearHeightLessThresholdArg(e.target.checked) })} /></dd>
@@ -457,6 +484,18 @@ export function StandardsDialog() {
             onBlur={(e) => markOption(e.target, row.key, was, row.size ? 1 : 0.5, row.size ? 50 : 20)} /> mm</dd>,
         ];
       })}
+      {/* How sections are marked by default (forum topic 565): their heads, their cut line and its ends' length; a section's own and a view's go before. */}
+      <dt title="Where every section's heads are drawn unless the section says otherwise: at both ends (as always), at its start, at its end or none">Section heads</dt>
+      <dd><select data-field="sectionHeads" value={book.sectionHeads ?? 'both'} onChange={(e) => void execute('standards.options', { sectionHeads: e.target.value === 'both' ? null : e.target.value })}>
+        {SECTION_HEADS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select></dd>
+      <dt title="How every section's cut line is drawn unless the section says otherwise: whole (as always), as short heavy segments at its ends only (at the ends with a head), or not at all">Section cut line</dt>
+      <dd><select data-field="sectionLine" value={book.sectionLine ?? 'whole'} onChange={(e) => void execute('standards.options', { sectionLine: e.target.value === 'whole' ? null : e.target.value })}>
+        {SECTION_LINES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select></dd>
+      <dt title="How long a section's cut line ends are drawn when it is drawn as its ends only, in paper mm (GB/T 50001: 6 to 10 mm)">Section cut line ends</dt>
+      <dd><input className="num" data-field="sectionLineEnds" key={`sle${book.sectionLineEnds ?? ''}`} defaultValue={book.sectionLineEnds == null ? '' : String(book.sectionLineEnds)} placeholder={String(DEFAULT_SECTION_LINE_ENDS)}
+        onBlur={(e) => markOption(e.target, 'sectionLineEnds', book.sectionLineEnds ?? undefined, 1, 50)} /> mm</dd>
       <MarkerSymbolsStandards />
       <FrameLinesStandards book={book as unknown as Record<string, unknown>} />
     </dl>
@@ -466,7 +505,7 @@ export function StandardsDialog() {
       <div className="dialog wide standards-dialog resizable">
         <header className="dialog-head">
           <span className="panel-title">Drafting standards</span>
-          <button type="button" className="icon" onClick={() => useUi.setState({ dialog: null })} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={() => useUi.setState({ dialog: null })} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body">
           <div className="tabs-inline">
@@ -520,7 +559,7 @@ export function StandardsDialog() {
                           {classificationFields(systems).map(([k, l]) => <option key={k} value={k} data-no-i18n={k.split('.').length > 1 && k !== 'classification.code' && k !== 'classification.title' ? true : undefined}>{l}</option>)}
                         </select>
                       )}</>}</td>}
-                  <td className="row-tools">{!fixed(e) && <button type="button" className="icon mini" title="Remove" onClick={() => void execute('standards.remove', { kind: tab.id, id: e.id })}><Trash2 size={12} /></button>}</td>
+                  <td className="row-tools">{!fixed(e) && <button type="button" className="icon mini" title="Remove" aria-label="Remove" onClick={() => void execute('standards.remove', { kind: tab.id, id: e.id })}><Trash2 size={12} /></button>}</td>
                 </tr>
               ))}
             </tbody>
@@ -553,7 +592,7 @@ export function StandardsDialog() {
                 <span className="muted small">Groups:</span>
                 {book.layerGroups.map((g) => (
                   <span key={g.id} className="chip">{g.name}
-                    <button type="button" className="icon mini" title="Remove the group (its layers stay)" onClick={() => void execute('standards.remove', { kind: 'layerGroup', id: g.id })}><X size={10} /></button>
+                    <button type="button" className="icon mini" title="Remove the group (its layers stay)" aria-label="Remove the group (its layers stay)" onClick={() => void execute('standards.remove', { kind: 'layerGroup', id: g.id })}><X size={10} /></button>
                   </span>
                 ))}
                 <input value={group} placeholder="New group" onChange={(e) => setGroup(e.target.value)}
@@ -590,7 +629,7 @@ function TableStylesTab({ styles }: { styles: { id: string; name: string; cells?
                 onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} /></td>
               <td data-no-i18n>{`${s.table?.rows?.length ?? 0} × ${s.table?.cols?.length ?? 0}`}</td>
               <td><input type="checkbox" checked={!!s.cells} onChange={(e) => void execute('standards.set', { kind: 'table', entry: { id: s.id, cells: e.target.checked } })} /></td>
-              <td className="row-tools"><button type="button" className="icon mini" title="Remove" onClick={() => void execute('standards.remove', { kind: 'table', id: s.id })}><Trash2 size={12} /></button></td>
+              <td className="row-tools"><button type="button" className="icon mini" title="Remove" aria-label="Remove" onClick={() => void execute('standards.remove', { kind: 'table', id: s.id })}><Trash2 size={12} /></button></td>
             </tr>
           ))}
         </tbody>

@@ -15,7 +15,7 @@ import { useSession } from '../../../engine/session';
 import { cadHost, cadLog, registerCommand, startCommand, useCad, withSelection, type Step } from '../../../viewport/cad/session';
 import type { Shape } from '../../../viewport/cad/shapes';
 import { explodeSymbol, flipSymbol, getSymbol, lastSymbol, listSymbols, placeSymbol, previewSymbol, rememberSymbol, type SymList } from './symbols';
-import { byCategory, defaultValues, ghostFactor, ghostShapes, toggled, turned, type SymAttr, type SymScale } from './symbolModel';
+import { byCategory, defaultValues, ghostFactor, placedSymbolOf, ghostShapes, toggled, turned, type SymAttr, type SymScale } from './symbolModel';
 import type { PenDto } from '../../../viewport/drawing';
 import { draftMenuItems } from '../../../viewport/draftMenu';
 import { registerConvertHandoff } from '../convertHandoffs';
@@ -139,8 +139,8 @@ function SymbolOptions() {
         {groups.map(([cat, items]) => <optgroup key={cat} label={cat}>{items.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}</optgroup>)}
       </select>
       <button type="button" className="cad-toggle" title="Turn a quarter (R or Space)" data-symbol-rotate onClick={() => usePlace.setState((p) => ({ angle: turned(p.angle) }))}><RotateCw size={12} /> {s.angle}°</button>
-      <button type="button" className={`cad-toggle${s.flipX ? ' on' : ''}`} title="Flip left ↔ right (X)" data-symbol-flipx onClick={() => usePlace.setState((p) => toggled(p, 'x'))}><FlipHorizontal2 size={12} /></button>
-      <button type="button" className={`cad-toggle${s.flipY ? ' on' : ''}`} title="Flip up ↔ down (Y)" data-symbol-flipy onClick={() => usePlace.setState((p) => toggled(p, 'y'))}><FlipVertical2 size={12} /></button>
+      <button type="button" className={`cad-toggle${s.flipX ? ' on' : ''}`} title="Flip left ↔ right (X)" aria-label="Flip left ↔ right (X)" data-symbol-flipx onClick={() => usePlace.setState((p) => toggled(p, 'x'))}><FlipHorizontal2 size={12} /></button>
+      <button type="button" className={`cad-toggle${s.flipY ? ' on' : ''}`} title="Flip up ↔ down (Y)" aria-label="Flip up ↔ down (Y)" data-symbol-flipy onClick={() => usePlace.setState((p) => toggled(p, 'y'))}><FlipVertical2 size={12} /></button>
       {s.attributes.map((a) => (
         <label key={a.key} className="cad-toggle" title={a.label}>
           <span data-no-i18n>{a.label}</span>{' '}
@@ -202,6 +202,9 @@ export function symbolMenuItems(ids: string[], nodes: Map<string, NodeDto>): Men
   }
   out.push(...draftMenuItems(ids, nodes));
   const placed = ids.filter((id) => nodes.get(id)?.props.predefinedType === 'SYMBOL');
+  // One placed symbol: its symbol in the Symbol Editor (in-app idea #291); a built-in one as a copy in the project.
+  const one = placed.length === 1 ? placedSymbolOf(nodes.get(placed[0])) : null;
+  if (one) out.push({ label: 'Edit symbol…', onSelect: () => void import('./symbolEdit').then((m) => m.editPlacedSymbol(placed[0], one)) });
   if (placed.length) {
     out.push(
       { label: 'Flip symbol left ↔ right', onSelect: () => void flipSymbol(placed, 'x') },

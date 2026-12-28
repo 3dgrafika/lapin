@@ -41,6 +41,17 @@ public sealed class EngineHub
         Sharing = new Sharing(this);
         // Python in Lapin (docs/plan-python-scripting.md): where the edition has the scripting module.
         Scripts = new ScriptHost(session.Product.Modules.Contains("scripting"), userDir, o => TellLocal("script.output", o));
+        // A notebook cell run again (docs/plan-python-notebook-2.md §1.3): what it made that was changed since, asked of the model in the queue of calls.
+        Scripts.OutputsConflicts = async outputs =>
+        {
+            await _gate.WaitAsync();
+            try
+            {
+                var spec = ScriptOutputs.Parse(outputs);
+                return ScriptOutputs.Edited(_session.Model, spec.Source, spec.Cells.Where(c => !c.Append).Select(c => c.Id), _session.Catalog);
+            }
+            finally { _gate.Release(); }
+        };
         // External programs' measures and watches, the selection told with what it is (docs/plan-external-geometry.md, L2–L3).
         Live = new LiveLinks(session);
         // Web apps on other sites (docs/plan-web-connect.md): the sites the user let in for good, in the user's folder.
@@ -107,6 +118,14 @@ public sealed class EngineHub
         Task? _pump;
 
         public Caller Caller { get; set; } = Caller.Local;
+
+        /// <summary>
+        /// The app's own window (decision 4800): a connection that came with the window token (<see cref="WindowToken"/>) the shell
+        /// that started this engine handed its windows. Only it may give consent: trust a script, install or turn on an extension,
+        /// let a site or guests in (<see cref="ConsentMethods"/>). A program on this computer (an AI agent, the Script panel's Python,
+        /// the MCP bridge) is never one.
+        /// </summary>
+        public bool Window { get; set; }
 
         object? _stepKey;
 
@@ -270,6 +289,41 @@ public sealed class EngineHub
     public ExtensionInstaller? Extensions { get; init; }
 
     /// <summary>
+    /// The window token (decision 4800): a secret of this run, told on the ready line (<c>LAPIN_HOST_READY {"port":…,"window":…}</c>) to
+    /// the shell that started the engine and by it to its windows only, in the engine's address (<c>/ws?window=…</c>). Programs that
+    /// find Lapin by its port or /health never get it. <c>LAPIN_WINDOW_TOKEN</c> names it for a development run (pnpm dev, the guide).
+    /// </summary>
+    public string WindowToken { get; set; } = NewWindowToken();
+
+    /// <summary>A new window token: 32 random bytes, lowercase hex.</summary>
+    public static string NewWindowToken() => Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+    /// <summary>Whether <paramref name="token"/> is this run's window token (compared in constant time).</summary>
+    public bool IsWindowToken(string? token)
+    {
+        var t = WindowToken;
+        if (string.IsNullOrEmpty(t) || string.IsNullOrEmpty(token) || token.Length != t.Length) return false;
+        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(t), Encoding.ASCII.GetBytes(token));
+    }
+
+    /// <summary>
+    /// The host's own calls that give consent (decision 4800, after Rust3D's "agents cannot give that consent"): only the person at the
+    /// window gives them. Trusting a project script's code, a script's question answered, an extension installed or turned on, a site let
+    /// in, a share started or a guest's role changed. Taking consent back (untrust, uninstall, disable, revoke, stop sharing, kick) and
+    /// reading are not here: anyone on this computer may do them.
+    /// </summary>
+    public static readonly string[] ConsentMethods =
+    [
+        "script.trust", "script.answer",
+        "extensions.install", "extensions.installLocal", "extensions.enable",
+        "pair.answer", "sites.set",
+        "share.start", "share.setRole",
+    ];
+
+    /// <summary>What a program that is not the window is told when it asks for one of <see cref="ConsentMethods"/>.</summary>
+    public const string WindowOnly = "Only the person at the Lapin window can trust scripts, install extensions or let others in.";
+
+    /// <summary>
     /// Who this is, for a program looking for Lapin on this computer (docs/python.md, How a program finds Lapin): the
     /// <c>engine.hello</c> call's answer and /health's. <c>engine</c> is always "lapin", so another program listening on
     /// 14913 is never taken for one. Read without the calls' queue: the project's path is a reference read at once.
@@ -282,9 +336,10 @@ public sealed class EngineHub
     };
 
     /// <param name="site">The origin of a page of another site (<see cref="Classify"/>): the connection is let in, but paired with nothing until the user lets it (docs/plan-web-connect.md). Null: this computer's own.</param>
-    public async Task Serve(WebSocket ws, CancellationToken ct, string? site = null)
+    /// <param name="window">Whether the connection came with the window token (<see cref="IsWindowToken"/>): the app's own window.</param>
+    public async Task Serve(WebSocket ws, CancellationToken ct, string? site = null, bool window = false)
     {
-        var client = new SocketClient(ws);
+        var client = new SocketClient(ws) { Window = window && site == null };
         if (site == null) Add(client);
         else
         {
@@ -409,12 +464,12 @@ public sealed class EngineHub
         // Each author's own undo and redo in their frame; one frame per author.
         foreach (var part in _dispatcher.Parts(diff))
         {
-            var frames = new Dictionary<string, byte[]>();
+            var frames = new Dictionary<string, byte[]?>();
             foreach (var c in Clients())
             {
                 var author = c.Caller.Author;
-                if (!frames.TryGetValue(author, out var frame)) frames[author] = frame = _dispatcher.DiffFrame(part, author);
-                c.Post(frame);
+                if (!frames.TryGetValue(author, out var frame)) frames[author] = frame = _dispatcher.TryDiffFrame(part, author);
+                if (frame != null) c.Post(frame);
             }
         }
     }
@@ -441,8 +496,13 @@ public sealed class EngineHub
         await _gate.WaitAsync();
         try
         {
-            // A long call's progress (an import's stages) goes to the local interface that asked, as text events, while the call runs.
-            _dispatcher.Progress = client is SocketClient asking ? o => asking.Post(new JsonObject { ["event"] = "progress", ["data"] = o }.ToJsonString()) : null;
+            // A long call's progress (an import's stages) goes to the local interface that asked, as text events, while the call runs;
+            // a batch's (a script's thousands of bars, decision 3402) to this computer's other windows too, marked as another's, so
+            // the window shows what the script is doing.
+            _dispatcher.Progress = client is SocketClient asking ? o => { asking.Post(new JsonObject { ["event"] = "progress", ["data"] = o }.ToJsonString()); ToOthers(asking, o); } : null;
+            // And while it runs, a sign of life every few seconds (decision 3402): a script that waits for its answer can tell a long
+            // call from an engine that stopped answering.
+            using var alive = client is SocketClient waiting ? Heartbeat(waiting) : null;
             // Awaited inside the gate: a remote call (a push, a pull) holds the queue while it waits for the server, so nothing
             // changes the session under it; every other call ends at once.
             var clock = TimingsOn ? System.Diagnostics.Stopwatch.StartNew() : null;
@@ -464,6 +524,27 @@ public sealed class EngineHub
             // What waited for a script's step to end (a module's background result) goes now.
             if (!_session.StepOpen && _session.DeliveriesWaiting) _ = Deliveries();
         }
+    }
+
+    /// <summary>How often a call that runs tells its caller it still runs (the <c>heartbeat</c> event, decision 3402).</summary>
+    public static TimeSpan HeartbeatEvery { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>A timer that posts <c>{"event": "heartbeat", "data": {"seconds": n}}</c> to <paramref name="c"/> until disposed.</summary>
+    static Timer Heartbeat(Client c)
+    {
+        var started = Environment.TickCount64;
+        return new Timer(_ => c.Post(new JsonObject { ["event"] = "heartbeat", ["data"] = new JsonObject { ["seconds"] = (Environment.TickCount64 - started) / 1000 } }.ToJsonString()),
+            null, HeartbeatEvery, HeartbeatEvery);
+    }
+
+    /// <summary>A batch's progress to this computer's other windows (not a site's, not a guest's), marked <c>others</c>.</summary>
+    void ToOthers(Client asking, JsonObject o)
+    {
+        if ((string?)o["stage"] != CoreModule.BatchStage) return;
+        string? text = null;
+        foreach (var c in Clients())
+            if (!ReferenceEquals(c, asking) && c is SocketClient && c.Web == null && !c.Caller.Remote)
+                c.Post(text ??= new JsonObject { ["event"] = "progress", ["data"] = new JsonObject { ["stage"] = o["stage"]?.DeepClone(), ["done"] = o["done"]?.DeepClone(), ["total"] = o["total"]?.DeepClone(), ["others"] = true } }.ToJsonString());
     }
 
     /// <summary>The refusal of a call a site not let in may not make (null: it may: hello, or asking to connect).</summary>
@@ -509,6 +590,10 @@ public sealed class EngineHub
             // A site (docs/plan-web-connect.md) reaches none of the host's own calls but hello, asking, and its presence: never
             // scripts, extensions, sharing, measures, the list of sites, nor anything of this computer's.
             if (client?.Web != null && !WebConnect.PairedOwnMethods.Contains(method)) throw new CommandException("A site cannot do that.");
+            // Consent is the window's (decision 4800): a guest is told it is the host's, any other connection of this computer that it is
+            // the window's. No client: a call of the engine's own (in process).
+            if (client != null && !client.Window && ConsentMethods.Contains(method))
+                throw new CommandException(caller.Remote ? "Only the host can do that." : WindowOnly);
             object? result;
             switch (method)
             {
@@ -596,8 +681,10 @@ public sealed class EngineHub
                 }
                 // Extension modules (docs/plan-extension-modules.md §1.2, §4.3): installed, removed, turned on and off for the next start,
                 // and listed with what this start loaded; the catalogue's revocation list verified and kept (extensions.revoked). The host's
-                // own, never a guest's; the desktop's only (the browser engine has none).
-                case "extensions.install" or "extensions.inspect" or "extensions.uninstall" or "extensions.enable" or "extensions.disable" or "extensions.modules" or "extensions.revoked":
+                // own, never a guest's; the desktop's only (the browser engine has none). installLocal and inspectLocal (decision 3512,
+                // docs/plan-extension-sideload.md E1): a .lapinext or .zip file, or a folder, on this computer, installed by the user's own act.
+                // pythonSources and reveal (decision 3580): an installed extension's Python tools for My tools, and its folder for the shell to show.
+                case "extensions.pythonSources" or "extensions.reveal" or "extensions.installLocal" or "extensions.inspectLocal" or "extensions.install" or "extensions.inspect" or "extensions.uninstall" or "extensions.enable" or "extensions.disable" or "extensions.modules" or "extensions.revoked":
                 {
                     if (caller.Remote) throw new CommandException("Only the host can do that.");
                     var installer = Extensions ?? throw new CommandException("Extension modules are installed in the desktop app only.");
@@ -607,6 +694,10 @@ public sealed class EngineHub
                         {
                             "extensions.install" => await Task.Run(() => installer.Install(p)),
                             "extensions.inspect" => await Task.Run(() => installer.Inspect(p)),
+                            "extensions.installLocal" => await Task.Run(() => installer.InstallLocal(p)),
+                            "extensions.inspectLocal" => await Task.Run(() => installer.InspectLocal(p)),
+                            "extensions.pythonSources" => await Task.Run(() => installer.PythonSources(p)),
+                            "extensions.reveal" => installer.Reveal(p),
                             "extensions.uninstall" => installer.Uninstall(p),
                             "extensions.enable" => installer.Enable(p),
                             "extensions.disable" => installer.Disable(p),
@@ -698,7 +789,7 @@ public sealed class EngineHub
         catch (Exception ex) when (ex is CommandException or ModelException or WebSocketException or InvalidOperationException or HttpRequestException or IOException
                                    or UnauthorizedAccessException or ArgumentException or System.Text.Json.JsonException or FormatException or InvalidDataException)
         {
-            return id == null ? null : BinaryFrame.Encode(new Reply(id, null, ex.Message));
+            return id == null ? null : BinaryFrame.Encode(Reply.Failed(id, ex));
         }
         // Anything else is an engine bug: answered all the same (the window must not lose its connection), and logged.
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -713,7 +804,7 @@ public sealed class EngineHub
     {
         byte[] frame;
         try { frame = BinaryFrame.Encode(new Reply(id, await answer)); }
-        catch (Exception ex) when (ex is CommandException or InvalidOperationException) { frame = BinaryFrame.Encode(new Reply(id, null, ex.Message)); }
+        catch (Exception ex) when (ex is CommandException or InvalidOperationException) { frame = BinaryFrame.Encode(Reply.Failed(id, ex)); }
         client.Post(frame);
     }
 

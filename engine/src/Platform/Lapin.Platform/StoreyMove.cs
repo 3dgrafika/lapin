@@ -52,27 +52,41 @@ public static class StoreyMove
             var target = Spatial.Require(ctx.Model, (string?)a["storeyId"], IfcClass.BuildingStorey);
             var keep = (string?)a["keep"] ?? "storey";
             if (keep is not ("storey" or "world")) throw new CommandException("Keep the elements with the storey (storey) or where they are (world).");
-            var ids = Args.Ids(a).Distinct().ToList();
-            if (ids.Count == 0) throw new CommandException("Select what to move to another storey.");
-            // What a module drives it sends there in its own terms, or refuses (docs/overrides.md, Driven elements).
-            var driven = Driven.Before(ctx, new DrivenEdit("element.moveToStorey", ids, a) { Storeys = [target.Id] });
+            var given = Args.Ids(a).Distinct().ToList();
+            if (given.Count == 0) throw new CommandException("Select what to move to another storey.");
+            // What a module drives (its groups whole) it sends there in its own terms, or refuses (docs/overrides.md, Driven elements).
+            var driven = Driven.Before(ctx, new DrivenEdit("element.moveToStorey", given, a) { Storeys = [target.Id] });
+            // A group goes as its members (forum topic 602, decision 4284: an imported mesh's group, classed Furniture, stands on
+            // its members' storey, so it was offered and refused); the group itself stays, theirs.
+            var (ids, groups) = Groups.Expand(ctx.Model, Driven.Rest(given, driven));
             ids = Driven.Rest(ids, driven);
-            if (ids.Count == 0) return new JsonObject { ["moved"] = new JsonArray() };
-            var picked = ids.Select(id => ctx.Model.Get(id) ?? throw new CommandException($"There is no {id}.")).ToList();
+            if (ids.Count == 0)
+            {
+                if (groups.Count > 0 && driven.Handled.Count == 0) throw new CommandException("The group has nothing on a storey to move.");
+                return new JsonObject { ["moved"] = new JsonArray() };
+            }
+            var fromGroup = ids.Except(given).ToHashSet();
+            var picked = ids.Select(id => ctx.Model.Get(id) ?? throw Refusal.Gone(id)).ToList();
             // A pinned element stays on its storey (decision 449).
             Pins.Refuse(picked);
             var moving = new List<Entity>();
             foreach (var e in picked)
             {
-                // A door or window goes with its wall.
+                // A door or window goes with its wall (a group's door whose wall is not in it stays with the wall).
                 if (Host(ctx.Model, e) is { } host)
                 {
-                    if (!ids.Contains(host.Id)) throw new CommandException($"„{e.Name}” moves with „{host.Name}”: move that.");
+                    if (!ids.Contains(host.Id) && !fromGroup.Contains(e.Id)) throw new CommandException($"„{e.Name}” moves with „{host.Name}”: move that.");
                     continue;
                 }
-                if (Spatial.StoreyOf(ctx.Model, e.Id) is null) throw new CommandException($"„{e.Name}” is on no storey.");
+                if (Spatial.StoreyOf(ctx.Model, e.Id) is null)
+                {
+                    // A group's member drawn on a view (a line, a text) has no storey to leave.
+                    if (fromGroup.Contains(e.Id)) continue;
+                    throw new CommandException($"„{e.Name}” is on no storey.");
+                }
                 moving.Add(e);
             }
+            if (moving.Count == 0) throw new CommandException("The group has nothing on a storey to move.");
             // What is attached to them goes with them (a void cut into a solid's face; decision 916's Move to storey, 1136).
             var taken = moving.Select(e => e.Id).ToHashSet();
             foreach (var id in ElementTransform.WithAttached(ctx, [.. taken], copy: false))
@@ -82,7 +96,8 @@ public static class StoreyMove
 
         // A copy of a storey, right above it, with its height; the storeys above move up by that height (their
         // elements follow: heights are relative). With contents, every element on it is copied (with what it hosts)
-        // and put on the new storey as Copy to storeys puts it, its links and joins made again among the copies.
+        // and put on the new storey as Copy to storeys puts it, its links and joins made again among the copies, its groups as
+        // groups; a BIM file's reference is not copied: it is returned in skipped ({id, name, why: "reference"}).
         r.Command("storey.duplicate", "Duplicate storey", (ctx, a) =>
         {
             var src = Spatial.Require(ctx.Model, (string?)a["id"], IfcClass.BuildingStorey);
@@ -102,26 +117,37 @@ public static class StoreyMove
             ctx.Add(storey);
             ctx.Relate(IfcClass.RelAggregates, Spatial.EnsureBuilding(ctx).Id, storey.Id);
             var copied = new JsonArray();
+            var skipped = new JsonArray();
             if (withContents)
             {
-                // What a wall hosts goes with its copy, a part with its assembly; a reference from an IFC file stays where the file put it.
+                // What a wall hosts goes with its copy, a part with its assembly; a mesh's body (an OBJ's, a GLB's, a script's) is
+                // copied as Copy to storeys copies it, raised with the level, and a reference from a BIM file (IFC, Fragments, BOS)
+                // stays where the file put it, reported as skipped (decision 4302).
                 var on = ctx.Model.RelatedOf(src.Id, IfcClass.RelContainedInSpatialStructure).Select(e => e.Id).ToHashSet();
-                var originals = ctx.Model.RelatedOf(src.Id, IfcClass.RelContainedInSpatialStructure)
-                    .Where(e => Host(ctx.Model, e) == null && !StoredBodies.Has(e) && ctx.Model.RelatingOf(e.Id, IfcClass.RelVoidsElement) == null
+                var candidates = ctx.Model.RelatedOf(src.Id, IfcClass.RelContainedInSpatialStructure)
+                    .Where(e => Host(ctx.Model, e) == null && ctx.Model.RelatingOf(e.Id, IfcClass.RelVoidsElement) == null
                         && !(StoreyCopy.AssemblyOf(ctx.Model, e) is { } whole && on.Contains(whole.Id))).ToList();
+                foreach (var e in candidates.Where(StoredBodies.FromBimFile))
+                    skipped.Add((JsonNode)new JsonObject { ["id"] = e.Id, ["name"] = e.Name, ["why"] = "reference" });
+                var originals = candidates.Where(e => !StoredBodies.FromBimFile(e)).ToList();
                 // What a module drives it copies there in its own terms (its groups among them), or refuses (docs/overrides.md, Driven elements).
-                var ownGroups = originals.Select(e => Groups.Of(ctx.Model, e.Id)?.Id).OfType<string>().Distinct();
+                var ownGroups = originals.Select(e => Groups.Of(ctx.Model, e.Id)?.Id).OfType<string>().Distinct().ToList();
                 var driven = Driven.Before(ctx, new DrivenEdit("storey.duplicate", [.. ownGroups, .. originals.Select(e => e.Id)], a) { Storeys = [storey.Id] });
                 originals = originals.Where(e => !driven.Handled.Contains(e.Id)).ToList();
+                // A group whose members all stand on the storey (and go) is made again of their copies, as Copy to storeys makes it.
+                var going = originals.Select(e => e.Id).ToHashSet();
+                var groups = ownGroups.Where(g => !driven.Handled.Contains(g) && Groups.MembersOf(ctx.Model, g).ToList() is { Count: > 0 } ms
+                    && ms.All(x => going.Contains(x) || (on.Contains(x) && ctx.Model.Get(x) is { } me && Host(ctx.Model, me) is { } h && going.Contains(h.Id)))).ToList();
                 // Copied as Copy to storeys copies (audit 15.11.2026): a copy names the copies of what its original named (a wall
                 // its roof, a finish its room), what hangs on a host goes with its host once (a roof's downpipes), the joins among
                 // the copies are made again, and the modules put right what climbs to the storey above (a stair's opening).
                 var hooks = ctx.Services.All<IStoreyCopy>().ToList();
-                var (tops, _, _) = StoreyCopy.CopyOnto(ctx, originals, [], storey, "storey", hosted: true, relations: true, groups: [], hooks,
+                var (tops, twins, _) = StoreyCopy.CopyOnto(ctx, originals, [], storey, "storey", hosted: true, relations: true, groups: groups, hooks,
                     hooks.SelectMany(h => h.RelationKeys).ToHashSet(), inserted: true);
                 foreach (var id in tops) if (ctx.Model.Get(id) != null) copied.Add((JsonNode)id);
+                foreach (var t in twins.Values) if (ctx.Model.Get(t) != null) copied.Add((JsonNode)t);
             }
-            return new JsonObject { ["id"] = storey.Id, ["copied"] = copied };
+            return new JsonObject { ["id"] = storey.Id, ["copied"] = copied, ["skipped"] = skipped };
         });
     }
 
@@ -162,6 +188,10 @@ public static class StoreyMove
                             ctx.Replace(n.With(attrs: na));
                         }
                 if (Rehomed(ctx, e, from, target, keep) is { } attrs) ctx.Replace(e.With(attrs: attrs));
+                // A mesh's body (an OBJ's, a GLB's: not an IFC file's reference) lies in world coordinates: kept with the storey, it
+                // rises with the level as the rest do (decision 4284); an IFC reference stays where the file put it.
+                else if (keep == "storey" && StoredBodies.Has(e) && !StoredBodies.FromBimFile(e) && target.Num("elevation") - from.Num("elevation") is var dz && dz != 0)
+                    ctx.Services.All<IElementRise>().FirstOrDefault(x => x.Handles(e))?.Lift(ctx, e, dz);
                 Spatial.Contain(ctx, target.Id, e.Id);
                 moved.Add((JsonNode)e.Id);
             }

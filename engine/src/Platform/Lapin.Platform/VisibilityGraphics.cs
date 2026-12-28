@@ -19,13 +19,15 @@ public sealed class VisibilityGraphics
     public static readonly string[] RebarSubs = ["longitudinal", "stirrups", "sets"];
     /// <summary>The MEP devices' (decision 1534): lights, outlets, switches, and the switch legs' arcs; the MEP module reads them.</summary>
     public static readonly string[] MepSubs = ["lighting", "power", "switching", "switchLegs"];
-    public static readonly string[] Subcategories = ["core", "finishes", "insulation", "membranes", "otherLayers", "reveals", .. RebarSubs, .. MepSubs];
+    /// <summary>A roof's own parts beside its layers (forum topic 537): its covering and deck, and its framing (the rafters, purlins, trusses…).</summary>
+    public static readonly string[] RoofSubs = ["covering", "framing"];
+    public static readonly string[] Subcategories = ["core", "finishes", "insulation", "membranes", "otherLayers", "reveals", .. RoofSubs, .. RebarSubs, .. MepSubs];
     static readonly string[] LayerSubs = ["core", "finishes", "insulation", "membranes", "otherLayers"];
 
     /// <summary>The subcategories each category offers: the layers where its elements can be layered, the reveals of doors and windows.</summary>
     public static readonly IReadOnlyDictionary<string, string[]> SubcategoriesOf = new Dictionary<string, string[]>
     {
-        ["walls"] = LayerSubs, ["slabs"] = LayerSubs, ["roofs"] = LayerSubs, ["coverings"] = LayerSubs,
+        ["walls"] = LayerSubs, ["slabs"] = LayerSubs, ["roofs"] = [.. LayerSubs, .. RoofSubs], ["coverings"] = LayerSubs,
         ["beams"] = LayerSubs, ["columns"] = LayerSubs, ["other"] = LayerSubs,
         ["doors"] = ["reveals"], ["windows"] = ["reveals"], ["rebar"] = RebarSubs, ["mep"] = MepSubs,
     };
@@ -34,7 +36,31 @@ public sealed class VisibilityGraphics
     public static readonly string[] LinkDisplays = ["host", "custom"];
 
     /// <summary>The annotation categories, by what owns a mark (stage B).</summary>
-    public static readonly string[] AnnotationCategories = ["dimensions", "texts", "tags", "roomTags", "grids", "levels", "sections", "elevations", "callouts", "refPlanes", "viewBoundaries", "legends", "symbols", "keys"];
+    public static readonly string[] AnnotationCategories = ["dimensions", "texts", "tags", "roomTags", "grids", "levels", "sections", "elevations", "callouts", "refPlanes", "viewBoundaries", PlanRegions.Category, "legends", "symbols", "keys", SiteLevels, Supports];
+
+    /// <summary>
+    /// The structural analysis' support symbols (decision 4302): the placed supports and those it derives from the foundations
+    /// (a pad's "PF 180×180" with its ground hatch), drawn by the analysis module over the 3D, the plans, the sections and the
+    /// elevations on the screen only (no drawing, sheet or PDF carries them). Shown unless a view's graphics hide it, so a
+    /// project made before needs nothing; the interface asks <c>view.hiddenAnnotations</c>.
+    /// </summary>
+    public const string Supports = "supports";
+
+    /// <summary>
+    /// The site's level labels (forum topic 546): a platform's name and level, a hardscape's level, its fall and its corners'
+    /// levels. A mark says it is one by <see cref="AnnotationKey"/> in its data, owned by its element, so hiding the element hides it too.
+    /// </summary>
+    public const string SiteLevels = "siteLevels";
+
+    /// <summary>What a mark's data names its annotation category by, when its owner's class does not say it (<see cref="SiteLevels"/>).</summary>
+    public const string AnnotationKey = "annotation";
+
+    /// <summary>A mark marked as one of the site's level labels (<see cref="SiteLevels"/>).</summary>
+    public static ViewMark SiteLevel(ViewMark mk)
+    {
+        (mk.Data ??= [])[AnnotationKey] = SiteLevels;
+        return mk;
+    }
 
     readonly IModelView m;
     readonly bool in3d;
@@ -137,7 +163,9 @@ public sealed class VisibilityGraphics
             Subject = ElementViews.SubjectOf(view),
             SubjectFaded = ElementViews.ContextOf(view) == "faded",
             ElementRows = view.Attrs[ElementGraphics.Key] as JsonObject is { Count: > 0 } rows ? rows : null,
+            GroupRows = view.Attrs[GroupDisplay.ViewKey] as JsonObject,
             ViewId = view.Id,
+            AsUnderlay = view.Str("kind") is "plan" or null && view.Attrs[UnderlayDrawingKey] is JsonValue uv && uv.TryGetValue<bool>(out var ub) && ub,
             // An MEP plan's walls, doors and furniture grey under the services (its style's, the view's own choice over it).
             Discipline = style is { HalftonesOthers: true } && DisciplineCategories.TryGetValue(style.Discipline ?? "", out var own) ? own : null,
             // How its plants look (decision 818): its style's, its own over it; a 3D view's as a drawing's.
@@ -208,27 +236,74 @@ public sealed class VisibilityGraphics
     public JsonObject? RulesFor(Entity e) =>
         LinkRow(e.Str(Links.Key)) is { } row && (string?)row["display"] == "custom" ? row : Graphics;
 
+    /// <summary>
+    /// What a plan asked for as another plan's reference level carries for that drawing only (<c>view.drawing {underlay: true}</c>),
+    /// never kept on the view: <see cref="AsUnderlay"/>.
+    /// </summary>
+    public const string UnderlayDrawingKey = "drawnAsUnderlay";
+
+    /// <summary>
+    /// Whether the plan is drawn as another plan's reference level (forum topic 421, docs/plan-modelling-workflow-421.md §5c): its
+    /// model only, none of its annotations (<see cref="AnnotationCategories"/>: grids, levels, dimensions, tags, texts, rooms'
+    /// stamps, section marks), so the plan over it draws a grid shared by both storeys once. A DXF imported on that level is
+    /// drawn whole (decision 2291), its texts and dimensions too; a drafting view (a reference) is drawn whole.
+    /// </summary>
+    public bool AsUnderlay { get; private init; }
+
+    /// <summary>The view's own group displays (<see cref="GroupDisplay.ViewKey"/>), over the project's; null: none.</summary>
+    public JsonObject? GroupRows { get; private init; }
+
+    Dictionary<string, string>? groupModes;
+
+    /// <summary>
+    /// How an element's group shows it here (in-app report #269): grey or hidden, the view's own display of the group over the
+    /// project's; null when its group is shown or it is in none.
+    /// </summary>
+    public string? GroupModeOf(Entity e) => (groupModes ??= GroupDisplay.Members(m, GroupRows)).GetValueOrDefault(e.Id);
+
+    /// <summary>Whether any group is drawn grey or hidden in this view.</summary>
+    public bool HasGroupModes => (groupModes ??= GroupDisplay.Members(m, GroupRows)).Count > 0;
+
     /// <summary>Whether the view hides an element: the link hidden in this view, its category or IFC class hidden (the link's own when custom).</summary>
-    public bool Hides(Entity e)
+    public bool Hides(Entity e) => HiddenBy(e) != null;
+
+    /// <summary>
+    /// Why the view hides an element (<see cref="Hides"/> is whether it does: one rule for both, so what Properties says, decision
+    /// P18 of the audit of 24.12.2026, is what the drawings do): the first rule that hides it, and what it names (the category,
+    /// the IFC class, the filter's id, the layer); null when this resolver shows it. Kinds: <c>superseded</c>, <c>subject</c>,
+    /// <c>link</c>, <c>group</c>, <c>layer</c>, <c>class</c>, <c>category</c>, <c>hiddenIn3d</c>, <c>structure</c>, <c>subcategory</c>,
+    /// <c>finishes</c>, <c>filter</c>.
+    /// </summary>
+    public (string Kind, string? Detail)? HiddenBy(Entity e)
     {
         // Solids a layered wall was made of, kept hidden behind it (forum topic 101).
-        if (Superseded.Hidden(m, e)) return true;
+        if (Superseded.Hidden(m, e)) return ("superseded", null);
         // Outside the view's subject (decision 579): hidden, unless the view shows the rest faded.
-        if (!SubjectFaded && OutsideSubject(e)) return true;
-        if (LinkRow(e.Str(Links.Key)) is { } row && True(row["hidden"])) return true;
+        if (!SubjectFaded && OutsideSubject(e)) return ("subject", null);
+        if (LinkRow(e.Str(Links.Key)) is { } row && True(row["hidden"])) return ("link", e.Str(Links.Key));
+        // Its group hidden, in the project or in this view (the Group Manager, in-app report #269).
+        if (GroupModeOf(e) == GroupDisplay.Hidden) return ("group", null);
         // On a layer switched off (decision 1400): hidden in every view, as its drafted shapes are.
-        if (e.Class != IfcClass.Annotation && e.Str(ClassLayers.ElementKey) is { } layer && (offLayers ??= ClassLayers.HiddenLayers(m)).Contains(layer)) return true;
+        if (e.Class != IfcClass.Annotation && e.Str(ClassLayers.ElementKey) is { } layer && (offLayers ??= ClassLayers.HiddenLayers(m)).Contains(layer)) return ("layer", layer);
         var g = RulesFor(e);
-        if (in3d ? GraphicsSets.Hides3d(g, e) : GraphicsSets.Hides(g, e)) return true;
+        if (GraphicsSets.Hides(g, e))
+        {
+            var (cats, classes) = GraphicsSets.Hidden(g);
+            if (classes.Contains(e.Class)) return ("class", e.Class);
+            return ("category", LineStyles.Chain(ReferenceLayers.CategoryOf(e)).FirstOrDefault(cats.Contains));
+        }
+        if (in3d && GraphicsSets.Hides3d(g, e)) return ("hiddenIn3d", ReferenceLayers.CategoryOf(e));
         // The cores of the load-bearing elements only (decision 500): a partition, a covering, a room's finish not drawn at all,
         // and with a wall left out its doors, windows and openings (decision 502).
-        if (Structure == "coreLoadBearing" && (!ViewStyles.BearsLoad(m, e) || HostOf(e) is { } host && !ViewStyles.BearsLoad(m, host))) return true;
+        if (Structure == "coreLoadBearing" && (!ViewStyles.BearsLoad(m, e) || HostOf(e) is { } host && !ViewStyles.BearsLoad(m, host))) return ("structure", null);
         // A reference all of one finish, insulation or membrane (a plaster part of a wall, a covering): hidden with its subcategory (decision 400).
-        if (HiddenSubs(e) is { } sub && ReferenceLayers.WholeSub(m, e) is { } whole && True(sub[whole]?["hidden"])) return true;
+        if (HiddenSubs(e) is { } sub && ReferenceLayers.WholeSub(m, e) is { } whole && True(sub[whole]?["hidden"])) return ("subcategory", whole);
         // The finishes the view's style leaves out in a view of its kind (topic #30): a reference that is all finish, a room's wall or floor finish.
-        if (FinishesHidden.Count > 0 && FinishOf(e) is { } fc && FinishesHidden.Contains(fc)) return true;
+        if (FinishesHidden.Count > 0 && FinishOf(e) is { } fc && FinishesHidden.Contains(fc)) return ("finishes", fc);
         // A filter that takes it and hides what it takes (the first that says, in the view's order).
-        return FilterRows(e).Select(r => r["hidden"]).FirstOrDefault(h => h is JsonValue) is { } hv && True(hv);
+        foreach (var (f, r) in FiltersOf(RulesFor(e)))
+            if (r["hidden"] is JsonValue hv && Takes(f, e)) return True(hv) ? ("filter", f.Id) : null;
+        return null;
     }
 
     Dictionary<string, Entity>? referenceHosts;
@@ -254,6 +329,7 @@ public sealed class VisibilityGraphics
 
     /// <summary>Whether a linked element draws halftone in this view (its link's row; Manage → Links halftones it everywhere).</summary>
     public bool Halftone(Entity e) => LinkRow(e.Str(Links.Key)) is { } row && True(row["halftone"])
+        || GroupModeOf(e) == GroupDisplay.Grey
         || (e.Str(DxfImportKey) is { } imp && ImportRow(imp) is { } ir && True(ir["halftone"]));
 
     /// <summary>What a DXF import's shapes carry, and the project's list of the imports (the drafting module's <c>dxfImport</c>, <c>dxfImports</c>).</summary>
@@ -263,9 +339,10 @@ public sealed class VisibilityGraphics
     public JsonObject? ImportRow(string? id) => id == null ? null : Graphics?["imports"]?[id] as JsonObject;
 
     /// <summary>The annotation category of a mark's owner (a dimension, a grid, a level, a room's stamp…), or null when it is not an annotation.</summary>
-    public static string? AnnotationOf(Entity e, ViewMark? mk = null) => mk?.Owner is { } ow && ow.Contains(":partdim:", StringComparison.Ordinal) ? "dimensions" : e.Class switch
+    public static string? AnnotationOf(Entity e, ViewMark? mk = null) => mk?.Owner is { } ow && ow.Contains(":partdim:", StringComparison.Ordinal) ? "dimensions"
+        : mk?.Data?[AnnotationKey] is JsonValue av && av.TryGetValue<string>(out var said) && said == SiteLevels ? SiteLevels : e.Class switch
     {
-        IfcClass.Annotation => e.PredefinedType switch { "DIMENSION" => "dimensions", "TEXT" or "TABLE" or "TABLEPART" => "texts", "TAG" => "tags", "LEGEND" => "legends", "SYMBOL" => "symbols", DrawingKeys.NorthArrow or DrawingKeys.ScaleBar => "keys", _ => null },
+        IfcClass.Annotation => e.PredefinedType switch { "DIMENSION" => "dimensions", "TEXT" or "TABLE" or "TABLEPART" => "texts", "TAG" => "tags", "LEGEND" => "legends", "SYMBOL" => "symbols", PlanRegions.Predefined => PlanRegions.Category, DrawingKeys.NorthArrow or DrawingKeys.ScaleBar => "keys", _ => null },
         IfcClass.Grid => "grids",
         IfcClass.BuildingStorey => "levels",
         IfcClass.Space => mk is { Under: false, Pick: false } ? "roomTags" : null,
@@ -280,11 +357,22 @@ public sealed class VisibilityGraphics
     /// <summary>The first value a field has in the rows of the filters that take an element (the view's order: the first that says gives it).</summary>
     JsonNode? FromFilters(Entity e, string field) => FilterRows(e).Select(r => r[field]).FirstOrDefault(x => x != null);
 
-    JsonObject? CategoryRow(Entity e) => ReferenceLayers.CategoryOf(e) is { } c ? RulesFor(e)?["categories"]?[c] as JsonObject : null;
+    JsonObject? CategoryRow(Entity e)
+    {
+        if (ReferenceLayers.CategoryOf(e) is not { } c) return null;
+        var rows = RulesFor(e)?["categories"];
+        var own = rows?[c] as JsonObject;
+        // A platform's own row field by field over Topography's (forum topic 546), so a halftone given Topography still greys it.
+        if (LineStyles.ParentOf(c) is not { } p || rows?[p] is not JsonObject parent) return own;
+        if (own == null) return parent;
+        var merged = (JsonObject)parent.DeepClone();
+        foreach (var (k, v) in own) merged[k] = v?.DeepClone();
+        return merged;
+    }
 
     /// <summary>Whether anything in the view's graphics draws an element otherwise than its styles (a filter's colour or lines, a halftone, a transparency).</summary>
     public bool HasOverrides =>
-        HasLinks || HasElementGraphics || Discipline != null || (SubjectFaded && Subject != null) || (Graphics?["filters"] as JsonArray)?.OfType<JsonObject>().Any(r => r.Count > 2 || r.Any(kv => kv.Key is not ("id" or "hidden"))) == true
+        HasLinks || HasElementGraphics || HasGroupModes || Discipline != null || (SubjectFaded && Subject != null) || (Graphics?["filters"] as JsonArray)?.OfType<JsonObject>().Any(r => r.Count > 2 || r.Any(kv => kv.Key is not ("id" or "hidden"))) == true
         || (Graphics?["categories"] as JsonObject)?.Any(c => c.Value?["halftone"] != null || c.Value?["transparency"] != null) == true;
 
     /// <summary>
@@ -425,7 +513,7 @@ public sealed class VisibilityGraphics
 
     /// <summary>Whether a mark is an annotation that does not belong to this view (<see cref="OwnAnnotationsOnly"/>): another view's, or the model's (a grid, a level, a room's stamp).</summary>
     public bool Foreign(Entity e, ViewMark mk) =>
-        ViewId != null && AnnotationOf(e, mk) != null && e.Str("viewId") is var on && on != ViewId && on != Components.DetailView && mk.Data?["via"] == null;
+        ViewId != null && AnnotationOf(e, mk) is { } ac && ac != SiteLevels && e.Str("viewId") is var on && on != ViewId && on != Components.DetailView && mk.Data?["via"] == null;
 
     /// <summary>The subcategories an element's category hides in this view (null: none, so its parts need not be asked).</summary>
     public JsonObject? HiddenSubs(Entity e)
@@ -504,6 +592,8 @@ public sealed class VisibilityGraphics
     {
         if (partKey == null) return null;
         if (partKey.StartsWith("reveal", StringComparison.Ordinal)) return "reveals";
+        // A roof's framing and its covering (forum topic 537), so a view can show, hide or colour the framing without splitting the roof.
+        if (e.Class == IfcClass.Roof && RoofSubOf(partKey) is { } roofSub) return roofSub;
         if (!partKey.StartsWith("layer:", StringComparison.Ordinal)
             || !int.TryParse(partKey.AsSpan(6), System.Globalization.CultureInfo.InvariantCulture, out var index)) return null;
         if (!bands.TryGetValue(e.Id, out var list)) bands[e.Id] = list = LayerSets.DrawnBandsOf(m, e.Id);
@@ -513,6 +603,10 @@ public sealed class VisibilityGraphics
         // By the layer's own category when its type gives one (the forum's topic #30), else its material's.
         return LayerSets.SubOf(m, list[index]);
     }
+
+    /// <summary>A roof's part's own subcategory by its key: <c>framing</c> (timber and trusses), <c>covering</c> (the covering, the deck, the dormers' roofs); null for any other (its layers go by their role).</summary>
+    public static string? RoofSubOf(string partKey) =>
+        PlanRoofs.Framing(partKey) ? "framing" : partKey is "covering" or "deck" or "dormer-roofs" ? "covering" : null;
 
     /// <summary>The entity a mark belongs to: its owner, or the element before the owner's colon (a beam's stirrups) or hash (a grid's axis, grid#A).</summary>
     public static Entity? OwnerOf(IModelView m, string? owner)
@@ -531,10 +625,14 @@ public sealed class VisibilityGraphics
     public bool HidesMark(ViewMark mk)
     {
         if (OwnerOf(m, mk.Owner) is not { } e) return false;
+        // Its group hidden here (in-app report #269): a grouped text, dimension or drafted shape goes with it.
+        if (GroupModeOf(e) == GroupDisplay.Hidden) return true;
         // A mark of a category of its own (decision 1168: a parcel's property line, its setback lines): hidden with that category
         // (the link's own when custom), the link hidden here, or its element hidden in the view; not with its owner's category.
         if (mk.Data?["category"] is JsonValue cv && cv.TryGetValue<string>(out var own) && LineStyles.Categories.Contains(own))
             return True(RulesFor(e)?["categories"]?[own]?["hidden"]) || LinkRow(e.Str(Links.Key)) is { } lr && True(lr["hidden"]) || !SubjectFaded && OutsideSubject(e);
+        // Drawn as another plan's reference level: the model only (forum topic 421, §5c), a DXF imported on the level whole.
+        if (AsUnderlay && AnnotationOf(e, mk) != null && e.Str(DxfImportKey) == null) return true;
         // Annotation categories (stage B): a dimension, a grid, a section's mark, a room's stamp…
         if (AnnotationOf(e, mk) is { } ac && HidesAnnotation(ac)) return true;
         // Only its own annotations (decision 722): what comes from elsewhere left out.

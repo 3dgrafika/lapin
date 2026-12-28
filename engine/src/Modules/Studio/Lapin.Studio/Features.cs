@@ -19,12 +19,16 @@ namespace Lapin.Studio;
 /// <item><c>slice</c> {point, normal, keep}: cut by a plane, the side behind it kept (<c>back</c>) or in front (<c>front</c>);</item>
 /// <item><c>array</c> {kind: linear, count, step, rows?, rowStep?, levels?, levelStep?} or {kind: polar, count, angle, centre, axis}:
 /// copies in a row (or a grid: count columns × rows × levels) or round an axis;</item>
-/// <item><c>move</c> {by}, <c>rotate</c> {centre, axis, angle}, <c>mirror</c> {point, normal}: the body placed in 3D.</item>
+/// <item><c>move</c> {by}, <c>rotate</c> {centre, axis, angle}, <c>mirror</c> {point, normal}: the body placed in 3D;</item>
+/// <item><c>scale</c> {centre, factor, axis?}: the body made bigger or smaller about a point, every way (no axis) or along the axis
+/// alone (the 3D view's gizmo, in-app idea #322 and forum topic 541);</item>
+/// <item><c>moveSub</c> {picks, by, fold?, imprint?}: edges and corners of the body moved, its faces following (<see cref="SubSteps"/>,
+/// docs/plan-studio-move-edges.md).</item>
 /// </list>
 /// </summary>
 public static class Features
 {
-    public static readonly string[] Ops = ["pushPull", "chamfer", "fillet", "shell", "slice", "array", "move", "rotate", "mirror"];
+    public static readonly string[] Ops = ["pushPull", "chamfer", "fillet", "shell", "slice", "array", "move", "rotate", "mirror", "scale", "deform", "flow", "moveSub"];
 
     /// <summary>What the steps may need: the booleans, and the inner body of a shell (the operation again, its profile inset).</summary>
     public sealed record Context(ISolidBooleans? Booleans, Func<JsonObject, (Solid? Inner, string? Problem)>? ShellInner = null);
@@ -45,9 +49,25 @@ public static class Features
             "move" => "Move",
             "rotate" => $"Rotate {N(Json.Number(f["angle"]))}°",
             "mirror" => "Mirror",
+            "scale" => $"Scale × {N(Json.Number(f["factor"]))}",
+            "deform" => DeformKind(f) switch
+            {
+                "twist" => $"Twist {N(Json.Number(f["angle"]) ?? 90)}°",
+                "taper" => $"Taper × {N(Json.Number(f["scaleX"]) ?? 0.5)}" + (Json.Number(f["scaleY"]) is { } sy && Math.Abs(sy - (Json.Number(f["scaleX"]) ?? 0.5)) > 1e-9 ? $" / {N(sy)}" : ""),
+                _ => $"Bend {N(Json.Number(f["angle"]) ?? 45)}°",
+            },
+            "flow" => FlowOnSurface(f) ? "Flow along surface" : "Flow along curve",
+            "moveSub" => SubSteps.Label(f),
+            "union" => "Union",
             var x => x ?? "Step",
         };
     }
+
+    /// <summary>A deform step's kind, as the label and the step both read it: bend, twist or taper (bend when unknown).</summary>
+    internal static string DeformKind(JsonObject f) => ((string?)f["kind"] ?? "bend").Trim().ToLowerInvariant() switch { "twist" => "twist", "taper" => "taper", _ => "bend" };
+
+    /// <summary>Whether a flow step maps onto a surface (<c>target: "surface"</c>, a <c>targetGrid</c>) rather than along a curve.</summary>
+    internal static bool FlowOnSurface(JsonObject f) => (string?)f["target"] == "surface";
 
     public static bool Off(JsonObject f) => f["off"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
 
@@ -80,7 +100,28 @@ public static class Features
         catch (InvalidOperationException ex) { return (null, ex.Message); }
     }
 
+    /// <summary>
+    /// One step, taken from <see cref="StepMemo"/> when the same step was done on the same body before (docs/plan-boolean-cache.md):
+    /// a solid's steps are all done again whenever it is built (a step added, the solid's envelope asked for by a neighbour's cut),
+    /// so the steps before the one that changed come back at once. A step reads only the body and its own numbers, but a shell
+    /// also its inner body: that is made first and goes in the key.
+    /// </summary>
     static (Solid? Solid, string? Problem) One(Solid cur, JsonObject f, Context c)
+    {
+        if (c.Booleans == null || !StepMemo.On) return Do(cur, f, c);
+        var op = (string?)f["op"];
+        if (op == "shell")
+        {
+            if (c.ShellInner == null) return Do(cur, f, c);
+            var made = c.ShellInner(f);
+            if (made.Inner is not { } inner) return Do(cur, f, c with { ShellInner = _ => made });
+            var cached = c with { ShellInner = _ => made };
+            return StepMemo.Get(cur, f, inner, () => Do(cur, f, cached));
+        }
+        return StepMemo.Get(cur, f, null, () => Do(cur, f, c));
+    }
+
+    static (Solid? Solid, string? Problem) Do(Solid cur, JsonObject f, Context c)
     {
         string? Need() => c.Booleans == null ? "it needs the boolean library (manifold), missing here." : null;
         switch ((string?)f["op"])
@@ -214,6 +255,61 @@ public static class Features
                 var n = n0.Normalized();
                 return (SolidBuilder.Transform(cur, p => p - n * (2 * Vec3.Dot(p - at, n))), null);
             }
+            case "scale":
+            {
+                var k = Json.Number(f["factor"]) ?? 1;
+                if (!(k > 1e-6)) return (null, "a scale needs a factor more than 0.");
+                if (Math.Abs(k - 1) < 1e-12) return (null, null);
+                return (SolidBuilder.Transform(cur, Scaling(P(f["centre"]) ?? Vec3.Zero, P(f["axis"]), k)), null);
+            }
+            case "deform":
+            {
+                var kind = DeformKind(f);
+                var axis = P(f["axis"]) is { } ax && ax.Length > 1e-9 ? ax.Normalized() : Vec3.UnitZ;
+                var origin = P(f["centre"]);
+                var startT = Json.Number(f["startT"]) ?? 0;
+                var endT = Json.Number(f["endT"]) ?? 1;
+                if (kind == "twist")
+                    return (Deform.Twist(cur, axis, Json.Number(f["angle"]) ?? 90, origin, startT, endT), null);
+                if (kind == "taper")
+                    return (Deform.Taper(cur, axis, Json.Number(f["scaleX"]) ?? 0.5, Json.Number(f["scaleY"]) ?? Json.Number(f["scaleX"]) ?? 0.5, origin, startT, endT), null);
+                var bendDir = P(f["bendDir"]) is { } bd && bd.Length > 1e-9 ? bd.Normalized() : new Vec3(1, 0, 0);
+                return (Deform.Bend(cur, axis, bendDir, Json.Number(f["angle"]) ?? 45, origin), null);
+            }
+            case "moveSub": return SubSteps.Apply(cur, f);
+            case "flow":
+            {
+                List<Solid> pieces;
+                if (FlowOnSurface(f))
+                {
+                    if (FlowSurface(f["targetGrid"]) is not { } surface) return (null, "a flow along a surface needs a grid of at least 2 × 2 target points (targetGrid: rows of [x, y, z]).");
+                    var ro = P(f["rectOrigin"]) ?? Vec3.Zero;
+                    var ru = P(f["rectU"]) ?? new Vec3(0.3, 0, 0);
+                    var rv = P(f["rectV"]) ?? new Vec3(0, 0.3, 0);
+                    var uRep = Math.Clamp((int)Math.Round(Json.Number(f["uRepeat"]) ?? 1), 1, 16);
+                    var vRep = Math.Clamp((int)Math.Round(Json.Number(f["vRepeat"]) ?? 1), 1, 16);
+                    pieces = GeometryFlow.AlongSurface(cur, ro, ru, rv, surface, uRep, vRep, Json.Number(f["heightScale"]) ?? 1.0);
+                }
+                else
+                {
+                    var b0 = P(f["baseStart"]) ?? Vec3.Zero;
+                    var b1 = P(f["baseEnd"]) ?? new Vec3(0, 0, 0.3);
+                    var pts = new List<Vec3>();
+                    foreach (var item in (f["targetPoints"] as JsonArray)?.OfType<JsonArray>() ?? [])
+                        if (P(item) is { } pt && (pts.Count == 0 || (pt - pts[^1]).Length > 1e-9)) pts.Add(pt);
+                    if (pts.Count < 2) return (null, "flow needs at least 2 distinct target curve points.");
+                    if ((b1 - b0).Length < 1e-6) return (null, "the flow's base line has no length (its start and end are the same point).");
+                    var stretch = f["stretch"] is not JsonValue sv || !sv.TryGetValue<bool>(out var sb) || sb;
+                    var repeat = Math.Clamp((int)Math.Round(Json.Number(f["repeat"]) ?? 1), 1, 64);
+                    pieces = GeometryFlow.AlongCurve(cur, b0, b1, pts, stretch, repeat);
+                }
+                if (pieces.Count == 0) return (null, "flow produced no geometry.");
+                if (pieces.Count == 1) return (pieces[0], null);
+                // Several copies are one body only through a union: without one the step fails and the body stays as it was.
+                if (c.Booleans == null) return (null, "repeated flow copies need the boolean library (manifold), missing here.");
+                if (c.Booleans.Union(pieces, cur.Tag) is { } merged) return (merged, null);
+                return (null, "the repeated flow copies could not be joined into one body.");
+            }
         }
         return (null, $"„{(string?)f["op"]}” is not a step Studio knows.");
     }
@@ -221,6 +317,17 @@ public static class Features
     /// <summary>A linear array's rows and levels (1 each in a plain row).</summary>
     static (int Rows, int Levels) GridOf(JsonObject f) =>
         ((int)Math.Round(Json.Number(f["rows"]) ?? 1), (int)Math.Round(Json.Number(f["levels"]) ?? 1));
+
+    /// <summary>A scale's map: about <paramref name="c"/> by <paramref name="k"/>, every way, or along <paramref name="axis"/> alone when one is given.</summary>
+    public static Func<Vec3, Vec3> Scaling(Vec3 c, Vec3? axis, double k)
+    {
+        if (axis is { } a && a.Length > 1e-9)
+        {
+            var d = a.Normalized();
+            return p => p + d * (Vec3.Dot(p - c, d) * (k - 1));
+        }
+        return p => c + (p - c) * k;
+    }
 
     public static Vec3 Turn(Vec3 p, Vec3 c, Vec3 d, double t)
     {
@@ -320,6 +427,25 @@ public static class Features
         return Prism.Extrude(ring, null, n * (behind ? -r : r), body.Tag);
     }
 
+    /// <summary>A surface through a grid of points (rows of [x, y, z], at least 2 × 2, every row as long): interpolated
+    /// row by row, then skinned across the rows, each way cubic where it has the points for it.</summary>
+    static BSplineSurface? FlowSurface(JsonNode? grid)
+    {
+        var rows = new List<List<Vec3>>();
+        foreach (var row in (grid as JsonArray ?? []).OfType<JsonArray>())
+        {
+            var pts = row.OfType<JsonArray>().Select(p => P(p)).Where(p => p != null).Select(p => p!.Value).ToList();
+            rows.Add(pts);
+        }
+        if (rows.Count < 2 || rows[0].Count < 2 || rows.Any(r => r.Count != rows[0].Count)) return null;
+        try
+        {
+            var curves = rows.Select(r => BSplineCurve.Interpolate(r, Math.Min(3, r.Count - 1))).ToList();
+            return BSplineSurface.Skin(curves, Math.Min(3, rows.Count - 1));
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return null; }
+    }
+
     public static Vec3? P(JsonNode? n) =>
         n is JsonArray { Count: >= 3 } v && Json.Number(v[0]) is { } x && Json.Number(v[1]) is { } y && Json.Number(v[2]) is { } z ? new Vec3(x, y, z) : null;
     public static JsonArray J(Vec3 v) => new(Math.Round(v.X, 9), Math.Round(v.Y, 9), Math.Round(v.Z, 9));
@@ -341,6 +467,21 @@ public static class Features
                         if (P(pair[j]) is { } p) { var q = t.Point(p.Xy); pair[j] = J(new Vec3(q.X, q.Y, p.Z)); }
             foreach (var key in new[] { "normal", "step", "rowStep", "levelStep", "axis", "by" })
                 if (P(g[key]) is { } d) { var q = t.Dir(d.Xy); g[key] = J(new Vec3(q.X, q.Y, d.Z)); }
+            // A sub-move's picks and lines: their points and the normals they are found again by.
+            foreach (var x in ((g["picks"] as JsonArray) ?? []).Concat((g["imprint"] as JsonArray) ?? []).OfType<JsonObject>())
+            {
+                foreach (var key in new[] { "point", "a", "b" })
+                    if (P(x[key]) is { } p) { var q = t.Point(p.Xy); x[key] = J(new Vec3(q.X, q.Y, p.Z)); }
+                if (P(x["normal"]) is { } nn) { var q = t.Dir(nn.Xy); x["normal"] = J(new Vec3(q.X, q.Y, nn.Z)); }
+                foreach (var key in new[] { "points", "faces" })
+                    if (x[key] is JsonArray l)
+                        for (var j = 0; j < l.Count; j++)
+                            if (P(l[j]) is { } p)
+                            {
+                                var q = key == "points" ? t.Point(p.Xy) : t.Dir(p.Xy);
+                                l[j] = J(new Vec3(q.X, q.Y, p.Z));
+                            }
+            }
             // A mirror in plan turns the other way round an upright axis.
             if (t.Mirrored && Json.Number(g["angle"]) is { } ang && (string?)g["op"] is "rotate" or "array") g["angle"] = -ang;
             o.Add((JsonNode)g);

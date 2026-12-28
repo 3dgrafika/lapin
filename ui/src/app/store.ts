@@ -29,7 +29,7 @@ export const addModuleViews = (kinds: Iterable<string>): void => { for (const k 
 export const isTableView = (v: ViewKind | undefined | null): boolean => v != null && moduleViews.has(v);
 export type Dialog = string | null;
 /** A bare wall opening's head (decision 253): 'round' is the semicircle. */
-export type OpeningHead = 'rect' | 'segmental' | 'elliptical' | 'round' | 'radiused' | 'circle';
+export type OpeningHead = 'rect' | 'segmental' | 'elliptical' | 'pointed' | 'round' | 'radiused' | 'circle';
 
 /** What one pane shows. */
 export interface Pane {
@@ -142,7 +142,7 @@ export interface UiState extends Pane {
   noticeStays: boolean;
   theme: Theme;
   /** How the 3D draws: shaded, shaded with edges, X-ray (every surface see-through, the selection solid), or wireframe. */
-  visualStyle: 'shaded' | 'edges' | 'xray' | 'wireframe';
+  visualStyle: 'shaded' | 'edges' | 'xray' | 'wireframe' | 'hidden';
   /** The 3D view fades with distance. */
   fog: boolean;
   /** The reference planes drawn in the 3D view (View → Reference planes). */
@@ -195,6 +195,44 @@ useUi.setState = ((partial: Partial<UiState> | ((s: UiState) => Partial<UiState>
   rawSet({ ...p, ...(paneChange ? { panes } : {}), viewTabs } as UiState);
 }) as typeof useUi.setState;
 
+/** The id of the node a pane or tab shows, by its kind (null for a level's own plan, {3D} and a module's views). */
+function ownViewId(t: Pane): string | null {
+  switch (t.view) {
+    case 'plan': return t.planViewId;
+    case 'drawing': return t.drawingViewId;
+    case 'sheet': return t.sheetId;
+    case 'schedule': return t.scheduleId;
+    case 'gantt': case 'estimate': case 'costTime': return null;
+    default: return moduleViews.has(t.view) ? null : t.view3dId;
+  }
+}
+
+/**
+ * Views whose nodes went (an undo of their creation, a delete here or in another window): their tabs close, and no pane keeps their
+ * id (a pane that showed one falls back to the level's plan), so nothing is built on a dead view id (audit 24.12.2026, finding 1).
+ * A storey that went takes its own plan's tab with it.
+ */
+export function forgetViews(gone: ReadonlySet<string>): void {
+  if (!gone.size) return;
+  const isGone = (id: string | null) => !!id && gone.has(id);
+  const s0 = useUi.getState();
+  // A level's own plan is a tab by its storey: it goes with the storey (an undone or deleted level left a dead "Plan" tab).
+  const ofGoneStorey = (t: ViewTab) => t.view === 'plan' && !t.planViewId && isGone(t.storeyId);
+  for (const t of s0.viewTabs) if (isGone(ownViewId(t)) || ofGoneStorey(t)) closeTab(tabKey(t));
+  const s = useUi.getState();
+  const clean = (pane: Pane): Pane => {
+    if (!(['drawingViewId', 'sheetId', 'scheduleId', 'planViewId', 'view3dId'] as const).some((k) => isGone(pane[k]))) return pane;
+    const own = isGone(ownViewId(pane));
+    const next: Pane = { ...pane };
+    for (const k of ['drawingViewId', 'sheetId', 'scheduleId', 'planViewId', 'view3dId'] as const) if (isGone(next[k])) next[k] = null;
+    if (own && (pane.view === 'drawing' || pane.view === 'sheet' || pane.view === 'schedule')) next.view = 'plan';
+    return next;
+  };
+  const panes = s.panes.map(clean);
+  if (panes.every((p, i) => p === s.panes[i])) return;
+  rawSet({ panes, ...panes[s.pane] });
+}
+
 /** Show a tab in a pane: the pane takes the tab's view (and the storey, for a plan) and becomes active. */
 export function openTab(i: number, tab: ViewTab): void {
   const s = useUi.getState();
@@ -217,6 +255,15 @@ export function closeTab(key: string): void {
   const panes = s.panes.map((pane) => (showed(pane) ? { ...fbPane } : pane));
   const activeShowed = showed(s.panes[s.pane]);
   rawSet({ viewTabs: rest.length ? rest : [fallback], panes, ...panes[s.pane], ...(activeShowed && fallback.view === 'plan' && fbStorey ? { storeyId: fbStorey } : {}) });
+}
+
+/**
+ * Back from a view opened for a while (a symbol's or a title block's board): the panes as `back` says, and the view's tab closed,
+ * since its view is gone (GitHub issue #257: each Finish or Cancel left a "Drawing" tab behind).
+ */
+export function leaveView(viewId: string, back: Partial<UiState>): void {
+  useUi.setState({ ...back, selected: [], selection: null });
+  closeTab(viewId);
 }
 
 /** The tab that comes `delta` places after the active pane's (wrapping round); null with fewer than two tabs. Ctrl+Tab and Ctrl+Shift+Tab (forum topic 63). */

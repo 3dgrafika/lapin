@@ -150,7 +150,7 @@ In the app (dev, engine in Debug, Chrome; `pnpm dev`, a Playwright script):
 - **Small arrays copied out of frames** (an instance's matrix; one shared object for every empty list). A typed array view kept its whole 20 MB frame alive. At 100k this took the renderer from 566 to 476 MB, and at 1M the JS heap from 4.2 GB to 1.07 GB.
 
 ## Still open
-- **glTF/GLB, USD and COLLADA with real instancing** (one mesh, a node per instance; `EXT_mesh_gpu_instancing`). Today the export bakes every instance; the scene model (`MeshScene`) and its three writers need a shared mesh.
+- **glTF/GLB, USD and COLLADA with real instancing**: built when asked (Export 3D → Repeated shapes, `instances`; `MeshInstancing`, decision 4084): elements of the same shape, moved and not turned, share one mesh, each a node. Left: turned copies (a node rotation from the instance's own transform rather than by comparing points), `EXT_mesh_gpu_instancing`.
 - **The plan at 1M** (62 s): every instance's solid goes through the hidden-line drawing. The fix is to draw a shared body's plan once and place it.
 - **Picking at 1M** (1.8 s): the InstancedMesh raycast tries every instance. The fix is a BVH over the instances' boxes.
 - **Hitches while turning at 1M** (p95 150 ms), likely the garbage collector. Restyling only what changed is in; checking the rest is open.
@@ -957,3 +957,402 @@ chip drew up to twice the pixels; the frame's own time is lower.
 - Stairs and railings repeated storey by storey (110 stairs, 421 railings on the tower) could be copies the same way (a body
   keyed by itself), where they are not joined to what is round them.
 - Bodies no longer used stay in the session's and the page's mesh maps until the project is opened again.
+
+## Parts sent as references (decisions 3472–3474)
+
+A free bar set's copies, and bars of one shape in other sets, are one body moved or turned (decisions 2786, 3402, 3404). Their
+render parts now travel as `RenderPart.of` = `{mesh, part, matrix}` with empty arrays; the source render goes once as a
+`SharedMesh` (`part:N`) in `Diff.Meshes`, counted per element and removed (`MeshesRemoved`) when nothing draws it. Only elements
+no neighbour trims (`!Seamed`: bars, tendons) send them. In the page, `engine/partRefs.ts` gives such a part getters that place the
+mesh part's arrays when read (held by a `WeakRef`); the 3D view draws it from the mesh's shared geometries in a placed group, so the
+merged drawing instances it, finest level only. A diff is also cut by bytes (`Session.PartBytes`, 64 MB), meshes first.
+
+The road bridge of `python/examples/bridge_rebar.py` (14,069 bars): 3.1 GB of render in one frame before (it failed), 31 MB after;
+it opens in 5–8 s and turns at 60 fps, JS heap about 330 MB, renderer process about 1.4 GB.
+
+## Orbiting: what waits for the still frame (decision 3552, 15.12.2026)
+
+Measured first on the 28-storey stress tower of the scale guard (6,247 elements, 95,000 scene objects; M1 Max, Chrome on
+Metal, vsync off, canvas 1886 × 1247, a production build, a Release engine, a real 500 Hz drag of 3 s from the same pose):
+the moving frame was held back in Medium and Realistic by the reflection probes baking again while the camera moved (each
+orbit moves the nearest probes: two cube faces a frame, each a full render of the tower, 50 ms), by every baking frame
+calling `invalidate`, so the merged drawing compared all 6,247 elements' states on the next frame (30 ms), and in Diagram by
+the occlusion pass, whose normals redraw the whole scene. Step 1 of the plan, the low-risk changes (`orbitFrame.ts`):
+
+- **Bakes wait for the camera to stop.** `ReflectionProbes.step` and `RoomLight.step` take `hold`; a moving frame keeps the
+  slots and pictures baked, and a still frame is owed (`StillWork`). A bake asks for the next frame with `schedule`, not
+  `invalidate` (a bake is no change of the model: no state comparison, no shadow redraw). The captures' list of lines, meshes
+  and grids is found once for a run of bakes (one walk of the scene, then kept until `invalidate`), not with `traverseVisible`
+  and two `getObjectByName` per bake.
+- **No shade in corners nor glow while moving.** The Automatic setting of *Effects while moving* now always leaves them out of
+  a moving frame (`MOVING_EFFECTS[1]`); its controller only decides the next step (far small elements as at Fast). Off keeps
+  every effect. `Realism.setMovingEffects` says whether a moving frame differs from the still one, and only then is a still
+  frame drawn after the move (no extra frame in Drawing).
+- **The camera published once a frame** (`perFrame`: the orbit's moves ask, `draw` flushes, the api's jumps publish at once),
+  one `change` per move in the orbit about a point, and the overlays that place themselves from the camera subscribe only
+  while they show something (`useCameraWhile`: reference planes, guides, location, 3D drafting); the key plan finds its storeys
+  and sections once per model change.
+- **The glass keeps its order while moving** (`ThroughBatch.order`): sorted again only after a turn over 12° or a move over a
+  tenth of the distance to the glass, and exactly on the still frame.
+- Found on the way: after the Fast step of a move, `MergedLod.update` kept its hysteresis from the Fast limits, so a few far
+  lines stayed hidden on the still frame; it now decides afresh when its options change, as the instances' levels did.
+
+| Frame interval while orbiting, p50 (p95), ms | Drawing | Diagram | Medium | Realistic |
+|---|---|---|---|---|
+| Before (3 runs each, medians) | 8.0 (11.4) | 18.2 (28.0) | 85.8 (92.6) | 91.6 (111.9) |
+| After | 8.0 (12.9) | 9.9 (16.3) | 11.9 (23.3) | 24.7 (42.1) |
+| Draw calls before → after | 397 → 397 | 721 → 398 | 1,056 → 399 | 1,460 → 787 |
+| Multi-draw ranges before → after | 24,200 → 24,200 | 47,800 → 24,400 | 117,800 → 24,400 | 195,000 → 52,000 |
+| Main thread of a frame (`draw`), p50 | 5.3 → 5.4 | 15.2 → 7.8 | 82.9 → 9.7 | 86.4 → 22.5 |
+
+React commits fell from about 1.6 to 1.02–1.06 a frame; the glass's index upload from 150 KB every moving frame to about
+20 KB on average. Still pictures (the pose before the drag, and the same pose after it) match the base build within the
+run-to-run noise of the occlusion (the same build differs by that much between two runs), in every display.
+
+Left for step 2 (waiting for a Windows log): Drawing is now bound by the GPU process executing about 24,000 multi-draw ranges
+(the instances), which is also what remains of Diagram and Medium; true instancing (one instanced draw per batch × geometry,
+157 geometries on the tower) is the next gain there, then merging across plan chunks and the per-frame matrix walk.
+
+## Orbiting, step 2: one instanced draw per shape (decision 3590, 15.12.2026)
+
+Step 1 left Drawing, Diagram and Medium bound by the graphics process running the instances: each batch of copies was one
+three.js BatchedMesh, drawn by one multi-draw call, and ANGLE (Metal on the Mac, Direct3D 11 on Windows: every browser and
+WebView users run) carries a multi-draw out as one draw per range. The stress tower's 42,392 copies of 157 shapes were
+397 draw calls but about 24,400 real draws a frame (52,000 in Realistic, its shadow cascades drawing them again). With the
+copies merged as plain geometry (`lapin.instance3d` = '0') the graphics process time fell to a quarter on the M1 Max, and to
+half on a Windows virtual machine.
+
+**Now** (`mergedInstances.ts`): a batch (one material and kind over the whole view, as before) holds one `InstancedMesh` per
+shared geometry, the shape. Its draw uses the copies' own geometry (copies3d.ts), not a copy of it in the batch's buffers.
+
+- **Hiding a copy** (hide, isolate, Visibility/Graphics, phases, design options, a selection or hover that lights it, an edit
+  that moves it): each instance keeps a slot and its matrix in the shape; before a frame, a shape whose shown instances
+  changed writes the shown ones' matrices one after the other into its draw (`frame`: runs of slots copied at once, only the
+  used part uploaded) and works out its sphere from them. A copy hidden costs nothing to draw, and three culls each shape by
+  the sphere of what it shows (a BatchedMesh was culled whole).
+- **Levels**: the lines of a far copy are left out per instance by mergedLod's limits as before (`relevel`), and the Fast step
+  of *Effects while moving* the same way; a flip marks its shape to be packed again, nothing else.
+- **Picking** never sees the draws (`raycast` does nothing; the elements are picked, as before).
+- **Sections and clipping**: the view's planes are the renderer's; three cuts each vertex where the instance matrix placed it.
+  The silhouettes' own shader now places a segment, its other end and both normals by `instanceMatrix` (USE_INSTANCING)
+  instead of the batching texture.
+- **Shadows**: the faces cast and take them as the copies do; lines cast none. Every instanced draw sits under one group
+  (`MergedInstances.root`), so a pass that walks the scene (the shadows') changes the shared depth material to instancing and
+  back once, not at each batch.
+- **Captures, the still frame, `useCameraWhile`, the glass**: unchanged; a capture hides a batch's group (its lines, the
+  skipped elements' batches) as it hid a BatchedMesh, and the bounce capture puts out the glow of the draws' materials.
+- **Edits**: an element rebuilt takes its instances out and puts them back (a free slot reused), the batch and its other
+  shapes kept; a shape left with no instance is let go, its draw disposed (the geometry is the copies').
+
+**The BatchedMesh path goes** (not kept as a third mode): under ANGLE it is never fewer real draws than the instanced one;
+the multi-draws cost the main thread too (Realistic's fell from 20.3 to 6.5 ms), while a few hundred instanced draws are cheap
+on any driver; a third mode doubles the silhouettes' shader paths, the tests and the guards; and the instanced draw keeps no copy of the geometry. The
+escape hatch stays: `lapin.instance3d` = '0' merges every copy per chunk as plain geometry.
+
+**The scale guard** now holds the real draws (a multi-draw's ranges each one, `perf-3d-view.mjs`'s `real`), not the calls:
+461 / 865 / 878 / 1,346 in its turning frames (effects on while moving), budgets 560 / 1,050 / 1,070 / 1,650; main drew
+383 / 707 / 722 / 1,112 calls there, but about 24,600 / 24,800 / 24,800 / 51,000 real draws.
+
+Measured as step 1 was (M1 Max, Chrome on Metal, vsync off, canvas 1886 × 1247, a production build, a Release engine, a
+real 500 Hz drag of 3 s from the reset pose, *Effects while moving* Automatic, resolution while moving off; three runs per
+display and build, medians; each display's runs of the base build (step 1, dfdfba55b), this one and this one with
+`lapin.instance3d` = '0' one after the other, each started with the machine's 1-minute load under 9: 5.9–8.4 at the starts;
+it rose to 29 at the end of two runs, Diagram's flag and Medium's new build, whose three runs agree with each other). The
+graphics process time is the GPU process's main thread per frame in a trace of a fourth run.
+
+| Orbiting the stress tower | Drawing | Diagram | Medium | Realistic |
+|---|---|---|---|---|
+| Frame interval p50 (p95), ms: base | 8.1 (12.0) | 9.5 (17.2) | 11.1 (21.3) | 22.3 (39.1) |
+| now | 6.5 (8.0) | 7.2 (8.9) | 8.4 (11.8) | 8.8 (10.3) |
+| copies merged (`lapin.instance3d` = '0') | 7.2 (8.0) | 8.1 (9.1) | 8.3 (9.2) | 13.3 (15.1) |
+| Main thread of a frame (`draw`), p50, ms: base → now (merged) | 6.2 → 4.6 (5.3) | 7.6 → 5.2 (6.0) | 9.1 → 6.1 (6.3) | 20.3 → 6.5 (11.2) |
+| Draw calls: base → now (merged) | 397 → 506 (608) | 398 → 508 (596) | 399 → 508 (610) | 773 → 1,019 (1,253) |
+| Multi-draw ranges: base → now | 24,206 → 0 | 24,358 → 0 | 24,406 → 0 | 50,284 → 0 |
+| Real draws: base → now (merged) | 24,587 → 506 (608) | 24,743 → 510 (599) | 24,791 → 511 (613) | 51,036 → 1,026 (1,272) |
+| Graphics process, ms a frame: base → now (merged) | 8.5 → 5.8 (6.4) | 10.0 → 7.1 (7.8) | 14.6 → 9.4 (9.0) | 32.3 → 10.7 (14.3) |
+| The still frame's `draw`, ms: base → now | 5.2 → 4.7 | 6.6 → 5.8 | 6.0 → 7.1 | 78.5 → 17.0 |
+
+Realistic gained most, on the main thread too (20.3 → 6.5 ms): three's BatchedMesh skips its instance list while nothing
+changes, so the time most likely went in the multi-draw calls themselves, each passing its ranges' starts and counts (50,000 a
+frame there, the shadow cascades drawing them again) through WebGL's validation and the browser's command buffer.
+
+Still pictures (the pose before the drag and the same pose after it, base build against this one) differ only in the
+performance panel's numbers, in every display; the render guard passes its 42 cases (SwiftShader), the section box, isolation,
+selection and hover among them.
+
+What remains per view: Drawing and Diagram are now bound by the chunks' own batches (383 of the about 510 draws) and the main thread's walk of
+95,000 objects. Medium's graphics process is about the merged copies' (9.4 against 9.0 ms, within a run's spread) and its
+still frame 1 ms slower than before (the occlusion pass draws its normals with one material over instanced and plain draws,
+so three changes that material's program at each shape: to try, an instanced copy of it). Realistic draws everything about
+twice (the shadow cascades): 1,026 real draws, and its uniform arrays (probes, lights) are uploaded per draw.
+
+Next, ranked: merge across plan chunks (383 → about 142 batches: the chunk batches are now most of the draws); end the
+per-frame matrix walk (three's `updateMatrixWorld` over 95,000 objects); upload the realistic view's uniform arrays (probes,
+lights) once a frame instead of once a draw.
+
+## Orbiting, step 3: the chunks drawn together, matrices only when moved (decision 3593, 15.12.2026)
+
+Step 2 left the merged drawing's chunk batches as most of a moving frame's draws (383 of about 510 on the stress tower: its
+46 chunks, each with a mesh per material, kind and size class), and the main thread walking the elements' matrices on every
+frame (about 2 ms).
+
+**Why the chunks exist** (and what still needs them): a chunk (6 m high, 48 m cells in plan) is what an edit merges again.
+An element added, rebuilt or settled after a change marks its chunk dirty, and the chunk's elements are gathered, merged (on the
+page in slices of 24 ms, or in the worker) and placed again; nothing else in the model is touched. The levels of detail
+(mergedLod.ts) decide per chunk batch, by its sphere and its biggest element; three culled each batch by its own sphere. Picking,
+sections, shadows, captures and the glass (mergedThrough.ts, merged over the whole view already) do not depend on the chunks.
+
+**The chunks drawn together** (`mergedPools.ts`). A chunk still merges alone, but its batch is now a part of a pool: one mesh
+(one draw) per material and kind over a pool cell of four bands (24 m) by two cells a side in plan (96 m), the size class left
+out of the pool's key (the levels stay per part).
+
+- **An edit**: the chunk's new arrays go in its own slot when they fit (each slot keeps a 32nd more room, a wall moved keeps its
+  corners) and only that range is uploaded; a part that outgrows its slot goes after the others, and a pool that is full, or a
+  quarter holes, is copied once into buffers half again as large, its holes closed. The other chunks are never merged again.
+- **An element out of the batches** (lit, hidden, isolated, changed): its index range drawn as nothing in the pool, given back
+  from the part's own index, as in its chunk's mesh before.
+- **Levels**: a part left out is its whole range drawn as nothing, and comes back with its elements that are out still out; a
+  pool with no part shown is not drawn.
+- **Slots start on a whole triangle** (and a whole segment): a slot's index entries are a multiple of six. The draw reads its
+  index three at a time from the start, so a slot starting elsewhere joins the corners of its neighbours into fans; the render
+  guard found it at once (every Drawing case), the tests now read the pools that way.
+- **Culling**: three culls a pool by the sphere round its parts, so what a close view draws for nothing is bounded by the pool
+  cell, not the model (merging every chunk would draw the whole tower at every close view, and its shadow cascades again).
+- **Picking, sections, captures, shadows, the still frame, the glass**: unchanged (a pool is never picked, the view's clipping
+  planes cut it, a capture leaves out the pools of lines and of skipped elements as it did the batches).
+- `lapin.mergePool3d` = '0' draws each chunk on its own again (a pool per chunk).
+
+**Matrices only when an element moves** (`heldMatrices.ts`). Decision 2272 made each element's outer group compare its place and
+its parent's world matrix on every frame and pass its subtree by when nothing changed; on the tower that was still a call and 26
+numbers for each of 6,247 elements, about 2 ms a frame (the profile's `updateMatrixWorld`, read from all over the memory). Now an
+element's outer group says when it moves: its position and scale are written through accessors that mark it, its rotation and
+quaternion through their change callbacks (three's own keep them in step). The view's scene (`holdScene`) walks its children as
+three does but passes a held element by on one flag read unless it moved, the scene moved or it was asked for
+(`matrixWorldNeedsUpdate`); a moved element is updated whole on the next frame. Every other child (the camera's rig, gizmos,
+grips, previews, the merged drawing, lights) is updated as three does, forced as before; Move3D's carry needs nothing new.
+
+Measured as steps 1 and 2 were (M1 Max, Chrome 159 on Metal, vsync off, canvas 1886 × 1247, a production build, a Release
+engine, a real 500 Hz drag of 3 s, *Effects while moving* Automatic, resolution while moving off), from the reset pose and from
+a close one (the same direction at 0.15 of the distance: five storeys of the facade fill the view), base (step 2, 499644e4a)
+and this build one right after the other, each run started with the 1-minute load under 9. The machine was busier than for
+step 2 (its swap full, other builds in between), so the base's own times are slower than step 2's table: only each pair is
+compared. Drawing and Realistic: two pairs of two runs (four runs each); Diagram and Medium: one pair of two runs; medians.
+The graphics process is the GPU process's main thread per frame in a trace; the triangles are those of the plain draws (the
+instanced ones apart).
+
+| Orbiting the stress tower, base → now | Drawing | Diagram | Medium | Realistic |
+|---|---|---|---|---|
+| Frame interval p50 (p95), ms, reset pose | 6.5 (8.0) → 4.1 (5.3) | 8.9 (18.2) → 7.4 (24.0) | 14.5 (122) → 10.6 (108) | 17.1 (95) → 8.8 (99) |
+| Frame interval p50 (p95), ms, close pose | 6.2 (8.2) → 4.5 (8.9) | 9.6 (29.6) → 8.2 (31.1) | 12.6 (151) → 7.5 (154) | 17.6 (123) → 12.6 (98) |
+| Main thread of a frame (`draw`), p50, ms, reset / close | 4.6 / 4.4 → 2.2 / 2.4 | 6.2 / 7.0 → 3.9 / 4.7 | 9.8 / 9.6 → 5.6 / 4.4 | 12.9 / 15.0 → 4.9 / 9.4 |
+| Real draws, reset / close | 506 / 409 → 227 / 227 | 498 / 795 → 217 / 385 | 501 / 1,165 → 252 / 545 | 1,051 / 1,615 → 495 / 810 |
+| Graphics process, ms a frame, reset pose | 6.1 → 4.4 | 8.7 → 7.8 | 17.7 → 14.2 | 21.0 → 15.9 |
+| GPU time of a frame (timer query), ms, close pose | 3.6 → 2.7 | 5.8 → 5.1 | 12.9 → 11.0 | 33.7 → 25.4 |
+| Triangles of the plain draws, close pose | 282k → 346k | 600k → 662k | 916k → 968k | 1.18 M → 1.33 M |
+
+The close pose draws a tenth to a quarter more triangles (the pools cull by their cell, and their slots' room), yet every
+display is faster there too: the draws halve and the GPU time falls. Merging every chunk of the tower into one pool per
+material and kind (43 pools; measured as a variant) was a little faster still in Drawing (3.9 ms reset and close) but slower in
+Realistic's close pose (13.6 against 12.6 ms; its main thread 11.8 against 9.4 ms), its shadow cascades drawing the whole tower
+each, and it would draw a whole city at every close view; the pool cell stays 24 m by 96 m. The still frame after a drag is
+the same or faster (Medium 34 → 20 ms, the median of seven; Diagram 22 → 10 ms), and the still pictures, before and after a drag
+in every display and in the close pose, differ from the base build's only in the performance panel's numbers (at most 0.27 %
+of pixels faintly). The render guard passes its 42 cases.
+
+An edit (a wall of the tower moved 5 cm and back, three times, in two runs per build): the merge's time on the page per edit
+was 710 ms on the base (median of 11; 500–1,160) and 580 ms now (median of 12; 490–920, and one of 2.9 s, an edit whose frames
+stalled for 3 s as one of the base's did), from the view's new object to the merged drawing settled 5.0 s and 4.6 s (mostly the
+merge's own waits, SETTLE_MS and the slices); the engine's command itself took 3–44 s on that loaded machine.
+An edit still merges only the chunks its rebuilt elements fall in; writing them into their slots costs about what making their
+meshes did.
+
+The scale guard (perf-guard.mjs) now draws 194 / 367 / 390 / 591 real draws in its turning frames (461 / 865 / 878 / 1,346 on
+main); the budgets are 240 / 450 / 470 / 720.
+
+What remains: Realistic's uniform arrays (probes, lights) uploaded at every draw, the next item; Medium's still frame switching
+the occlusion's normal material between instanced and plain draws at each shape (step 2); the merged drawing's
+`throughFrame`, which walks the scene each frame for the glass's blockers (about 0.4 ms on the tower), and its state comparison
+every second (`check`, a walk of every element: the p95 of a turn); Realistic's close pose is now bound by its GPU time
+(shadow cascades and probes over a million triangles).
+
+## Orbiting, step 4: arrays sent once, shadows kept while moving, the states looked at a share a frame (decision 3667, 16.12.2026)
+
+Step 3 left four things on the list: the realistic view's uniform arrays sent at every draw, the occlusion's normals switching
+their one material between instanced and plain draws in Medium's still frame, the merged drawing's walk of the scene for the
+glass's blockers on every frame (`throughFrame`, about 0.4 ms), and its comparison of every element's state once a second
+(`check`, a frame of 15–30 ms each second: the slow tail of a turn).
+
+Measuring first changed the picture of the first item. A frame's real draws, counted per framebuffer, showed where Realistic's
+second set of draws comes from: not the sun's cascades but three's transmission pass (the glass lets light through in
+Realistic: every opaque object drawn again into the texture the glass refracts, every frame, about 230 draws at either pose).
+The cascades were drawn again only at the close pose, but there on every moving frame (about 330 draws, and 300 in Medium): the
+sharp cascade follows the point looked at, which an orbit about the point under the cursor moves on each frame, and the levels
+of detail change on most frames that close, each change drawing every shadow map again. Each cascade is already culled by its own
+frustum (three's shadow pass, `NestedSunShadow._frustums`) and the depth material's instanced variant already comes once a pass
+(step 2's group), so neither needed work.
+
+**Uniform arrays** (`uniformArrays.ts`). three sends a material's uniforms at each draw that changes the material or program,
+arrays without looking at what the program holds (it keeps a copy for single values only). GL keeps uniforms per program, so
+after each frame the renderer's new programs have their shared arrays (the probes' `probeA`–`probeD`, the lamps' boxes and the
+bounced light's room table, three's light probe grids) given a setter that compares the values with those it last sent that
+program, as three does for single values. Values that change are sent as before, so every draw reads what it read before. On the
+tower: 476 → 452 uniform calls and 9,770 → 8,810 floats a moving frame in Realistic (few of its materials are glossy, and it has
+no lamps): a small saving here, larger on a model of glossy floors and lit rooms.
+
+**Shadows while moving** (`Viewport3D.tsx`, `sunCascades.ts` `cameraOnlyRefit`). With *Effects while moving* on Automatic, a
+moving frame keeps the shadow maps drawn when still: a refit of the cascades that only follows the camera (the same sun and map
+size) waits, and so does a redraw for a level of detail changed; the still frame fits and draws them (`fitOwed`, `shadowsOwed`
+owe it, as the bakes do). The coarse cascade reaches eight times as far as the sharp one, so the shadows stay while moving,
+coarser where the sharp one has not followed yet; a small far element that came or went casts its shadow as it did until the
+camera stops. Off keeps drawing them on every frame as before. The single map (Drawing, Diagram, a weak chip) is unchanged: it
+has no coarse map to fall back on.
+
+**The occlusion's normals** (`render3d.ts`). The pass draws the scene with one material in place of each object's; three sorts
+by the objects' own materials, so instanced and plain draws alternated and three looked the material's program up again at each
+change. The groups of instanced draws (`userData.instances`) are given a later render order for this pass only (three sorts by
+the nearest group's order first) and their orders put back after it: the pass now changes program twice (5 → 2 on the tower).
+
+**The state comparison** (`merged3d.ts` `sweep`). The look once a second is now spread: each frame looks at a share of the
+records by the time since the last frame (paced to go round in three quarters of a second, a frame's share counted at most 33 ms;
+the still frame after a move takes none), each record looked at as `check` does. A round not done within a second (frames slower
+than 33 ms, or a pause) ends in a whole look, as before, so every record is still looked at within a second of the last look on
+any frame; a change announced by `stale` is looked at on the next frame, whole, as before. Every change it caught is caught.
+
+**The glass's blockers** (`merged3d.ts` `throughFrame`). While only the camera moves, what blocked the glass on the last walk
+still blocks it: the walk is made again after any change (`stale`, an element added, gone, out of or back into its batches, the
+batches made again), when the scene's own children change, and on every still frame.
+
+Measured as steps 1–3 were (M1 Max, Chrome 159 on Metal, vsync off, canvas 1886 × 1247, a production build, a Release engine, a
+real 500 Hz drag of 3 s, *Effects while moving* Automatic, resolution while moving off), from the reset pose and from the close
+one, base (step 3, e70498949) and this build one right after the other per display, three runs each and a traced fourth, each
+started with the 1-minute load under 9 (5.4–8.3 at the starts; it rose to 22 during Realistic's base runs, whose times are
+therefore a little high). p99 and the longest frame from a second set of runs (Drawing, Diagram, Medium: three runs a build).
+
+| Orbiting the stress tower, base → now | Drawing | Diagram | Medium | Realistic |
+|---|---|---|---|---|
+| Frame interval p50 (p95), ms, reset pose | 4.4 (5.7) → 4.5 (6.1) | 5.1 (7.2) → 5.4 (7.2) | 7.1 (32.7) → 5.5 (10.1) | 6.2 (21.5) → 6.0 (10.7) |
+| Frame interval p50 (p95), ms, close pose | 4.1 (5.1) → 4.1 (5.2) | 5.1 (9.4) → 5.4 (10.6) | 12.0 (25.8) → 6.5 (26.1) | 12.6 (27.0) → 12.1 (25.1) |
+| Second set, p50 (p95) [p99], reset pose | 4.0 (5.3) [6.1] → 3.9 (5.1) [5.9] | 4.7 (6.0) [7.7] → 4.6 (5.9) [6.5] | 4.8 (6.1) [7.2] → 5.0 (6.3) [7.2] | p99 69.6 → 12.9 (first set) |
+| Second set, p50 (p95) [p99], close pose | 4.0 (4.9) [5.5] → 3.7 (4.5) [5.1] | 4.6 (5.6) [6.4] → 4.6 (5.7) [6.7] | 5.5 (11.8) [16.2] → 4.8 (10.4) [12.7] | p99 35.8 → 30.0 (first set) |
+| Frames over 20 ms in a 3 s drag, reset / close | 4 / 4 → 2 / 2 | 4 / 4 → 2 / 2 | 4 / 4 → 2 / 2 | 18 / 31 → 2 / 28 |
+| Longest frame interval, ms, reset pose | 33 → 32 | 74 → 33 | 35 → 38 | 175 → 46 |
+| Main thread of a frame (`draw`), p50, ms, reset / close | 2.5 / 2.3 → 2.3 / 2.2 | 2.8 / 3.1 → 3.0 / 3.1 | 4.8 / 9.9 → 3.1 / 4.4 | 3.6 / 10.6 → 3.6 / 10.2 |
+| The still frame's `draw` after the drag, ms, reset / close | 2.8 / 2.8 → 2.7 / 2.9 | 4.0 / 3.6 → 4.7 / 4.1 | 6.4 / 3.8 → 4.3 / 4.0 (second set 3.4 / 3.8 → 3.8 / 4.2) | 8.6 / 3.1 → 3.5 / 3.9 |
+| Real draws, reset / close | 227 / 227 → 227 / 227 | 225 / 371 → 225 / 368 | 213 / 567 → 230 / 231 | 465 / 796 → 462 / 463 |
+| Graphics process, ms a frame, reset pose | 4.7 → 4.8 | 4.8 → 5.0 | 2.3 → 2.8 | 6.9 → 4.4 |
+| GPU time of a frame (timer query), ms, close pose | 4.6 → 4.7 | 8.3 → 9.3 | 22.4 → 20.0 | 22.6 → 21.5 |
+
+The two sets disagree in Medium (the first set's base was slower than the second's: the machine was shared), so only each pair
+is compared. What holds in both: the frames over 20 ms halve (the two left are a drag's first frames), the longest frame of a
+Realistic turn falls from 175 to 46 ms, Medium's and Realistic's close pose draw about half (the shadow maps no longer drawn on
+each moving frame: Medium's close turn 12.0 → 6.5 and 5.5 → 4.8 ms), and Realistic's p95 at the reset pose halves. Realistic's
+close pose barely moves (12.6 → 12.1 ms): its GPU time is the transmission pass's and the main pass's shading, not the shadows'.
+Diagram and Drawing are unchanged within the runs' spread (Diagram's first set 0.3 ms slower, its second 0.1 ms faster). The
+still frame after the drag is the same within the spread, a little slower at the close pose in Medium and Realistic (0.4–0.8 ms:
+it now draws the shadow maps the moving frames kept); the occlusion's normals changing program twice instead of five times is
+not measurable there.
+
+Still pictures (the reset pose before and after the drag, and the close pose) differ from the base build's only in the
+performance panel's numbers and the occlusion's noise: in Realistic 0.55 % (reset) and 1.2 % (close) of pixels by more than 2 of
+255, 0.07–0.09 % by more than 8 and 0.02–0.04 % by more than 16, which is what the base build differs from itself between two
+runs (0.54–0.58 %, 1.21 %; 0.07–0.10 %; 0.03–0.06 %). The render guard passes its 42 cases; the scale guard passes (its turning
+frames keep every effect, so its draws are the same: 194 / 367 / 390 / 591).
+
+What remains: Realistic's close pose is GPU-bound by the transmission pass (every opaque object shaded twice, into a multisampled
+half-float target with its mipmaps, every frame while glass is in view): a lower `transmissionResolutionScale` while moving, or
+the pass skipped for glass far off, is the next gain there; the single shadow map (Diagram) is still fitted again on moving
+frames at the close pose (about 145 draws); the state look's total work is the same as before, only spread.
+
+## Large curved models: what a build works out again, kept (decision 3957, 19.12.2026)
+
+The Hagia Sophia massing (62 elements, 274,000 triangles, Studio solids of up to 77,000) took 137 s to build and 10–12 s for a
+snapshot, an open or a column moved: the seams tried every face against every neighbour's face, each script read rebuilt the
+whole model, and the cuts, the Studio steps and the cutters' envelopes were done again at every revision. Seams by a grid and
+kept with the part, `Flush.Move` by normals, booleans and Studio steps kept by the content of what went in, the cutters' list
+kept across revisions, and `doc.nodes` for scripts' reads; every output the same bit for bit. Measured and described in
+docs/plan-boolean-cache.md.
+
+## References too few to pool (forum topic 391, post 11, decision 4088, 19.12.2026)
+
+Alex's next file (`test.lapin`, 2.6 MB, Lapin 0.1.3507, a RTX 4060 laptop on ANGLE/Direct3D 11) still drew 13.7–14.3k draw calls a
+frame in Drawing/Edges at 8–10 fps, CPU-bound: forcing the RTX changed nothing, the engine idled, and the performance status's
+"GPU ms" read 53–59 on either chip. Edges off took the draws to 7.1k and the CPU from 81.7 to 57.4 ms, which he fitted as about
+31 ms fixed plus 3.7 ms per thousand draws; the edges looked per element.
+
+### What it was
+
+Reproduced on the M1 Max (Chrome on Metal, Release engine, canvas 926 × 707, `perf-3d-view.mjs --project test.lapin --gpu`):
+13,750 draws, and a probe counting `renderBufferDirect` by object (`window.__lapinRenderer`, development only) put 13,154 of
+them under the scene's `instances` group, not the merged drawing. The engine sends 860 of the file's elements as references
+of a shared mesh (`RenderInstance` without `element`: Studio railings, coverings, proxies, walls, roofs, slabs, a few windows),
+and **each of those 860 meshes is used by fewer than four elements, nearly all by one** (6,599 parts: 4,774 for 300 railings). The
+instance layer (`instancing.ts`, made for an IFC file's thousands of repeats of one shape) draws each part of a mesh as an
+InstancedMesh, its edges as instanced lines and a faded copy beside them, whatever the number of instances: 6,599 solid draws
+and 6,599 edge draws each holding one instance, 6,600 materials, and about 20,000 objects that three walked, multiplied and sorted
+every frame (`projectObject`, `updateMatrixWorld`, `getNormalMatrix`, `setProgram`, `bindVertexArray`: the profile's top). That
+walk of objects that drew whether or not their edges did was Alex's fixed part, and the edges that "stay per element" were these
+instanced lines; the merged drawing never saw any of it (the HUD's "Elements" counted 3,350 of the file's 4,210, the references
+apart).
+
+### What changed
+
+A reference whose mesh fewer than `POOL_FROM` (4) references share is drawn as a copy (`engine/instances.ts`: `referenceUses`,
+counted once per render map; `pooled`; `drawnAsCopy`): an element of its own whose objects are the mesh's geometries, placed by
+its matrix (copies3d.ts, decision 2407; `copyShown` marks its item a copy). The merged drawing then takes it as any element:
+merged per chunk into the pools by material and kind (faces and edges alike, one draw per pool), or drawn as merged instances from
+INSTANCE_FROM elements. From four references the instance layer keeps a mesh, where one instanced draw per part is the cheapest.
+A mesh crossing the line (an edit adding or removing a reference) moves its references between the two at the next render map
+(`InstanceLayer.sync` lets go of a reference no longer pooled even when its item is the same). Picking, hover and selection,
+hide and isolate, Visibility/Graphics, the section box, the layers mode, the distance levels, the walker and the path tracer see
+these elements as they see every copy.
+
+| Alex's file (M1 Max, Metal), base → now | draws | triangles | lines | frame, main thread ms | fps |
+|---|---|---|---|---|---|
+| Drawing, Edges | 13,750 → 170 | 324,540 → 331,748 | 166,308 → 184,109 | 62.1 → 1.8 | 27.3 → 60 (the display's) |
+| Drawing, Shaded | 7,147 → 157 | 324,540 → 331,748 | 6,512 → 6,512 | 38.7 → 1.8 | 39.3 → 60 |
+| Diagram, Edges | 27,006 → 228 | 952,273 → 661,039 | 166,308 → 184,109 | 100.6 → 2.5 | 17.6 → 60 |
+| Medium, Edges | 20,397 → 305 | 638,636 → 659,116 | 166,308 → 184,109 | 98.1 → 2.6 | 17.6 → 60 |
+| Medium, Shaded | 26,977 → 290 | 1,118,974 → 658,284 | 6,512 → 6,512 | 94.1 → 2.5 | 18.7 → 60 |
+| Realistic, Edges | 33,288 → 482 | 952,812 → 989,412 | 332,372 → 369,150 | 133.8 → 2.9 | 13.3 → 60 |
+
+(Effects while moving off, 40 turning frames from the fitted pose. A few more triangles and lines: the merged drawing draws a part
+of up to 60,000 triangles at its finest level, where the instance layer drew a heavy part's coarser copy far away. Diagram and
+Medium drew the instance layer's meshes in their extra passes too.) The performance status on the same runs: CPU 56.3 → 1.4 ms,
+GPU 7.1 → 1.0 ms in Edges; the page's JS heap 437 → 261 MB. In the profile of the turning frames three's own work is gone
+(`renderBufferDirect` 362 → 13 ms, `projectObject` 314 → 4, `updateMatrixWorld` 214 → 5 over the run); what is left a frame is
+about 2 ms, most of it the browser's own `(program)` time.
+
+The picture: the same but where the user's flat site zones (yellow and green coverings) lie in the plane of the grey roads
+under them. Which of two faces in one plane wins is decided by the order they are drawn in (three's sort and, inside a pool, the
+order of the triangles), so there the speckles of the tie fall differently (0.8 % of the pixels of the fitted view by more than 2
+of 255; the base build's merged and unmerged pictures differ by 0.15 % over the same zones).
+
+### GPU ms
+
+The timer (`perfProbe.ts`, EXT_disjoint_timer_query_webgl2) brackets the frame's drawing: the graphics chip's clock from the first
+command to the last, the time it waits for the commands between included. On the M1 (ANGLE on Metal) it read 7 ms against 56 ms of
+CPU on the base build: the chip's own work. On Alex's laptop (ANGLE on Direct3D 11) the GPU process translates each of 14,000 draws
+before the chip sees it, and the chip waits for them, so the timer read about as long as sending them took (55 against 82 ms): an
+honest clock, but not the chip's work. The HUD's GPU ms row now says so in its tooltip (`GPU_MS_NOTE`, every language).
+
+### Tests and guards
+
+`referencesMerged.test.ts`: the counts per mesh, pooled from POOL_FROM and a copy below; the instance layer taking a mesh's
+references at the fourth and letting them go at the third (the same items); a reference shown as a copy marked one; forty railings,
+each its own mesh of eight parts, merged into one draw of faces and one of edges, one lit and drawn as itself while the others stay
+merged. `instancing.test.ts` keeps testing the layer's own work with `poolFrom = 1`. The scale guard passes (194 / 367 / 390 / 591
+draws; its stress tower has no references); a first run on the loaded machine read 95.7 MB sent to open (the engine's, unchanged),
+48.2 MB on main's interface and on this branch's when run again. The render guard passes its 42 cases on its own block (a page
+lost once in a Realistic case under SwiftShader, which passed when run again). Run on Alex's file, its merge pair (every element
+drawn as itself against merged, levels off) is over the near tolerance in the whole views (0.14–0.30 % of pixels, blocks up to 34):
+the references now go through both pictures, and the pixels that differ are the coplanar site zones above, the case its far
+tolerance already names (which face of one plane wins follows the order of the draws). On main the same cases pass, the
+references drawing the same way, through the instance layer, in both pictures.
+
+### Left
+
+- On Windows the check is Alex's: by his fit, 170 draws should leave little of the 82 ms.
+- An IFC file whose shapes repeat four times or more stays in the instance layer, two draws a part per mesh; a mesh of many parts
+  repeated a few times (four Studio railings) could still be cheaper merged. The line could follow the parts as well as the count.
+- The coplanar site zones fight in depth whatever draws them; a small polygon offset per covering above what it lies on would be the
+  engine's or the model's to give.

@@ -10,6 +10,7 @@ import type { NodeDto } from '../../engine/protocol';
 import { execute, useSession } from '../../engine/session';
 import { useUi } from '../../app/store';
 import { LengthField } from '../../shell/cells';
+import { applyOperation } from '../core/solidOps';
 
 /** The tools working on an element (ids), from its interference relations. */
 export function toolsOf(id: string): string[] {
@@ -38,13 +39,19 @@ export function OperationsCard({ node }: { node: NodeDto }) {
                 <LengthField metres={d} title="Distance (negative pushes in)"
                   onCommit={(v) => { if (v != null && Math.abs(v) > 1e-9) void execute('studio.setPush', { id: t.id, distance: v }); }} />
               )}
-              <button type="button" className="icon mini" title="Select it" onClick={() => useUi.setState({ selection: t.id, selected: [t.id] })}><MousePointerClick size={12} /></button>
+              <button type="button" className="icon mini" title="Select it" aria-label="Select it" onClick={() => useUi.setState({ selection: t.id, selected: [t.id] })}><MousePointerClick size={12} /></button>
             </dd>
           </Fragment>
         );
       })}
       <dt />
-      <dd><button type="button" className="link" onClick={() => void execute('studio.removeBoolean', { ids: [node.id] })}>Remove operation</button></dd>
+      <dd>
+        {typeof node.props.operation === 'string' && (
+          <><button type="button" className="link" title="Keep the result as it is now, without its operations: what cut it can then be deleted."
+            onClick={() => void applyOperation([node.id])}>Apply operation</button>{' · '}</>
+        )}
+        <button type="button" className="link" onClick={() => void execute('studio.removeBoolean', { ids: [node.id] })}>Remove operation</button>
+      </dd>
     </dl>
   );
 }

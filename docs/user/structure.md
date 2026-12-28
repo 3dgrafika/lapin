@@ -11,11 +11,72 @@ The **Structure** tab holds the frame and the foundations.
 ## Frame
 
 - **Column** (<kbd>CL</kbd>): click where it stands. A column runs from its level to the level above. **Base offset** in the tool's bar sets, before you place, where the base of the columns stands from their level: 0 stands it on the level, a negative value lowers it (into a footing, say); it is the same field as **Base offset** in Properties, takes the project's units and is kept on this computer. As with the Properties field, the column keeps its height, so its top moves by the same offset; to keep the top on the level above, give it its own **Height** in Properties or attach its top.
+- **Tool Properties** (the tab that opens with the tool): while **Column** or **Beam** is on, it shows what the next one gets: its **Type** (the project's default, or one of its types, with **Edit types…** beside it), a column's **Base offset**, a beam's **Top offset**, **End top** and **Slope**. They are the same fields as the command line's bar, so a change in one shows in the other.
 - **Beam** (<kbd>BM</kbd>): click its two ends; with **Arc** in the command line's bar (**Line** / **Arc**), click its two ends, then a point the arc passes through. **Curved beam** (<kbd>BC</kbd>) starts the Beam tool already set to **Arc**. **Top offset** in the tool's bar sets, before you place, where the top of the beams stands from the top of their level (where the level above starts): 0 puts it there, a negative value lowers it; it is the same field as **Top offset** in Properties, takes the project's units and is kept on this computer.
   A beam hangs from the level above: its top is at the top of its level (the level's **Top level**, where the level above starts). **Properties → Placement → Top offset (from the level above)** moves it from there: 0 keeps its top on the level above, −50 lowers it 50 mm; **Top elevation** shows where its top is above ±0.00, and you can type that instead. If a beam is not where you expect, check the heights of the levels first ([Levels](levels.md)).
 - **Columns at grid** places a column at every crossing of the grid axes. To draw the axes, use **Annotate → Grid axis** (<kbd>GR</kbd>).
 
 **Changing a column's or a beam's type and size.** Select it: **Properties → Model (3D) → Structure** has its **Type** (several selected change together) and its material. Its section's size belongs to its type: **Structure types…** beside the list changes it for every element of the type, or makes a new type for this one.
+
+## Sloped beams
+
+A beam may slope: give its end a top of its own. Raking concrete beams under a roof's rafters, an attic's frame, a portal's sloped beam are drawn with the same **Beam** tool, in plan.
+
+- **In the tool's bar**: **End top** is the top of the beam's end (your second click), measured as **Top offset** is, from the top of its level; blank keeps the beam level. Or type its **Slope**, in % or ° (`25%`, `14°`): the end's top is worked out for each beam you draw, rising from the first click to the second (a negative slope falls). Setting one clears the other; both are kept on this computer.
+- **In Properties** (select the beam: **Properties → Model (3D) → Dimensions**): **Top offset** is the start's, **Top offset (end)** the end's, both measured from the top of the beam's level (on a level beam **Top offset (end)** is blank: type a value to slope it, empty it to make the beam level again); **Slope** shows the slope worked out from the two and its length in plan, and takes a new one in % or °: each selected beam takes its own end top from its own length, in one undo step. **Reference line** says which line of the section the heights give: its **top** (the usual), its **center** or its **bottom** (handy when the beam sits on a sloped soffit).
+- **From a script or an AI agent** (Python, the MCP server): `structure.addBeam` takes the ends' heights in the model as `z1` and `z2` (or `topOffset` and `topOffsetEnd` from the top of the level), and `structure.setBeamEnds` changes an existing beam's: `{"ids": [...], "z1": 3.0, "z2": 4.5}` sets the start's and the end's heights in the model, either one alone keeps the other, in one undo step; `structure.setBeamSlope` takes a slope (`0.25` is 25 %).
+- **The section stays square to the beam**, as a cast raking beam is: a 250 × 400 beam is 400 deep across its slope, so it is deeper measured plumb (400 / cos α). Its sides stay plumb, and **its ends are cut plumb**: two halves meeting at a ridge meet on a vertical face, and corners and T joins with other beams in plan work as for level beams.
+- **Columns**: a sloped beam stops at the face of a column it meets at its own height there, as a level beam does.
+- **Quantities** take the **true length** along the slope: a beam 6 m long in plan rising 1.5 m is 6.185 m long, and its volume is its section times that length.
+- **IFC**: the beam is an IfcBeam whose axis runs in space (a 3D line through its two ends) and whose body is its profile swept along the slope and cut plumb at its ends; its end top travels in its `Lapin_Intent` set, so Lapin reads it back as the same sloped beam.
+- Not yet: a **curved** beam cannot slope (it stays level at its start's height, and Properties says why), and a steel beam's taper is not built on a sloped beam (its steel ends and holes are). A beam that follows its roof when the roof changes comes next.
+
+![Two raking beams meeting at a ridge between two columns](shots/structure-sloped-beam-3d.webp)
+
+![A sloped beam's Slope in Properties](shots/structure-sloped-beam-properties.webp)
+
+![The Beam tool's End top and Slope](shots/structure-sloped-beam-tool.webp)
+
+### Beams in sections, elevations and 3D
+
+- **On a section, an elevation or a reference plane** the **Beam** tool draws where you click: its two clicks are the beam's ends in the model, at their heights, so a portal's beam or an attic's raking beam is drawn as it is seen. The beam goes on the level holding its lower end (a top on a level belongs to the level under it). **Reference line** in the tool's bar says which line of the beam your clicks give: its **Top**, its **Centre** or its **Bottom** (draw it along its soffit, say, under a sloped ceiling). Snap to what the view shows: a column's top, another beam's end, a roof's underside.
+- **In the 3D view** an end you snap to something off the level (a column's top corner, a beam's end, a roof's corner) takes that height; an end clicked on the level takes the bar's **Top offset** or **End top**, as in a plan.
+- **Under the roof**: tick it in the tool's bar and each beam you place goes under the roof over it: both its tops on the roof's underside at its ends (the lowest across its width, so no edge pokes through), less the offset typed beside it. For beams already drawn, select them and right-click: **Put under the roof** does the same, in one undo step (**…, with an offset…** asks how far under); with a roof or a slab selected with them it reads **Put under the selected roof or slab**. It is done once: if the roof changes later, the beam stays where it is.
+- **Drag the ends' heights**: select a straight beam and drag the grip at either end up or down, in 3D or in a section or an elevation that sees it along; each drag is one undo step.
+- **End cuts**: in **Properties**, **Start cut** and **End cut** say how a sloped beam's free end is cut: **plumb** (blank, the usual: a vertical face), **square** to the beam, or **level** (a horizontal face, the beam lying on a bearing at that height, or under a level slab at its top). The cut passes through the end's point on the reference line. A joined end keeps the join's cut, and an end stopping at a column's face stops there; a level end on a slope so shallow it would run more than half the beam past its point is cut plumb, and Properties says why. Quantities follow: the length is the beam's centre line between its two end faces, so the volume is still its section times its length.
+- **Convert to…** on a section or an elevation (draw the lines with **Draft**, select them, **Convert to… → Beams**): each straight piece becomes a beam between its two ends, sloped when they differ in height; **Line drawn** says which line of the beam the lines are, and a piece steeper than **Steepest piece made a beam** (60° by default) is left as drawn.
+- **Steel beams**: a sloped beam of a steel profile takes its steel ends (cut, extension, cope) and holes along its slope.
+
+![A portal's two raking beams drawn on a section, one selected with its end height grips](shots/structure-beam-in-section.webp)
+
+![The Beam tool's Reference line and Under the roof](shots/structure-beam-tool-place.webp)
+
+![Beams placed under a roof in 3D, one with a level end](shots/structure-beam-under-roof.webp)
+
+![A level beam selected: its right-click offers Put under the roof](shots/structure-beam-under-roof-menu.webp)
+
+## Leaning columns
+
+A column may lean: a portal frame's two columns leaning in towards a sloped beam over them, a raking post under a canopy.
+
+- **In the Column tool's bar** (and in **Tool Properties**): **Lean** is how far the column leans from vertical, in degrees (0 to 60; blank for a plumb column), and **Towards** the direction it leans to in plan, in degrees from the x axis (0 east, 90 north). The column leans from its **base point**, the point you click: its base stays on its footing. While you place it, the plan shows it as it will stand: its cut at the base, its cut at the top moved by its lean, and the lean arrow between them.
+- **Top by click** in the same bar: the tool takes two clicks, the base point, then where the top stands in plan; the lean and its direction are worked out from the column's height (its type's, else the storey's), and the plan shows the column leaning to the cursor before the second click.
+- **In Properties** (select the column: **Properties → Model (3D) → Dimensions**): **Lean**, **Lean towards**, **Base cut** and **Top cut**. Several columns selected change together. **Lean towards** is absolute: turning the column's section with **Rotation** does not swing its lean; rotating or mirroring the column in the model turns its lean with it.
+- **Its height stays vertical**: a 3 m column leaning 10° still runs from its level to the level above; its top stands 3 · tan 10° = 0.529 m off its base point, and its **true length** is 3 / cos 10° = 3.046 m.
+- **Its section stays square to its axis**, turned about it by its rotation, as a cast raking column is.
+- **Its ends are level** by default (it stands on its pad and under its slab); **Base cut** and **Top cut** may make either **square** to the axis. An end **attached** to a slab, a roof or a beam follows it along the tilted axis, as a plumb column's does.
+- **Beams** stop at a leaning column's face at their own height, as at a plumb column's.
+- **From a script or an AI agent**: `structure.addColumn` takes `lean` and `leanToward`, or the top's plan point `topX`, `topY` (worked out from the column's height), and `baseCut`, `topCut`.
+- **Convert to…** on a section or an elevation (draw the lines with **Draft**, select them, **Convert to… → Columns**): each straight piece steeper than 45° becomes a column standing on its lower end, as tall as its rise, leaning towards its upper end; a piece within **Plumb pieces within** (1° by default) of vertical stands plumb, and a flatter piece is left as drawn (make it a beam).
+- **In plan** the column is cut where the plan cuts it, and its symbol shows a **lean arrow** from its base point towards its top.
+- **Quantities** take the true length; the volume is its section times that length. **IFC**: an IfcColumn whose axis runs in space (a 3D line from its base to its top) and whose body is its profile swept along the axis and clipped by its end planes; its lean travels in its `Lapin_Intent` set, so Lapin reads it back as the same leaning column.
+- Not yet: a column with a **capital or a drop panel**, with **finish layers** or with **steel ends** stands plumb (its lean is kept, and Properties says why); the analysis takes its tilted axis (see [Analysis](analysis.md#what-is-analysed)), and its type's stirrups and bars follow the axis (see [Rebar](rebar.md#stirrups-on-the-beams-or-columns-type)).
+
+![A portal frame: two leaning columns on pad footings and a sloped beam over them](shots/structure-portal-frame.webp)
+
+![A leaning column's Lean, Lean towards and end cuts in Properties](shots/structure-leaning-column-properties.webp)
+
+![The Column tool's Lean and Towards](shots/structure-leaning-column-tool.webp)
 
 ## Trusses and frames from lines
 

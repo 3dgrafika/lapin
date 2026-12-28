@@ -13,6 +13,10 @@ export type Psi = Record<'0' | '1' | '2', number>;
 export interface LoadCaseDto {
   id: string; code: string; name: string; actionType: string; actionSource: string; category?: string | null;
   selfWeight: boolean; derives: string[]; psi?: Psi | null; userLoads: number; total: number; empty: boolean;
+  /** A zoned case's ordered zone names (pattern loading); empty: not zoned. */
+  zoneGroup: string[];
+  /** Where a zoned case leads: en1992 (EN 1992-1-1 5.1.3's arrangements, the default) or all (every arrangement). */
+  zonePatterns?: 'en1992' | 'all';
   /** A wind case's direction (+x, -x, +y, -y), a snow case's drift; a wind case's roof coefficients (min: suction, max: pressure). */
   windDirection?: string | null; roofCpe?: string | null;
 }
@@ -25,7 +29,7 @@ export interface LoadsDto {
   notes: string[];
 }
 export interface CategoryDto { key: string; label: string; qk: number; default: number; overridden: boolean }
-export type CombinationKind = 'uls' | 'sls-characteristic' | 'sls-frequent' | 'sls-quasi' | 'seismic' | 'accidental';
+export type CombinationKind = 'uls' | 'sls-characteristic' | 'sls-frequent' | 'sls-quasi' | 'seismic' | 'accidental' | 'equ';
 /** A set of factors: Lapin's en and cr0, or one of the rule pack's (docs/plan-national-packs.md N1). */
 export type FactorSet = string;
 export type PsiCategory = Record<'0' | '1' | '2', number>;
@@ -37,6 +41,8 @@ export interface CombinationDto {
 }
 export interface CombinationSetDto {
   name: string; label: string; gammaGSup: number; gammaGInf: number; gammaQ: number; psi: Record<string, PsiCategory>;
+  /** γ of the permanent actions that have their own (earth and water pressure), when the set gives them. */
+  permanentKinds?: Record<string, { unfavourable: number; favourable: number }>;
   expression?: '6.10' | '6.10ab'; xi?: number; safetyClasses?: Record<string, number>; snowPsi?: { from: number; psi: PsiCategory }[];
   /** Whether it holds exactly Lapin's values of its name. */
   builtin?: boolean;
@@ -48,34 +54,50 @@ export interface CombinationOptionsDto {
   sets: Record<string, CombinationSetDto>;
   /** The project's safety class and its γd (1 without one); the set it names that the rules in use lack; the snow zone the site falls in. */
   safetyClass?: string | null; gammaD?: number; missingSet?: string; snowZone?: { from: number; s0k: number; psi: PsiCategory };
+  /** Whether the equilibrium (EQU) combinations are made as well. */
+  equilibrium?: boolean;
 }
 export interface CombinationsDto { combinations: CombinationDto[]; options?: CombinationOptionsDto; kinds?: CombinationKind[]; notes: string[] }
 
 /** The kinds a user combination can have, in the order the form lists them. */
-export const COMBINATION_KINDS: CombinationKind[] = ['uls', 'sls-characteristic', 'sls-frequent', 'sls-quasi', 'seismic', 'accidental'];
+export const COMBINATION_KINDS: CombinationKind[] = ['uls', 'sls-characteristic', 'sls-frequent', 'sls-quasi', 'seismic', 'accidental', 'equ'];
 export const COMBINATION_KIND_LABEL: Record<CombinationKind, string> = {
   uls: 'Ultimate (ULS)', 'sls-characteristic': 'Characteristic (SLS)', 'sls-frequent': 'Frequent (SLS)', 'sls-quasi': 'Quasi-permanent (SLS)',
-  seismic: 'Seismic (with AEd)', accidental: 'Accidental',
+  seismic: 'Seismic (with AEd)', accidental: 'Accidental', equ: 'Equilibrium (EQU)',
 };
-export const FACTOR_SET_LABEL: Record<string, string> = { cr0: 'CR 0-2012 (Romania)', en: 'EN 1990 Annex A1, recommended' };
+export const FACTOR_SET_LABEL: Record<string, string> = { cr0: 'CR 0-2012 (Romania)', en: 'EN 1990 Annex A1, recommended', es: 'CTE DB SE (Spain)' };
 
-/** The sets offered, Lapin's first (cr0, en), then the rule pack's by name; each its label and whether it is a translated one of Lapin's. */
+/** The sets offered, Lapin's first (cr0, en, es), then the rule pack's by name; each its label and whether it is a translated one of Lapin's. */
 export function factorSetOptions(sets: Record<string, CombinationSetDto>): { key: string; label: string; ours: boolean }[] {
   const keys = Object.keys(sets);
-  const lapin = ['cr0', 'en'].filter((k) => keys.includes(k));
+  const lapin = ['cr0', 'en', 'es'].filter((k) => keys.includes(k));
   const own = keys.filter((k) => !lapin.includes(k)).sort();
   return [
     ...lapin.map((k) => ({ key: k, label: sets[k]!.builtin === false ? sets[k]!.label : FACTOR_SET_LABEL[k]!, ours: sets[k]!.builtin !== false })),
     ...own.map((k) => ({ key: k, label: sets[k]!.label || k, ours: false })),
   ];
 }
+/** The kinds a permanent case may be when a set gives them γ of their own (Spain's earth and water pressure); the engine's `category` of such a case. */
+export const PERMANENT_KINDS = ['earth', 'water'] as const;
+export const PERMANENT_KIND_LABEL: Record<string, string> = { earth: 'Earth pressure', water: 'Water pressure' };
+
+/** The categories a case's selector offers: a permanent case none or a kind of permanent action, a variable one a category of use, snow or wind, any other none. */
+export function caseCategoryKeys(actionType: string, usageKeys: string[]): string[] {
+  if (actionType === 'PERMANENT_G') return ['', ...PERMANENT_KINDS];
+  if (actionType === 'VARIABLE_Q') return ['', ...usageKeys, 'snow', 'wind'];
+  return [''];
+}
+
 /** The categories of the ψ table, in the engine's order. */
 export const PSI_CATEGORIES = ['A', 'A-stairs', 'A-balcony', 'B', 'C1', 'C2', 'C3', 'C4', 'C5', 'D1', 'D2', 'E1', 'F', 'G', 'H', 'snow', 'wind'] as const;
 
-/** The ultimate group holds the ULS, accidental and seismic combinations; the serviceability group the SLS ones. */
+/** The ultimate group holds the ULS, accidental and seismic combinations, the equilibrium group the EQU ones, the serviceability group the SLS ones. */
 export const isUltimate = (k: CombinationKind): boolean => k === 'uls' || k === 'accidental' || k === 'seismic';
-export function groupCombinations(list: CombinationDto[]): { ultimate: CombinationDto[]; serviceability: CombinationDto[] } {
-  return { ultimate: list.filter((c) => isUltimate(c.kind)), serviceability: list.filter((c) => !isUltimate(c.kind)) };
+export function groupCombinations(list: CombinationDto[]): { ultimate: CombinationDto[]; equilibrium: CombinationDto[]; serviceability: CombinationDto[] } {
+  return {
+    ultimate: list.filter((c) => isUltimate(c.kind)), equilibrium: list.filter((c) => c.kind === 'equ'),
+    serviceability: list.filter((c) => !isUltimate(c.kind) && c.kind !== 'equ'),
+  };
 }
 
 /** The factors typed for a combination (one text per case id): empty and zero fields left out; undefined when one does not read. */
@@ -90,8 +112,8 @@ export function factorsPayload(texts: Record<string, string>): { caseId: string;
   return out;
 }
 
-/** The texts of a combination's factors, for editing: one per case id. */
-export const factorTexts = (factors: { caseId: string; factor: number }[]): Record<string, string> => Object.fromEntries(factors.map((f) => [f.caseId, formatFactor(f.factor)]));
+/** The texts of a combination's factors, for editing: one per case id, to the engine's four decimals, so a save keeps a factor it did not change. */
+export const factorTexts = (factors: { caseId: string; factor: number }[]): Record<string, string> => Object.fromEntries(factors.map((f) => [f.caseId, String(Math.round(f.factor * 10000) / 10000)]));
 
 /** A factor typed within [min, max]: null when empty (back to the set's value), undefined when it does not read or is out of range. */
 export function boundedOrNull(text: string, min: number, max: number): number | null | undefined {
@@ -132,9 +154,28 @@ export const combinationName = (c: CombinationDto): string => c.name || c.formul
 /** The arguments of the three load commands, `caseId` left out when none is chosen (the engine then takes Q-A). */
 export interface Pt { x: number; y: number }
 const withCase = (caseId: string | null) => (caseId ? { caseId } : {});
-export const areaLoadArgs = (storeyId: string, points: Pt[], value: number, caseId: string | null) => ({ storeyId, points: points.map((p) => [p.x, p.y]), value, ...withCase(caseId) });
-export const lineLoadArgs = (storeyId: string, a: Pt, b: Pt, value: number, caseId: string | null) => ({ storeyId, a: [a.x, a.y], b: [b.x, b.y], value, ...withCase(caseId) });
-export const pointLoadArgs = (storeyId: string, at: Pt, value: number, caseId: string | null) => ({ storeyId, at: [at.x, at.y], value, ...withCase(caseId) });
+export const areaLoadArgs = (storeyId: string, points: Pt[], value: number, caseId: string | null, zone?: string | null) =>
+  ({ storeyId, points: points.map((p) => [p.x, p.y]), value, ...withCase(caseId), ...(zone ? { zone } : {}) });
+export const lineLoadArgs = (storeyId: string, a: Pt, b: Pt, value: number, caseId: string | null, zone?: string | null) =>
+  ({ storeyId, a: [a.x, a.y], b: [b.x, b.y], value, ...withCase(caseId), ...(zone ? { zone } : {}) });
+export const pointLoadArgs = (storeyId: string, at: Pt, value: number, caseId: string | null, zone?: string | null, also?: Pt[]) =>
+  ({
+    storeyId, at: [at.x, at.y], value, ...withCase(caseId), ...(zone ? { zone } : {}),
+    // A moving load: tried where it is clicked and at each offset from there.
+    ...(also && also.length > 0 ? { moving: true, positions: [[at.x, at.y], ...also.map((o) => [at.x + o.x, at.y + o.y])] } : {}),
+  });
+
+/** A moving load's other positions typed as offsets from the clicked point (m): "dx, dy; dx, dy". [] when empty, null when one does not read. */
+export function parseOffsets(text: string): Pt[] | null {
+  const parts = text.split(';').map((p) => p.trim()).filter(Boolean);
+  const o: Pt[] = [];
+  for (const p of parts) {
+    const xy = p.split(/[,\s]+/).filter(Boolean).map(Number);
+    if (xy.length !== 2 || !xy.every(Number.isFinite)) return null;
+    o.push({ x: xy[0], y: xy[1] });
+  }
+  return o;
+}
 
 /** The psi factors typed (three fields): null when all are empty (the table's default), undefined when one does not read. */
 export function psiFrom(t0: string, t1: string, t2: string): Psi | null | undefined {

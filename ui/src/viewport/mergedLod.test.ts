@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { LodCamera } from './lod';
-import { batchPixels, batchShown, EDGE_PX, FACE_PX, HYSTERESIS, MergedLod, poseMoved, sizeClassOf, type CameraPose, type LodBatch, type LodOptions } from './mergedLod';
+import { batchPixels, batchShown, EDGE_PX, glows, FACE_PX, HYSTERESIS, MergedLod, poseMoved, sizeClassOf, type CameraPose, type LodBatch, type LodOptions } from './mergedLod';
 
 const ON: LodOptions = { quality: 'balanced', edges: true, faces: true, protectFaces: false };
 const persp = (z: number): LodCamera => ({ kind: 'perspective', eye: [0, 0, z], fovDeg: 60, heightPx: 1000 });
@@ -37,6 +37,17 @@ describe('a batch on screen', () => {
     expect(batchShown(true, FACE_PX[0] + 0.5, { lines: false, sizeClass: 0 }, ON)).toBe(true);
     expect(batchShown(true, FACE_PX[0] - 0.5, { lines: false, sizeClass: 0 }, ON)).toBe(false);
     expect(batchShown(true, 3, { lines: false, sizeClass: 1 }, ON)).toBe(true);
+  });
+
+  it('never leaves out a glowing material’s faces, however small (decision 4498)', () => {
+    // A string of bulbs far away is a line of lights: its batch stays, its lines still thin.
+    expect(batchShown(true, 0.5, { lines: false, sizeClass: 0, glows: true }, ON)).toBe(true);
+    expect(batchShown(true, 0.5, { lines: false, sizeClass: 0, glows: false }, ON)).toBe(false);
+    expect(batchShown(true, 0.5, { lines: true, sizeClass: 0, glows: true }, ON)).toBe(false);
+    expect(glows({ emissive: { r: 1, g: 0.6, b: 0.2 }, emissiveIntensity: 0.01 })).toBe(true);
+    expect(glows({ emissive: { r: 0, g: 0, b: 0 }, emissiveIntensity: 1 })).toBe(false);
+    expect(glows({ emissive: { r: 1, g: 1, b: 1 }, emissiveIntensity: 0 })).toBe(false);
+    expect(glows(null)).toBe(false);
   });
 
   it('comes back only above the limit with its margin (no flicker)', () => {
@@ -109,5 +120,24 @@ describe('MergedLod', () => {
     lod.invalidate();
     lod.update(persp(300), p, [], ON);
     expect(lod.isShown('win')).toBe(true); // unknown: drawn
+  });
+
+  it('after the Fast step of a move, the still frame decides afresh: what the move left out comes back (decision 3552)', () => {
+    // A distance where the window's edges are above the Balanced limit but under its margin, and under the Fast limit.
+    const limit = EDGE_PX[window.sizeClass];
+    let z = 10;
+    while (batchPixels(persp(z), window) >= limit * 1.1) z *= 1.02;
+    const cam = persp(z), p = pose({ eye: [0, 0, z], reach: z });
+    expect(batchPixels(cam, window)).toBeGreaterThanOrEqual(limit);
+    expect(batchPixels(cam, window)).toBeLessThan(limit * HYSTERESIS);
+    const lod = new MergedLod();
+    lod.update(cam, p, [window], ON);
+    expect(lod.isShown('win')).toBe(true);
+    // Moving at the Fast step: left out.
+    lod.update(cam, p, [window], { ...ON, quality: 'fast' });
+    expect(lod.isShown('win')).toBe(false);
+    // Still again: the picture before the move, not the margin's (which would keep it out).
+    expect(lod.update(cam, p, [window], ON)).toBe(true);
+    expect(lod.isShown('win')).toBe(true);
   });
 });

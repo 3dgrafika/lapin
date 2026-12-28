@@ -88,6 +88,22 @@ describe('an existing body\'s form', () => {
     expect(updateBodyArgs('p', body, form({ depth: '' }), mm)).toHaveProperty('problem');
   });
 
+  it('keeps an axis or loft profiles written in the definition untouched', () => {
+    const axis = { at: [0, 0], dir: [0, 'H'] };
+    const revolve = { name: 'Turn', op: 'revolve' as const, mode: 'new' as const, angle: 360, axis };
+    const rf = formFromBody(revolve, 's1', m);
+    expect(rf.axis).toBe('');
+    expect(updateBodyArgs('p', revolve, rf, mm)).toBeNull();
+    expect(updateBodyArgs('p', revolve, { ...rf, axis: 'u' }, mm)).toEqual({ args: { partId: 'p', name: 'Turn', axis: 'u' } });
+    const inline = { points: [[0, 0], [1, 0], [1, 1]], offset: [0, 0, 1] };
+    const loft = { name: 'Loft', op: 'loft' as const, mode: 'new' as const, profiles: ['s2', inline, 's3'] };
+    const lf = formFromBody(loft, 's1', m);
+    expect(lf.profiles).toEqual(['s2', 's3']);
+    expect(updateBodyArgs('p', loft, lf, mm)).toBeNull();
+    expect(updateBodyArgs('p', loft, { ...lf, profiles: ['s2'] }, mm)).toEqual({ args: { partId: 'p', name: 'Loft', profiles: ['s2', inline] } });
+    expect(updateBodyArgs('p', { ...loft, profiles: [inline] }, { ...formFromBody({ ...loft, profiles: [inline] }, 's1', m) }, mm)).toBeNull();
+  });
+
   it('reads an angle as degrees or a formula', () => {
     expect(angleInput('90')).toBe(90);
     expect(angleInput('45,5°')).toBe(45.5);
@@ -286,6 +302,17 @@ describe('the special shapes of a body', () => {
     expect(bodyProblem(form('extrude', { depth: '1', taper: 'x' }), sketches, mm)).toMatch(/degrees/);
   });
 
+  it('sends an extrusion\'s size at the end, twist centre and steps (decisions 4348-4350), and reads them back', () => {
+    const r = addBodyArgs('p', form('extrude', { depth: '1', twist: '360', scaleEnd: '0,5', aboutU: '0', aboutV: '=W/2', twistSteps: '72' }), sketches, mm);
+    expect(r).toMatchObject({ args: { twist: 360, scaleEnd: 0.5, twistAbout: [0, 'W/2'], twistSteps: 72 } });
+    const plain = addBodyArgs('p', form('extrude', { depth: '1', twist: '90' }), sketches, mm);
+    expect('args' in plain && ['scaleEnd', 'twistAbout', 'twistSteps'].some((k) => k in plain.args)).toBe(false);
+    expect(bodyProblem(form('extrude', { depth: '1', aboutU: '100' }), sketches, mm)).toMatch(/u and v/);
+    expect(moreHolds(form('extrude', { aboutU: '0', aboutV: '0' }))).toBe(true);
+    const f = formFromBody({ name: 'Ramp', op: 'extrude', depth: 1, twist: 90, twistAbout: [0, 'W/2'], twistSteps: 12 }, 's1', m);
+    expect(f).toMatchObject({ aboutU: '0 mm', aboutV: '=W/2', twistSteps: '12' });
+  });
+
   it('sweeps through points in space, values or formulas, corners rounded or one smooth curve', () => {
     const points = [['0', '0', '0'], ['0', '0', '=H'], ['=W', '0', '=H']];
     expect(addBodyArgs('p', form('sweep', { pathKind: 'points', points, radius: '100' }), sketches, mm)).toMatchObject({
@@ -314,6 +341,25 @@ describe('the special shapes of a body', () => {
     expect(addBodyArgs('p', form('loft', { profiles: ['s2', 's3'], smooth: true }), sketches, mm)).toMatchObject({ args: { smooth: true } });
     const straight = addBodyArgs('p', form('loft', { profiles: ['s2'] }), sketches, mm);
     expect('args' in straight && 'smooth' in straight.args).toBe(false);
+    expect('args' in straight && 'match' in straight.args).toBe(false);
+  });
+
+  it('lofts corner to corner, by length or as the profiles allow', () => {
+    expect(addBodyArgs('p', form('loft', { profiles: ['s2'], match: 'index' }), sketches, mm)).toMatchObject({ args: { match: 'index' } });
+    expect(addBodyArgs('p', form('loft', { profiles: ['s2'], match: 'length' }), sketches, mm)).toMatchObject({ args: { match: 'length' } });
+    const auto = addBodyArgs('p', form('loft', { profiles: ['s2'], match: 'auto' }), sketches, mm);
+    expect('args' in auto && 'match' in auto.args).toBe(false);
+    const body = { name: 'L', op: 'loft' as const, profiles: ['s2'], match: 'index' as const };
+    const f = formFromBody(body, 's1', m);
+    expect(f.match).toBe('index');
+    expect(updateBodyArgs('p', body, f, mm)).toBeNull();
+    expect(updateBodyArgs('p', body, { ...f, match: 'auto' }, mm)).toMatchObject({ args: { match: null } });
+    expect(updateBodyArgs('p', body, { ...f, match: 'length' }, mm)).toMatchObject({ args: { match: 'length' } });
+    // An older project's loft, written by length when it opened (decision 4354), stays so.
+    const old = { name: 'L', op: 'loft' as const, profiles: ['s2'], match: 'length' as const };
+    expect(formFromBody(old, 's1', m).match).toBe('length');
+    expect(updateBodyArgs('p', old, formFromBody(old, 's1', m), mm)).toBeNull();
+    expect(formFromBody({ name: 'L', op: 'loft' as const, profiles: ['s2'] }, 's1', m).match).toBe('auto');
   });
 
   it('opens "More" by itself when a body has any of it', () => {

@@ -2,7 +2,7 @@
  * What a right-click offers for the dimension strings selected (forum topic 74): split each into single dimensions, join
  * several that go on from one another, and align several on one dimension line. Split and join are the engine's commands;
  * aligning moves each parallel string's line (`moveDimension`) onto the first one's, as one undo step. An angle held on two
- * elements locks or unlocks (decision 739).
+ * elements locks or unlocks (decision 739). Strings are grouped, taken out of their group, or their group selected (forum topic 415).
  */
 
 import type { NodeDto } from '../../engine/protocol';
@@ -12,6 +12,7 @@ import type { MenuItem } from '../../shell/ContextMenu';
 import { pt } from '../../viewport/gripKit';
 import { runSteps } from '../../viewport/grips';
 import type { GripStep } from '../../platform/module';
+import { hasModule } from '../../platform/brand';
 
 /** A linear or aligned dimension string (not an angle, a radius…). */
 export const isDimensionString = (n: NodeDto | undefined): n is NodeDto => n?.props.predefinedType === 'DIMENSION' && !n.props.dimKind;
@@ -64,6 +65,57 @@ export function angleLockItems(selected: string[], nodes: Map<string, NodeDto>):
   return [{ label: locked ? 'Unlock the angle' : 'Lock the angle', checked: locked, onSelect: () => void execute(...lockCommand(n.id, !locked)) }];
 }
 
+/** A string's group (forum topic 415, D3): the strings sharing its `dimGroup`. */
+export const groupOf = (n: NodeDto | undefined): string | null => (typeof n?.props.dimGroup === 'string' ? n.props.dimGroup : null);
+
+/**
+ * Group selected dimensions, Take out of group, Select the group (forum topic 415, D3): those that apply to the strings
+ * selected. Grouping takes two strings or more; one in a group is taken out, or its group selected whole.
+ */
+export function groupItems(dims: NodeDto[], nodes: Map<string, NodeDto>): MenuItem[] {
+  const items: MenuItem[] = [];
+  const groups = [...new Set(dims.map(groupOf).filter((g): g is string => !!g))];
+  if (dims.length > 1 && !(groups.length === 1 && dims.every((d) => groupOf(d) === groups[0]))) {
+    items.push({ label: 'Group selected dimensions', onSelect: () => void execute('drafting.groupDimensions', { ids: dims.map((d) => d.id) }) });
+  }
+  const grouped = dims.filter((d) => groupOf(d));
+  if (grouped.length) {
+    items.push({ label: 'Take out of group', onSelect: () => void execute('drafting.ungroupDimensions', { ids: grouped.map((d) => d.id) }) });
+    if (groups.length === 1) {
+      const members = [...nodes.values()].filter((n) => isDimensionString(n) && groupOf(n) === groups[0] && n.props.viewId === grouped[0].props.viewId).map((n) => n.id);
+      if (members.length > dims.length) items.push({ label: 'Select the group', onSelect: () => useUi.setState({ selected: members, selection: members[members.length - 1] }) });
+    }
+  }
+  return items;
+}
+
+/**
+ * EQ (in-app report #321, Revit's equality): for one string of three points or more, its middle elements spaced equally and each
+ * segment written "EQ" (drafting.setDimensionEq, one undo step); checked, it turns the values back on, nothing moving.
+ */
+export function eqItems(dims: NodeDto[], studio = hasModule('studio')): MenuItem[] {
+  const d = dims.length === 1 ? dims[0] : undefined;
+  if (!d || !Array.isArray(d.props.pts) || d.props.pts.length < 3 || d.editable === false) return [];
+  const on = d.props.eq === true;
+  // On a sketch's points (every point on a drafted line's or polyline's), EQ is kept by the sketch's solver (decision 3804).
+  const kept = studio && holdsOnDrafts(d);
+  return [{ label: on ? 'EQ: show the values' : 'EQ: space equally', checked: on, onSelect: () => void execute(kept ? 'studio.dimensionEq' : 'drafting.setDimensionEq', { id: d.id, on: !on }) }];
+}
+
+/** Whether each point of a string holds on a drafted line's or polyline's point: a sketch's dimension (decision 3804). */
+export function holdsOnDrafts(n: NodeDto): boolean {
+  const pts = Array.isArray(n.props.pts) ? n.props.pts : [];
+  const refs = Array.isArray(n.props.refs) ? n.props.refs as ({ kind?: string } | null)[] : [];
+  return pts.length >= 2 && refs.length === pts.length && refs.every((r) => r?.kind === 'vertex');
+}
+
+/** Make driving (decision 3804): one dimension of two points on drafted points becomes the sketch's driving dimension. */
+export function drivingItems(dims: NodeDto[], studio = hasModule('studio')): MenuItem[] {
+  const d = dims.length === 1 ? dims[0] : undefined;
+  if (!studio || !d || d.editable === false || !holdsOnDrafts(d) || (d.props.pts as unknown[]).length !== 2) return [];
+  return [{ label: 'Make driving', onSelect: () => void execute('studio.makeDriving', { id: d.id }).then((r) => { if (r !== undefined && !useSession.getState().error) notify('Driving dimension: double-click its value to change it; Make driven turns it back into a measuring one.'); }) }];
+}
+
 /** Split into single dimensions, Join selected dimensions, Align selected dimensions: those that apply to the selection. */
 export function dimensionItems(): MenuItem[] {
   const { selected } = useUi.getState();
@@ -97,5 +149,8 @@ export function dimensionItems(): MenuItem[] {
       },
     });
   }
+  items.push(...drivingItems(dims));
+  items.push(...eqItems(dims));
+  items.push(...groupItems(dims, nodes));
   return items;
 }

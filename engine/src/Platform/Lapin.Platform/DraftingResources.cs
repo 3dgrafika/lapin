@@ -261,7 +261,14 @@ public static class DraftingResources
     static bool InUse(IModelView m, string id) =>
         m.Entities.Any(e => e.Id != id && e.Attrs.ToJsonString().Contains($"\"{id}\"", StringComparison.Ordinal)) || m.RelationsOf(id).Any()
         // A material named by its name (a door's frame, a sill, a curtain wall's glass) is in use too.
-        || m.Get(id) is { } mat && m.Entities.Any(e => e.Id != id && e.Attrs.ToJsonString().Contains(mat.Name, StringComparison.OrdinalIgnoreCase) && Names(e.Attrs, false, mat.Name));
+        || m.Get(id) is { } mat && m.Entities.Any(e => e.Id != id && NamesMaterial(e.Attrs, mat.Name));
+
+    /// <summary>
+    /// Whether an entity's attributes name a material by <paramref name="name"/> under a material key: a door type's frame, a window's
+    /// glass, a curtain wall's panel. It walks the decoded values: the attributes' JSON text escapes a name such as Béton, so
+    /// searching it for the name would miss it.
+    /// </summary>
+    public static bool NamesMaterial(JsonObject attrs, string name) => Names(attrs, false, name);
 
     /// <summary>Whether a JSON tree names a material by <paramref name="name"/> under a material key.</summary>
     static bool Names(JsonNode node, bool named, string name) => node switch
@@ -289,6 +296,25 @@ public static class DraftingResources
         }
     }
 
+    /// <summary>
+    /// What <c>material.create</c> makes of <paramref name="args"/> for the material <paramref name="kept"/>, which a notebook's re-run
+    /// keeps (a kept type names it): a new material of the name, with the kept one's id. Nothing an earlier run gave it stays unless
+    /// the call gives it again, and an image only its maps used goes with them when <paramref name="mayDrop"/> lets it (one the cells
+    /// made, not one the project had apart from them, which the material's deletion would have left too).
+    /// </summary>
+    public static Entity Remake(ICommandContext ctx, Entity kept, string name, JsonObject args, Func<string, bool> mayDrop)
+    {
+        var fresh = Materials.Fresh(kept.Id, name, (string?)args["color"]);
+        var rest = (JsonObject)args.DeepClone();
+        rest.Remove("name");
+        var made = rest.Count > 0 ? Updated(ctx, fresh, rest) : fresh;
+        ctx.Replace(made);
+        foreach (var key in Images.MaterialKeys)
+            if (kept.Str(key) is { } had && mayDrop(had) && !Images.MaterialKeys.Any(k => made.Str(k) == had)) Images.DropIfUnused(ctx, had, kept.Id);
+        if (MaterialGraphics.JoinsOf(kept) != MaterialGraphics.JoinsOf(made)) Rejoin(ctx, made.Id, MaterialGraphics.JoinsOf(made));
+        return made;
+    }
+
     /// <summary>The material's attribute saying which way the grain runs in its own image (decision 2881).</summary>
     public const string ImageGrainKey = "imageGrain";
 
@@ -307,6 +333,12 @@ public static class DraftingResources
                 case "vertical": attrs[ImageGrainKey] = "vertical"; break;
                 default: throw new CommandException("The grain in a material's image runs horizontal or vertical.");
             }
+        // How its texture is laid on (GitHub #265, decision 3935): flat, cylinder or sphere; "box" or null back to the box, which stores nothing.
+        if (a.ContainsKey(TextureMaps.ProjectionKey))
+        {
+            var p = a[TextureMaps.ProjectionKey] == null ? "box" : TextureMaps.CheckProjection((string?)a[TextureMaps.ProjectionKey]);
+            if (p == "box") attrs.Remove(TextureMaps.ProjectionKey); else attrs[TextureMaps.ProjectionKey] = p;
+        }
         if (a.ContainsKey("category")) { if ((string?)a["category"] is { Length: > 0 } cat) attrs["category"] = cat; else attrs.Remove("category"); }
         // What it draws as by the project's standard, whatever its name's language (DrawsAs): a kind, or null back to its name.
         if (a.ContainsKey(DrawsAs.Key))
@@ -420,7 +452,7 @@ public static class DraftingResources
         }
         // At the sample's scale, the material's step for it (decision 680).
         var look = MaterialGraphics.Resolve(mat, kind, paperSurfaces: MaterialHatchUpgrade.PaperSurfaces(q.Model), scale: scale, standard: MaterialStandards.Of(q.Model),
-            alignDefault: MaterialHatchUpgrade.AlignDefault(q.Model));
+            alignDefault: MaterialHatchUpgrade.AlignDefault(q.Model), textureColour: Materials.FillTextureColour(q.Model, mat));
         var book = Book(q.Model);
         var project = Spatial.Project(q.Model);
         var options = new Lapin.Drawing.Views.Pens.Options(scale, Patterns: Patterns(q.Model), Table: LineStyles.ReadTable(project?.Attrs["penTable"]), LineTypes: book.LineTypes,
@@ -591,7 +623,7 @@ public static class DraftingResources
         });
 
         // A material's maps in one step (docs/plan-render.md, S1): {id | ids, set?, size?: [w, h] m, maps: {color?, normal?, bump?,
-        // roughness?, ao?: {name, mime, data}}, and any look field (roughness, metalness, normalStrength, aoStrength…)}. The maps
+        // roughness?, ao?: {name, mime, data, average?}}, and any look field (roughness, metalness, normalStrength, aoStrength…)}. The maps
         // given become the project's images (one with the same bytes already there is shared), the five map attributes are replaced
         // all together (a map not given is taken off), the set named or taken off. maps {} with no set: the material's maps all go.
         r.Command("material.textures", "Change material textures", (ctx, a) =>
@@ -610,11 +642,21 @@ public static class DraftingResources
                 var mime = (string?)file["mime"];
                 var data = Images.Checked(mime, (string?)file["data"]);
                 var image = Images.Same(ctx.Model, mime!, data);
+                // Its average colour (GitHub issue #236), when the interface worked it out: a shared image without one takes it.
+                var average = Images.CheckedAverage(file["average"]);
                 if (image == null)
                 {
                     var name = ((string?)file["name"])?.Trim() is { Length: > 0 } n ? n : map;
-                    image = new Entity(ctx.NewId(), Images.Class, name, new JsonObject { ["mime"] = mime, ["data"] = data });
+                    var attrs = new JsonObject { ["mime"] = mime, ["data"] = data };
+                    if (average != null) attrs[Images.AverageKey] = average;
+                    image = new Entity(ctx.NewId(), Images.Class, name, attrs);
                     ctx.Add(image);
+                }
+                else if (average != null && Images.AverageOf(image) == null)
+                {
+                    var attrs = image.CloneAttrs();
+                    attrs[Images.AverageKey] = average;
+                    ctx.Replace(image.With(attrs: attrs));
                 }
                 args[key] = image.Id;
             }
@@ -696,7 +738,7 @@ public static class DraftingResources
             o["look"] = MaterialLook.Of(mat).ToJson(mat);
             foreach (var kind in MaterialGraphics.Kinds)
             {
-                var k = MaterialGraphics.Resolve(mat, kind, paperSurfaces: paper, standard: standard, alignDefault: align).ToJson();
+                var k = MaterialGraphics.Resolve(mat, kind, paperSurfaces: paper, standard: standard, alignDefault: align, textureColour: Materials.FillTextureColour(q.Model, mat)).ToJson();
                 // Its steps by scale (decision 680), as saved on the kind (a plan's own; a plan takes the section's too).
                 if (mat.Attrs[kind]?["byScale"] is JsonArray steps) k["byScale"] = steps.DeepClone();
                 o[kind] = k;
@@ -958,7 +1000,7 @@ public static class DraftingResources
             return null;
         });
 
-        // The project's options: the unit the interface shows lengths in (mm, cm, m, ft-in, in), the step areas are shown to (areaRounding), how lines end on screen and paper (round, square), whether dimensions drop their trailing zeros (suppressZeros), whether values that do not fit are moved clear of their neighbours (dimAutoText) and past how many paper mm they take a leader (dimTextLeader), the decimals and trailing zeros levels are written with (levelDecimals 0–4, levelZeros project, keep or suppress), the section and elevation markers' sizes (sectionMarkSize, sectionMarkText, elevationMarkSize, elevationMarkText; markSize and markText both), how dates are written (dateFormat), the smallest scale floors' slope marks are drawn at (floorSlopeMarks, its denominator; 50), the language the engine's own words on drawings are in (drawingLang), how a material's key is written from its number (materialKeyFormat, F{n}), whether a door's clear height takes its threshold off (clearHeightLessThreshold; true or null: yes), the mark spot levels are drawn with on a finish and on the structure (spotMarkFinish, spotMarkStructure: open, filled, half or a symbol's id; null: open), the units areas and volumes are shown in (areaUnit m2 or ft2, volumeUnit m3, ft3 or yd3; null: from the length unit).
+        // The project's options: the unit the interface shows lengths in (mm, cm, m, ft-in, in), the step areas are shown to (areaRounding), how lines end on screen and paper (round, square), whether dimensions drop their trailing zeros (suppressZeros), whether values that do not fit are moved clear of their neighbours (dimAutoText) and past how many paper mm they take a leader (dimTextLeader), the decimals and trailing zeros levels are written with (levelDecimals 0–4, levelZeros project, keep or suppress), the section and elevation markers' sizes (sectionMarkSize, sectionMarkText, elevationMarkSize, elevationMarkText; markSize and markText both), how dates are written (dateFormat), the smallest scale floors' slope marks are drawn at (floorSlopeMarks, its denominator; 50), how roofs' pitches are written (slopeNotation: deg, percent, ratio 1:n, in12 n:12, deg-percent; null: degrees), the unit they are typed in (slopeInput: deg or percent; null: degrees), the language the engine's own words on drawings are in (drawingLang), how a material's key is written from its number (materialKeyFormat, F{n}), whether a door's clear height takes its threshold off (clearHeightLessThreshold; true or null: yes), the mark spot levels are drawn with on a finish and on the structure (spotMarkFinish, spotMarkStructure: open, filled, half or a symbol's id; null: open), the units areas and volumes are shown in (areaUnit m2 or ft2, volumeUnit m3, ft3 or yd3; null: from the length unit).
         r.Command("standards.options", "Change drafting standards", (ctx, a) =>
         {
             var raw = Standards.ToJson(Book(ctx.Model));
@@ -1017,6 +1059,18 @@ public static class DraftingResources
                 if (a["floorSlopeMarks"] is null) raw.Remove("floorSlopeMarks");
                 else raw["floorSlopeMarks"] = Standards.FloorSlopeMarksOf(a["floorSlopeMarks"]) ?? throw new CommandException("Floors' slope marks are drawn down to a scale of 1:1 to 1:100000 (its denominator).");
             }
+            // How roofs' pitches are written (decision 3867): deg, percent, ratio, in12, deg-percent; null or deg: degrees, as before.
+            if (a.ContainsKey("slopeNotation"))
+            {
+                if (a["slopeNotation"] is null || (string?)a["slopeNotation"] == SlopeNotation.Degrees) raw.Remove("slopeNotation");
+                else raw["slopeNotation"] = SlopeNotation.Of((string?)a["slopeNotation"]) ?? throw new CommandException($"A roof's pitch is written as {string.Join(", ", SlopeNotation.Choices)}.");
+            }
+            // The unit roofs' pitches are typed in (forum topic 646): percent; null or deg: degrees, as before. The roofs keep degrees.
+            if (a.ContainsKey("slopeInput"))
+            {
+                if (a["slopeInput"] is null || (string?)a["slopeInput"] == SlopeNotation.Degrees) raw.Remove("slopeInput");
+                else raw["slopeInput"] = SlopeNotation.InputOf((string?)a["slopeInput"]) ?? throw new CommandException($"A roof's pitch is typed in {string.Join(" or ", SlopeNotation.InputChoices)}.");
+            }
             // The language the engine's own words on drawings are in (a channel's IL, a low point); null: English.
             if (a.ContainsKey("drawingLang"))
             {
@@ -1046,6 +1100,21 @@ public static class DraftingResources
                 else if (a["clearHeightLessThreshold"] is JsonValue cv && cv.TryGetValue<bool>(out var less)) { if (less) raw.Remove("clearHeightLessThreshold"); else raw["clearHeightLessThreshold"] = false; }
                 else throw new CommandException("A door's clear height takes its threshold off or not (true or false).");
             }
+            // How sections are marked in plans by default (forum topic 565): their heads (both, start, end, none), their cut line
+            // (whole, ends, none) and its ends' length (paper mm); null: both heads, the whole line, 10 mm, as before.
+            foreach (var (key, choices, what) in new[] { ("sectionHeads", Standards.SectionHeadChoices, "A section's heads are at both ends, the start, the end or none"), ("sectionLine", Standards.SectionLineChoices, "A section's cut line is drawn whole, as its ends or not at all") })
+            {
+                if (!a.ContainsKey(key)) continue;
+                if (a[key] is null) raw.Remove(key);
+                else raw[key] = Standards.OneOfOrNull(a[key], choices) ?? throw new CommandException($"{what} ({string.Join(", ", choices)}).");
+            }
+            if (a.ContainsKey("sectionLineEnds"))
+            {
+                if (a["sectionLineEnds"] is null) raw.Remove("sectionLineEnds");
+                else raw["sectionLineEnds"] = Standards.MarkValue(a["sectionLineEnds"], Standards.MinSectionLineEnds, Standards.MaxSectionLineEnds) ?? throw new CommandException($"A section's cut line ends are {Standards.MinSectionLineEnds}–{Standards.MaxSectionLineEnds} mm on paper.");
+            }
+            if ((string?)(raw["sectionHeads"] as JsonValue) == "none" && (string?)(raw["sectionLine"] as JsonValue) == "none")
+                throw new CommandException("With no head and no line a section is not marked at all: choose Marker shown in none on the sections instead.");
             // The section and elevation markers' symbol size and text height (paper mm, decision 455); null: the defaults.
             void Mark(string key, double min, double max, string what)
             {

@@ -24,7 +24,15 @@ Cu un proiect deschis, apasă **Înapoi la** *(numele lui)*, primul buton, sau <
 
 ![Ecranul de start](shots/start-screen.webp)
 
+**Rolul tău și ce ești obișnuit să folosești.** Cărțile de rol (**Arhitect**, **Inginer structurist**, **Drumuri și teren**, **Inginer instalații**, **Desen 2D**, **Toate disciplinele**) aleg tab-urile panglicii. Un al doilea rând sub ele, **Obișnuit cu**, ia programul din care vii: **Revit**, **Archicad**, **AutoCAD**, **SketchUp**, **Vectorworks** sau **niciunul**. Un clic setează stilul mouse-ului, setul de scurtături (și dacă literele tastate pornesc o unealtă) cum le are acel program, iar **Comenzi…** (<kbd>Ctrl</kbd> <kbd>K</kbd>) găsește apoi întâi după cuvântul acelui program (scrii *grid* și îți oferă **Axă**, numind cuvântul Lapin). **niciunul** pune înapoi setările Lapin. Fiecare rămâne schimbabil apoi în **Fișier → Preferințe**; fereastra rămâne în Comfortable. Pentru Arhitect, Inginer structurist, Inginer instalații și Drumuri și teren, cartea pornește și panglica în **Esențiale** ([Vizualizare → Interfață](interface.md#densitatea-panglicii)).
+
 Un proiect nou are deja trei niveluri: **Foundations** (−1,50), **Ground floor** (±0,00) și **First floor** (+3,00). Le poți redenumi. Proiectul se deschide pe planul parterului, gata pentru primul perete.
+
+![Rândul Obișnuit cu sub cărțile de rol](shots/used-to.webp)
+
+**Primii pași.** Într-un proiect nou, gol, planul arată sus o bandă: **Desenează un perete**, **Plasează o ușă**, **Adaugă cote**, **Fă o secțiune**, **Pune vederile pe o planșă**. Fiecare buton armează acea unealtă (literele ei sunt în sfatul de pe buton). Banda apare o singură dată: dispare definitiv la primul perete desenat sau cu **×** (**Ascunde aceste sugestii**) și nu mai revine în alte proiecte.
+
+![Primii pași peste un plan gol](shots/first-steps.webp)
 
 ## Fereastra
 
@@ -46,7 +54,7 @@ Vrei mai mult loc pentru desen? **Vedere → Interfață…** alege o fereastră
 - **Zoom.** Rotița mouse-ului sau ciupit pe trackpad. Lapin face zoom unde e cursorul.
 - **Deplasare.** Trage cu butonul din mijloc sau din dreapta, sau cu două degete pe trackpad.
 - **Rotire în 3D.** Trage cu butonul stâng. Cu elemente selectate, vederea se rotește în jurul lor; altfel, în jurul punctului modelului de sub cursor. Ca să muți un element selectat trăgându-l, apasă și ține apăsat o clipă pe el, apoi trage; o tragere simplă rotește mereu vederea.
-- **Arată modelul.** Butonul **Încadrează** sau dublu clic cu butonul din mijloc: vederea încadrează corpul principal al modelului, ca clădirea să o umple chiar dacă ceva stă departe (un punct topografic la kilometri distanță, un text lăsat de un desen importat în originea lui, o linie rătăcită). Ce rămâne afară e numărat într-un mesaj. <kbd>ZE</kbd> încadrează tot, inclusiv acele obiecte îndepărtate. Un plan se deschide încadrat la fel, la fel și vederea 3D.
+- **Arată modelul.** Butonul **Încadrează** sau dublu clic cu butonul din mijloc: vederea încadrează corpul principal al modelului, ca clădirea să o umple chiar dacă ceva stă departe (un punct topografic la kilometri distanță, un text lăsat de un desen importat în originea lui, o linie rătăcită). Ce rămâne afară e numărat într-un mesaj. <kbd>ZE</kbd> încadrează tot, inclusiv acele obiecte îndepărtate. Un plan se deschide încadrat la fel, la fel și vederea 3D. **ZOOM** (<kbd>Z</kbd>) în linia de comandă ia o fereastră cu două colțuri, iar într-un plan, o secțiune, o fațadă sau o vedere de desen are aceleași opțiuni ca în CAD: <kbd>All</kbd> (sau <kbd>E</kbd>) încadrează tot, <kbd>S</kbd> selecția, <kbd>P</kbd> vederea dinainte, <kbd>A</kbd> mărimea de pe hârtie, <kbd>SC</kbd> **Scale** cu un factor (<kbd>2</kbd> e dublul întregului desen, <kbd>0.5X</kbd> jumătate din vederea de acum), <kbd>L</kbd> și <kbd>R</kbd> **Left** și **Right** (colțul din stânga jos sau din dreapta jos al vederii noi, apoi înălțimea ei, un punct sau o valoare, iar Enter păstrează înălțimea de acum), <kbd>D</kbd> **Dynamic** (centrul unei casete arătate la mărimea vederii, apoi mărimea ei dintr-un punct, Enter o păstrează) și <kbd>EN</kbd> **Entity** (dai clic pe o formă desenată sau pe un element: vederea îl încadrează). Left, Right și Dynamic nu merg într-un plan rotit sau pe o planșă, unde comanda spune asta.
 
 ## Unitățile
 
@@ -57,6 +65,8 @@ Lapin lucrează în milimetri dacă nu alegi altceva. Ca să schimbi unitățile
 Toate lungimile urmează setarea: panourile, valorile pe care le scrii când desenezi, linia de comandă și cotele. Modelul în sine e ținut în metri, așa că schimbarea unităților nu-ți schimbă niciodată clădirea. Nivelurile și axele o urmează și ele.
 
 În milimetri, centimetri și metri, lungimile sunt ținute și arătate la o zecime de milimetru: o placă de 12,5 mm rămâne 12.5 mm (1.25 cm), iar valorile întregi se scriu fără zecimale. Picioarele și țolii merg la cea mai apropiată 1/16". Cotele de pe desene se rotunjesc cum spune stilul lor de cotare.
+
+**Cum scrii picioare și țoli.** În picioare și țoli sau în țoli scrii o lungime cum se scrie, cu fracțiile ei: `5'-6 1/2"`, `5' 6-1/2"`, `5'6.5"`, `6 1/2"`, `1/2"` sau `9/16"`, în panouri, în caseta de lângă cursor când desenezi, în linia de comandă și în uneltele 3D. Un număr fără semn e în unitatea proiectului: picioare în picioare și țoli (`5 3/8` înseamnă 5 3/8 picioare), țoli în țoli. Între numărul întreg și fracția lui merge un spațiu sau o liniuță; în linia de comandă, unde Space rulează ce e scris, folosește liniuța (`5-3/8`). O lungime își poate numi și acum unitatea (`5 3/8in`, `240cm`), iar sumele ca `10 1/2+1/2` se adună.
 
 ### Scări, arii și volume în picioare
 

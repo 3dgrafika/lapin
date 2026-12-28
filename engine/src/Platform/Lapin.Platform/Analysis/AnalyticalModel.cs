@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Lapin.Geometry;
 using Lapin.Model;
 
@@ -15,6 +16,10 @@ public sealed class ANode(int index, Vec3 at)
     public string? RestraintKind { get; set; }
     /// <summary>The support that holds it (a footing's footprint or line, a connection's base), for what an analysis reads of it (its springs, docs/plan-fem.md §14.2).</summary>
     public AnalyticalSupport? Support { get; set; }
+    /// <summary>The footing (a pad or strip) it stands in, kept when a connection's support replaces it as <see cref="Support"/>: the footing still carries the node's reaction.</summary>
+    public AnalyticalSupport? Footing { get; set; }
+    /// <summary>The support placed on this node (overrides the physical support's six degrees of freedom; ground springs stay).</summary>
+    public PlacedSupport? Placed { get; set; }
 }
 
 /// <summary>
@@ -27,6 +32,11 @@ public sealed record AFrame(string Id, AnalyticalFrame Source, int Piece, int Pi
     public Vec3 OffI { get; init; }
     public Vec3 OffJ { get; init; }
     public bool Eccentric => OffI.Length > 1e-9 || OffJ.Length > 1e-9;
+    /// <summary>
+    /// The physical member this bar is a piece of, numbered in the model. An element may have several (a framed roof's rafters and
+    /// plates all carry the roof's id), and only the pieces of one member lie end to end; <see cref="Piece"/> counts across the element.
+    /// </summary>
+    public int Member { get; init; }
     /// <summary>What an eccentric end or a tie connects to (a connection's name, or the member it bears on).</summary>
     public string? Connection { get; init; }
 }
@@ -70,6 +80,8 @@ public sealed class AnalyticalModel
     public List<Entity> Storeys { get; } = [];
     /// <summary>The nodes at a column's or wall's foot that nothing holds and nothing else meets: they need a support.</summary>
     public List<ANode> FreeBases { get; } = [];
+    /// <summary>The footings and piles (the supports no connection gives) the model kept, whether or not a node stands in them: a pad away from every column holds nothing and is still a footing.</summary>
+    public List<AnalyticalSupport> GroundSupports { get; } = [];
     /// <summary>Bar ends that meet nothing else.</summary>
     public List<FreeEnd> FreeEnds { get; } = [];
     /// <summary>The members in parts of the model that no support holds (each part's elements' names).</summary>
@@ -82,6 +94,8 @@ public sealed class AnalyticalModel
     public List<AnalyticalLink> Links { get; } = [];
     /// <summary>The roofs framed in bars, with their planes (an analysis lays their area loads on their members plane by plane).</summary>
     public List<AnalyticalRoof> Roofs { get; } = [];
+    /// <summary>The explicit node supports in the model, resolved against the analysed nodes (Node null: detached).</summary>
+    public List<PlacedSupport> PlacedSupports { get; } = [];
 
     sealed class Bar(AnalyticalFrame src)
     {
@@ -95,6 +109,8 @@ public sealed class AnalyticalModel
         public readonly string?[] EndOn = new string?[2];
         /// <summary>Points of the bar's own axis joined to a node off it (an eccentric crossing).</summary>
         public readonly List<(Vec3 At, Vec3 Node, string On)> Attach = [];
+        /// <summary>Points of the bar's own axis where a placed support stands between its nodes: the bar is cut there.</summary>
+        public readonly List<Vec3> Splits = [];
         /// <summary>A known connection fixes it: its joins come from the connections only.</summary>
         public bool Linked;
         public bool Vertical => Pts.Count == 2 && (Pts[1].Xy - Pts[0].Xy).Length < 1e-6 && Math.Abs(Pts[1].Z - Pts[0].Z) > 1e-6;
@@ -822,12 +838,22 @@ public sealed class AnalyticalModel
 
     void Assemble(List<Bar> bars, List<Plate> plates, IReadOnlyList<AnalyticalSupport> supports, IModelView m, AnalyticalOptions options)
     {
-        // Every bar's points (an eccentric end's node instead of its own), every eccentric crossing's node.
+        // A placed support anchored on a bar's axis between its nodes cuts the bar there, as SAP2000, ETABS, Robot and RFEM do: the
+        // bar stays one element (its pieces share its id), so its diagrams, extremes and checks read it whole.
+        foreach (var support in PlacedIn(m, options))
+            foreach (var b in bars)
+            {
+                if (support.HostId != null && b.Src.SourceId != support.HostId) continue;
+                if (AxisPoint(support.At, b.Pts, b.Length) is { } c) b.Splits.Add(c);
+            }
+
+        // Every bar's points (an eccentric end's node instead of its own), every eccentric crossing's node, every cut.
         foreach (var b in bars)
         {
             for (var i = 0; i < b.Pts.Count; i++)
                 Node(i == 0 && b.EndNode[0] is { } e0 ? e0 : i == b.Pts.Count - 1 && b.EndNode[1] is { } e1 ? e1 : b.Pts[i]);
             foreach (var at in b.Attach) Node(at.Node);
+            foreach (var at in b.Splits) Node(at);
         }
 
         // The lines shells are split along: bars' axes, walls' feet and tops, slabs' edges.
@@ -926,6 +952,7 @@ public sealed class AnalyticalModel
 
         // The bars, split at every node on their span and at their eccentric crossings.
         var made = new List<(Bar Bar, ANode I, ANode J, Vec3 OffI, Vec3 OffJ, string? On)>();
+        var memberOf = bars.Select((b, i) => (b, i)).ToDictionary(x => x.b, x => x.i + 1);
         // A crossing's tie to the member it bears on eccentrically (a ring beam over a wall's top): a side element, not a piece.
         var ties = new List<(Bar Bar, ANode Axis, ANode Node, Vec3 OffI, Vec3 OffJ, string? On)>();
         foreach (var b in bars)
@@ -948,6 +975,12 @@ public sealed class AnalyticalModel
                 var ab = q - p;
                 var l2 = Vec3.Dot(ab, ab);
                 var stops = On(p, q).Select(n => (T: Vec3.Dot(n.At - p, ab), N: n, Off: b.Shift, On: (string?)null)).ToList();
+                foreach (var at in b.Splits)
+                {
+                    var t = l2 > 0 ? Vec3.Dot(at - p, ab) / l2 : 0;
+                    if (t <= 1e-9 || t >= 1 - 1e-9 || (p + ab * t - at).Length > Tolerance) continue;
+                    stops.Add((t * l2, Node(at), b.Shift, null));
+                }
                 foreach (var (at, node, on) in b.Attach)
                 {
                     var a = at - b.Shift;
@@ -980,7 +1013,7 @@ public sealed class AnalyticalModel
             // A tie, not a piece: its own ends meet, so the analysis turns it into the rigid link between the axis node and the
             // crossed member's node; piece 0 tells the exporters and the solver that it takes no piece number.
             var frame = new AFrame(id, b.Src, 0, 0, axis, host, Rotation(axis.At + oi, host.At + oj, b.Src.DepthDir), b.OffsetZ)
-            { OffI = oi, OffJ = oj, Connection = oi.Length > 0 || oj.Length > 0 ? on : null };
+            { OffI = oi, OffJ = oj, Connection = oi.Length > 0 || oj.Length > 0 ? on : null, Member = memberOf[b] };
             Frames.Add(frame);
             _barOf[frame] = b;
         }
@@ -1001,7 +1034,7 @@ public sealed class AnalyticalModel
             {
                 var (b, i, j, oi, oj, on) = list[k];
                 var frame = new AFrame(list.Count == 1 ? g.Key : $"{g.Key}#{k + 1}", b.Src, k + 1, list.Count, i, j, Rotation(i.At + oi, j.At + oj, b.Src.DepthDir), b.OffsetZ)
-                { OffI = oi, OffJ = oj, Connection = oi.Length > 0 || oj.Length > 0 ? on : null };
+                { OffI = oi, OffJ = oj, Connection = oi.Length > 0 || oj.Length > 0 ? on : null, Member = memberOf[b] };
                 Frames.Add(frame);
                 _barOf[frame] = b;
                 // The ties of the crossing this piece ends at, right after it: a bar's frames still run from its first end to its
@@ -1013,9 +1046,10 @@ public sealed class AnalyticalModel
         }
 
         ApplySupports(supports, options);
+        ApplyPlacedSupports(m, options);
         AssignStoreys(m);
         NameNodes();
-        FindFree();
+        FindFree(m);
     }
 
     readonly Dictionary<AFrame, Bar> _barOf = [];
@@ -1076,7 +1110,11 @@ public sealed class AnalyticalModel
         // The feet: a column's lower end, a wall's lowest nodes, each with the element it is the foot of.
         var owners = new Dictionary<ANode, HashSet<string>>();
         void Foot(ANode n, string id) { if (!owners.TryGetValue(n, out var set)) owners[n] = set = []; set.Add(id); }
-        foreach (var f in Frames.Where(f => f.Source.Kind == "column" && f.Piece == 1)) Foot(f.I.At.Z <= f.J.At.Z ? f.I : f.J, f.Source.SourceId);
+        // A column's foot is the lowest end over all the pieces of its bar: one drawn from its top down has its first piece above, and a
+        // support on its span cuts it so that the first piece's lower end is no longer the foot.
+        var piecesOfBar = Frames.Where(f => f.Piece > 0).ToLookup(f => f.Member);
+        foreach (var f in Frames.Where(f => f.Source.Kind == "column" && f.Piece == 1))
+            Foot(piecesOfBar[f.Member].SelectMany(x => new[] { x.I, x.J }).MinBy(n => n.At.Z)!, f.Source.SourceId);
         foreach (var g in Shells.Where(s => s.Source.Kind == "wall").GroupBy(s => s.Source.SourceId))
         {
             var z0 = g.Min(s => s.Nodes.Min(n => n.At.Z));
@@ -1084,6 +1122,7 @@ public sealed class AnalyticalModel
         }
         var feet = owners.Keys.ToHashSet();
         var pinned = options.Footings == "pinned";
+        GroundSupports.AddRange(supports.Where(s => s.ForFrame == null));
         foreach (var sup in supports.Where(s => s.ForFrame == null))
         {
             bool Over(Vec2 p) => sup.Region is { Count: >= 3 } region ? DistToPolygon(p, region) <= 0.05
@@ -1095,7 +1134,7 @@ public sealed class AnalyticalModel
             foreach (var g in hits.GroupBy(n => (Math.Round(n.At.X / 0.05), Math.Round(n.At.Y / 0.05))))
             {
                 var low = g.Min(n => n.At.Z);
-                foreach (var n in g.Where(n => n.At.Z <= low + Tolerance && n.Restraints == null)) Hold(n, spec, sup);
+                foreach (var n in g.Where(n => n.At.Z <= low + Tolerance && n.Restraints == null)) { Hold(n, spec, sup); n.Footing = sup; }
             }
         }
         // A connection's support on its member's end overrides the footing's (a tie's side element is no piece of it).
@@ -1121,11 +1160,163 @@ public sealed class AnalyticalModel
         n.RestraintSource = spec.Source;
     }
 
+    /// <summary>The placed supports the options take, in id order.</summary>
+    static List<PlacedSupport> PlacedIn(IModelView m, AnalyticalOptions options) =>
+        options.Takes(AnalyticalKinds.Supports)
+            ? PlacedSupport.All(m).Where(p => options.Keeps(p.Id)).OrderBy(x => x.Id, StringComparer.Ordinal).ToList()
+            : [];
+
+    /// <summary>
+    /// The point of a bar's axis a support's anchor lies on, when the anchor is within <see cref="Tolerance"/> of it and further
+    /// than that from both ends of the bar (an end is a node already); null otherwise.
+    /// </summary>
+    static Vec3? AxisPoint(Vec3 anchor, IReadOnlyList<Vec3> axis, double length)
+    {
+        var (c, d, along) = Closest(anchor, axis);
+        return d <= Tolerance + 1e-9 && along > Tolerance && along < length - Tolerance ? c : null;
+    }
+
+    /// <summary>
+    /// The elements whose bars pass through a point between their nodes, each with the point of its axis nearest it: where a
+    /// placed support may stand though no node is there, the bar being cut at it. <paramref name="host"/> limits it to one element.
+    /// The points are in the model's own coordinates (a beam in a slab's mid-plane is at the slab's height).
+    /// </summary>
+    public List<(string SourceId, string Name, Vec3 At)> BarsAt(Vec3 p, string? host = null)
+    {
+        var found = new List<(string, string, Vec3, double)>();
+        foreach (var bar in _barOf.Values.Distinct().Where(b => host == null || b.Src.SourceId == host))
+            if (AxisPoint(p, bar.Pts, bar.Length) is { } c) found.Add((bar.Src.SourceId, bar.Src.Name, c, (c - p).Length));
+        return [.. found.GroupBy(x => x.Item1).Select(g => g.MinBy(x => x.Item4)).Select(x => (x.Item1, x.Item2, x.Item3))];
+    }
+
+    /// <summary>
+    /// The end node of a bar whose axis passes within <see cref="Tolerance"/> of a point though no node does (the point beside the axis,
+    /// near its end, farther than that from the node itself): where a support placed there stands, as no piece may be that short.
+    /// <paramref name="host"/> limits it to one element.
+    /// </summary>
+    public ANode? EndNodeNear(Vec3 p, string? host = null)
+    {
+        var piecesOf = _barOf.Where(x => x.Key.Piece > 0 && (host == null || x.Key.Source.SourceId == host)).GroupBy(x => x.Value);
+        (ANode Node, double D)? best = null;
+        foreach (var g in piecesOf)
+        {
+            var (_, d, along) = Closest(p, g.Key.Pts);
+            if (d > Tolerance + 1e-9 || (best is { } b && d >= b.D)) continue;
+            var pieces = g.Select(x => x.Key).OrderBy(f => f.Piece).ToList();
+            if (along <= Tolerance) best = (pieces[0].I, d);
+            else if (along >= g.Key.Length - Tolerance) best = (pieces[^1].J, d);
+        }
+        return best?.Node;
+    }
+
+    /// <summary>The bars' axes in the model's coordinates (a polyline each: two points, or the chords of a curved one), with the element, its name and its storey: what a support's pick snaps to between nodes.</summary>
+    public IEnumerable<(string SourceId, string Name, string? StoreyId, IReadOnlyList<Vec3> Axis)> Axes() =>
+        _barOf.Values.Distinct().Select(b => (b.Src.SourceId, b.Src.Name, b.Src.StoreyId, (IReadOnlyList<Vec3>)b.Pts));
+
+    /// <summary>
+    /// The placed node supports: resolved to a retained node within <see cref="Tolerance"/> of the anchor. A support whose host
+    /// is still in scope resolves only to a node of that host, so an export that leaves the host out cannot move its restraint
+    /// onto another node within 1 cm; a host, storey or kind outside the options marks it <see cref="PlacedSupport.OutOfScope"/>.
+    /// A placed support owns the node's six degrees of freedom; the physical support stays on the node for its ground springs,
+    /// named as overridden. Two in-scope supports resolving to one node are both left unapplied and marked
+    /// <see cref="PlacedSupport.Conflict"/>; one in scope that finds no node stays detached. In both cases the analysis refuses
+    /// to run rather than drop or overwrite a support.
+    /// </summary>
+    void ApplyPlacedSupports(IModelView m, AnalyticalOptions options)
+    {
+        bool Touches(ANode n, string host) => Frames.Any(f => (f.I == n || f.J == n) && f.Source.SourceId == host)
+            || Shells.Any(s => s.Nodes.Contains(n) && s.Source.SourceId == host);
+        bool HostOutside(string host) => !options.Keeps(host)
+            || (m.Get(host) is { } hostEntity && !options.On(Spatial.StoreyOf(m, hostEntity.Id)?.Id))
+            || LeftOut.Any(l => l.SourceId == host && (l.Reason == "left out of the export" || l.Reason.EndsWith(" not chosen")));
+        var placed = PlacedIn(m, options);
+        var used = new HashSet<ANode>();
+        foreach (var f in Frames) { used.Add(f.I); used.Add(f.J); }
+        foreach (var s in Shells) used.UnionWith(s.Nodes);
+        var resolved = placed.Select(p =>
+        {
+            if (p.HostId is { } h && HostOutside(h)) return (Support: p, Node: (ANode?)null, OutOfScope: true);
+            var near = Nodes.Where(n => used.Contains(n) && (n.At - p.At).Length <= Tolerance + 1e-9).ToList();
+            var node = p.HostId is { } host
+                ? near.Where(n => Touches(n, host)).OrderBy(n => (n.At - p.At).Length).FirstOrDefault()
+                : near.OrderBy(n => (n.At - p.At).Length).FirstOrDefault();
+            return (Support: p, Node: node, OutOfScope: false);
+        }).ToList();
+        foreach (var item in resolved) item.Support.OutOfScope = item.OutOfScope;
+        foreach (var group in resolved.Where(x => x.Node != null).GroupBy(x => x.Node!))
+        {
+            if (group.Count() > 1)
+            {
+                foreach (var item in group) { item.Support.Node = group.Key; item.Support.Conflict = true; }
+                continue;
+            }
+            var (p, node) = (group.Single().Support, group.Key);
+            p.Node = node;
+            p.Overrides = node.Support?.Name;
+            node.Restraints = p.Spec.Restraints;
+            node.RestraintKind = p.Spec.Kind;
+            node.RestraintSource = $"placed support „{p.Name}”";
+            node.Placed = p;
+            if (p.Spec.Restraints.Any(x => x) || p.Spec.Springs.Any(x => x is > 0)) FreeBases.Remove(node);
+        }
+        foreach (var item in resolved.Where(x => x.OutOfScope || x.Node == null)) { item.Support.Node = null; item.Support.Overrides = null; }
+        PlacedSupports.AddRange(placed);
+    }
+
+    /// <summary>
+    /// Whether a node is effectively held: a held degree of freedom, or a positive spring (the placed support's own, a
+    /// physical support's springs, or ground springs kept under a placed support). A Custom support with six free degrees of
+    /// freedom restrains nothing, so releases, cantilevers and unsupported parts ignore it.
+    /// </summary>
+    public bool Bears(ANode n, IModelView m)
+    {
+        if (n.Restraints is { } r && r.Any(x => x)) return true;
+        if (n.Placed is { } p && p.Spec.Springs.Any(x => x is > 0)) return true;
+        if (n.Support is { } sup)
+        {
+            if (sup.Piles is { Count: > 0 } piles && piles.Any(x => x.Kz > 0)) return true;
+            if (SupportStiffness(m.Get(sup.SourceId)) is { } st)
+            {
+                if (st.Winkler is > 0) return true;
+                // The physical support's own springs give way to the placed support's six degrees of freedom.
+                if (n.Placed == null && st.Springs) return true;
+            }
+        }
+        // A slab on the ground keeps its Winkler bed under a placed support.
+        return OnWinklerSlab(m).Contains(n);
+    }
+
+    HashSet<ANode>? _onWinklerSlab;
+
+    /// <summary>The nodes of the slabs on Winkler's bed, found once (Bears is asked for every node and every bar end: no search of every shell each time).</summary>
+    HashSet<ANode> OnWinklerSlab(IModelView m)
+    {
+        if (_onWinklerSlab != null) return _onWinklerSlab;
+        var bedded = new Dictionary<string, bool>();
+        var set = new HashSet<ANode>();
+        foreach (var s in Shells)
+        {
+            if (s.Source.Kind != "slab") continue;
+            if (!bedded.TryGetValue(s.Source.SourceId, out var on))
+                bedded[s.Source.SourceId] = on = SupportStiffness(m.Get(s.Source.SourceId)) is { Winkler: > 0 };
+            if (on) set.UnionWith(s.Nodes);
+        }
+        return _onWinklerSlab = set;
+    }
+
+    static (double? Winkler, bool Springs)? SupportStiffness(Entity? e)
+    {
+        if (e?.Attrs["analysisSupport"] is not JsonObject o) return null;
+        var winkler = Json.Number(o["winkler"]) is { } k && double.IsFinite(k) && k > 0 ? k : (double?)null;
+        var springs = o["springs"] is JsonArray a && a.Take(6).Any(x => Json.Number(x) is { } v && double.IsFinite(v) && v > 0);
+        return winkler == null && !springs ? null : (winkler, springs);
+    }
+
     /// <summary>
     /// The bar ends nothing else meets, each a cantilever's tip unless a member it is not joined to passes within reach (then
     /// an end Lapin could not connect); and the parts of the model no support holds.
     /// </summary>
-    void FindFree()
+    void FindFree(IModelView m)
     {
         var uses = new Dictionary<ANode, int>();
         foreach (var f in Frames) { uses[f.I] = uses.GetValueOrDefault(f.I) + 1; uses[f.J] = uses.GetValueOrDefault(f.J) + 1; }
@@ -1135,7 +1326,7 @@ public sealed class AnalyticalModel
         foreach (var f in Frames.Where(f => f.Piece > 0))
             foreach (var (n, off) in new[] { (f.I, f.OffI), (f.J, f.OffJ) })
             {
-                if (uses[n] != 1 || n.Restraints != null || FreeBases.Contains(n)) continue;
+                if (uses[n] != 1 || Bears(n, m) || FreeBases.Contains(n)) continue;
                 var bar = _barOf[f];
                 // The nodes of the bar's pieces and of the crossings it is tied to: a member it bears on is joined to it.
                 var mine = piecesOf[bar].SelectMany(x => new[] { x.I, x.J })
@@ -1147,7 +1338,7 @@ public sealed class AnalyticalModel
                 FreeEnds.Add(new FreeEnd(f, n, near == null, near));
             }
         // Parts no support holds: the members and shells joined by their nodes.
-        if (!Nodes.Any(n => n.Restraints != null)) return;
+        if (!Nodes.Any(n => Bears(n, m))) return;
         var parent = Nodes.ToDictionary(n => n, n => n);
         ANode Find(ANode x)
         {
@@ -1157,7 +1348,7 @@ public sealed class AnalyticalModel
         void Union(ANode a, ANode b) { var (ra, rb) = (Find(a), Find(b)); if (ra != rb) parent[ra] = rb; }
         foreach (var f in Frames) Union(f.I, f.J);
         foreach (var s in Shells) for (var i = 1; i < s.Nodes.Count; i++) Union(s.Nodes[0], s.Nodes[i]);
-        var held = Nodes.Where(n => n.Restraints != null).Select(Find).ToHashSet();
+        var held = Nodes.Where(n => Bears(n, m)).Select(Find).ToHashSet();
         var parts = Frames.Select(f => (Root: Find(f.I), Name: f.Source.Name)).Concat(Shells.Select(s => (Root: Find(s.Nodes[0]), Name: s.Source.Name)))
             .Where(x => !held.Contains(x.Root)).GroupBy(x => x.Root);
         foreach (var g in parts) Floating.Add(g.Select(x => x.Name).Distinct().ToList());

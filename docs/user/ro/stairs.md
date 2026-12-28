@@ -15,12 +15,17 @@ Selectează scara ca s-o modifici în panoul de proprietăți:
 - **Diferența de nivel.** Lasă câmpul gol și scara urcă până la etajul de deasupra. Cu o valoare, scara are o diferență de nivel proprie, oricare ar fi etajele. Folosește-o pentru câteva trepte între două cote de pe același etaj.
 - **Fixat.** Contratreptele, înălțimea contratreptei, lățimea treptei și lungimea podestului, când vrei să le fixezi. Lasă-le goale și le hotărăsc regulile.
 - **Verificări.** Fiecare valoare comparată cu regulile tipului, cu verde sau cu roșu.
+- **Reguli proprii.** Deschide **Reguli proprii** ca să dai scării reguli ale ei peste cele ale tipului: contratreapta, lățimea treptei, pasul, lățimea, treptele dintr-o rampă și înălțimea liberă, câmpurile din fila **Reguli** a tipului. Un câmp gol urmează tipul, a cărui valoare apare în gri; un număr scris acolo e al scării, iar **Folosește regulile tipului** le ia pe toate înapoi. Fiecare schimbare e un pas de anulare. Verificările de mai jos măsoară scara după regulile care se aplică. Dacă regulile tipului se schimbă așa încât cele ale scării nu se mai potrivesc (o valoare minimă peste una maximă), se aplică regulile tipului și o notă spune asta; schimbă regulile scării sau șterge-le.
+
+![Regulile proprii ale unei scări: valorile tipului în gri, lățimea minimă a treptei dată de această scară](shots/stair-own-rules.webp)
+
+![Regulile tipului s-au schimbat sub ea: nota spune că se aplică regulile tipului](shots/stair-own-rules-set-aside.webp)
 
 Scara cere un gol în placa de deasupra ei. Debifează **Gol în placa de deasupra** dacă placa trebuie să rămână întreagă.
 
 ## Formele scărilor și tipurile gata făcute
 
-În **Arhitectură → Tipuri de scări**, fila **Formă** oferă: **Dreaptă**, **Dreaptă cu podest**, **În L** și **În U** (fiecare cu podest sau cu **trepte balansate**; o scară în U fără gol între rampe e scara „dog-leg”), **În spirală** (în jurul unui stâlp, cu **Raza stâlpului**), **Curbă** (cu **Raza interioară**) și **Bifurcată**: o rampă principală pe mijloc până la un podest, apoi două rampe care se întorc, câte una de fiecare parte. La o scară în spirală sau curbă, **Se rotește cu (°)** spune cât se întoarce; gol, hotărăsc contratreptele și treapta, iar dat, treapta rezultă din el. Fiecare scară îl poate schimba și în proprietățile ei.
+În **Arhitectură → Tipuri de scări**, fila **Formă** oferă: **Dreaptă**, **Dreaptă cu podest**, **În L** și **În U** (fiecare cu podest sau cu **trepte balansate**; o scară în U fără gol între rampe e scara „dog-leg”), **În spirală** (în jurul unui stâlp sau fără el), **Curbă**, **Bifurcată**: o rampă principală pe mijloc până la un podest, apoi două rampe care se întorc, câte una de fiecare parte, și **Patru rampe (ochi pătrat)**: patru rampe în jurul unui ochi de scară, cu trei colțuri. La o scară în spirală sau curbă, **Se rotește cu (°)** spune cât se întoarce; gol, hotărăsc contratreptele și treapta, iar dat, treapta rezultă din el. Fiecare scară îl poate schimba și în proprietățile ei.
 
 Cu **Vedere → Interfață… → Folosește noul cadru de dialog** bifat, **Tipuri de scări** se deschide în cadrul de dialog (vezi [Interfața](interface.md)): lista tipurilor, cele gata făcute din bibliotecă și cele două intrări **Nou…** sunt în stânga, numele deasupra taburilor, iar taburile sunt **Formă** (forma, **În plan**, **Urcă**), **Reguli**, **Construcție** (structura, finisajul, balustrada) și **Date** (marca și parametrii), fiecare cu grupurile lui care se deschid și se închid și spun într-o linie ce au înăuntru. În dreapta, planul și secțiunea motorului pentru înălțimea de încercat, numerele și verificările.
 
@@ -32,13 +37,33 @@ O **În U** întoarsă cu **trepte balansate** își alege fiecare colț: **Trep
 
 ![Proprietățile unei scări cu trepte balansate: balansatele de la fiecare colț și treptele dintre ele](shots/stair-winder-u-properties.webp)
 
-Biblioteca adaugă în proiect tipuri gata făcute: scară în U fără gol, scară cu trepte balansate, scară în spirală, scară curbă, scară cu trepte în consolă și scară bifurcată.
+**Patru rampe (ochi pătrat)** urcă în jurul unui ochi de scară pe patru laturi, cu un sfert de întoarcere la fiecare din cele trei colțuri, ca o scară dintr-o casă a scării. **Colțurile făcute cu** întoarce toate trei colțurile pe **podest** sau cu **trepte balansate**; cu trepte balansate, **Trepte balansate la primul colț**, **Trepte balansate la al doilea colț** și **Trepte balansate la al treilea colț** îl aleg pe fiecare (fiecare colț e un pătrat cât lățimea scării, treptele balansate pornind în evantai din colțul ochiului). Contratreptele se împart egal între cele patru rampe, primele luând ce nu se împarte; **Podest după treapta** dă primei rampe numărul ei, restul se împart egal. Fiecare latură a ochiului e cât rampele de pe ea, și cel puțin **Latura minimă a ochiului scării**: o rampă mai scurtă decât latura ei pornește cu atât mai departe de colț, podestul dinaintea ei fiind mai lung (după trepte balansate, un podest al lui între ele și rampă). Ultima rampă ajunge lângă piciorul primei. **Întoarcere** (stânga sau dreapta) din proprietățile scării spune în ce parte se învârte, iar o scară cu trepte balansate își schimbă tot acolo colțurile (**Balansate, colțul 1**, **2** și **3**). Planul desenează fiecare contratreaptă, podestele sau treptele balansate și linia de pas prin cele trei colțuri, tăiată și întreruptă unde o traversează planul de secționare; balustrada merge în jurul ochiului și pe exterior. Golul pe care îl cere în planșeul de deasupra cuprinde ochiul și rampele din înălțimea liberă de trecere, dar lasă planșeul la colțul unde ajunge ultima rampă, ca să se iasă de pe scară pe planșeu. În IFC e o THREE_QUARTER_TURN_STAIR (cu podeste) sau o THREE_QUARTER_WINDING_STAIR (cu trepte balansate): câte un IfcStairFlight pentru fiecare din cele patru rampe, treptele balansate ca o rampă WINDER și fiecare podest o placă LANDING. **Scară în patru rampe (podeste)** și **Scară în patru rampe (trepte balansate)** (trei balansate la fiecare colț) din bibliotecă sunt gata de pus.
+
+![Două scări în patru rampe în plan: una cu trei podeste, una cu trei trepte balansate la fiecare colț](shots/stair-four-flights-plan.webp)
+
+![Scările în patru rampe în 3D](shots/stair-four-flights-3d.webp)
+
+![Planșeul de deasupra scărilor în patru rampe, în plan: fiecare gol cuprinde ochiul și lasă colțul unde ajunge ultima rampă](shots/stair-four-flights-above.webp)
+
+![Tipul scării în patru rampe: colțurile cu trepte balansate, balansatele de la fiecare colț, latura minimă a ochiului](shots/stair-four-flights-type.webp)
+
+![Proprietățile unei scări în patru rampe cu trepte balansate: balansatele de la fiecare din cele trei colțuri](shots/stair-four-flights-properties.webp)
+
+Biblioteca adaugă în proiect tipuri gata făcute: scară în U fără gol, scară cu trepte balansate, scară în U cu trepte balansate, scară în spirală, scară curbă, scară cu trepte în consolă, scară bifurcată și cele două scări în patru rampe.
 
 În fila **Construcție**, **Alcătuire** alege placa sub trepte, treptele pline pe teren, **Trepte libere (în consolă, „plutitoare”)** (fiecare treaptă o placă prinsă în perete) sau **Trepte pe vange**.
 
 **Balustrada** își are **Modelul**: **Stâlpi și mână curentă**, **Baluștri** (la cel mult **Distanța între baluștri**), **Panouri de sticlă**, **Cabluri** sau **Parapet plin**; **Mâna curentă** pătrată sau rotundă, înălțimea, **Retras de la margine**, cât **Continuă dincolo de capete** și culoarea. În panoul de proprietăți, **Balustradă** o pune pe alte părți decât tipul, pentru o singură scară.
 
 ![Tipul scării în spirală, cu treptele numerotate](shots/stair-spiral.webp)
+
+### Scara în spirală sau curbă: dimensiunile, stâlpul, treapta interioară, intradosul
+
+**Dimensionată după**, în fila **Formă**, spune ce două dimensiuni dai: **Raza interioară și lățimea** (ca înainte), **Raza exterioară și lățimea** (raza interioară e ce rămâne; o scară cu altă lățime în proprietățile ei își păstrează raza exterioară) sau **Raza interioară și cea exterioară** (lățimea e între ele, iar o lățime dată în proprietățile scării nu se ia în seamă). A treia dimensiune e scrisă sub câmpuri. La spirală, **În jurul unui stâlp** e bifat implicit; debifează-l pentru o spirală fără stâlp (cu treptele purtate de un perete, de o vangă sau de placă): 3D-ul și planul nu mai au stâlpul.
+
+În fila **Reguli**, o scară în spirală sau curbă are **Treapta minimă pe latura interioară**: cea mai îngustă treaptă permisă pe latura dinspre centru, cum cer unele norme. **Măsurată de la marginea interioară** spune unde se măsoară: 0 chiar pe marginea interioară, sau cât de departe de ea cer normele tale. Verificarea *Treapta pe latura interioară* se adaugă celorlalte în listă și pe scară; 0 o lasă deoparte.
+
+În fila **Construcție**, o scară în spirală sau curbă făcută cu **Placă înclinată sub trepte** poate avea **Intrados neted (placă elicoidală)**: placa trece pe sub trepte la o grosime sub colțurile lor interioare, o singură suprafață elicoidală, în loc ca fiecare treaptă să fie în trepte sub următoarea. Are mai puțin beton; cantitățile îl măsoară. Treptele libere și cele pe vange nu au placă, deci nici această opțiune.
 
 ### Balustradele, una câte una
 
@@ -94,7 +119,7 @@ Treptele și contratreptele se fac la bucată, pe măsura scării, nu se cumpăr
 
 ### Treptele numerotate
 
-La **În plan**, în fila **Formă**: **Numerotează treptele** scrie numărul fiecărei trepte într-un cerc, de la prima contratreaptă în sus; **Etichetă** scrie contratreptele, înălțimea și lățimea treptei și lățimea scării lângă picior; **„UP” la piciorul săgeții** arată de unde pornește. Planurile și planșele le arată. Numerele stau lângă linia de pas, niciodată pe ea: în dreapta ei la urcare pe o scară dreaptă, pe partea exterioară a unei întoarceri, spre exterior pe o scară în spirală.
+La **În plan**, în fila **Formă**: **Numerotează treptele** scrie numărul fiecărei trepte într-un cerc, de la prima contratreaptă în sus; **Etichetă** scrie contratreptele, înălțimea și lățimea treptei și lățimea scării lângă picior; **„UP” la piciorul săgeții** arată de unde pornește. Planurile și planșele le arată. Cuvintele săgeții, **UP** la picior și **DN** acolo unde planul etajului de deasupra o vede coborând, se scriu în limba desenelor proiectului (**Gestionare → Standarde de desen → Limba desenelor**: **URCĂ** și **COBOARĂ** în română, **SUBE** și **BAJA** în spaniolă); scrieți cuvinte proprii tipului în **Cuvânt pentru urcare** și **Cuvânt pentru coborâre** ca să fie folosite acelea, sau lăsați-le goale ca să urmeze limba. Numerele stau lângă linia de pas, niciodată pe ea: în dreapta ei la urcare pe o scară dreaptă, pe partea exterioară a unei întoarceri, spre exterior pe o scară în spirală.
 
 **Eticheta** scrie ce spune tipul de etichetă **Scară** al proiectului, implicit `Risers {stairRisers} × {stairRiserHeight}|Tread {stairTread}|Width {stairWidth}`: aceleași rânduri ca până acum. Schimbă acel șablon în **Gestionare → Standarde de desen → Etichete** și eticheta fiecărei scări îl urmează. Același tip de etichetă etichetează o scară în orice vedere: **Adnotări → Etichetă**, cu **Scară** aleasă în lista din bară, scrie acele rânduri într-o casetă cu linie de indicație. Câmpurile ei sunt calculate din scara așa cum e acum: `{stairRisers}` (contratreptele), `{stairRiserHeight}` (înălțimea contratreptei), `{stairTread}` (lățimea treptei), `{stairTreads}` (treptele), `{stairWidth}` (lățimea) și `{stairHeight}` (înălțimea urcată), lungimile în milimetri; rezistența la foc e `{Pset_StairCommon.FireRating}` (sau parametrul tău **Fire rating**, `{FireRating}`), iar orice alt parametru sau formulă se citește ca în orice etichetă. Un proiect ale cărui tipuri de etichete au fost schimbate înainte n-are tipul **Scară**: adaugă unul pentru **IfcStair** cu acel șablon.
 
@@ -106,17 +131,13 @@ La **În plan**, în fila **Formă**: **Numerotează treptele** scrie numărul f
 
 Un plan taie scara acolo unde o traversează planul lui de secționare (1,20 m peste etaj, dacă vederea nu are altă înălțime de tăiere), ca în standardele de desen. Treptele de sub tăietură se desenează văzute; o linie de întrerupere traversează rampa, oblic, acolo unde nasurile treptelor ajung la înălțimea tăieturii; treptele de deasupra se desenează cu linie întreruptă, ca tot ce e deasupra tăieturii. Linia de pas continuă până sus, întreruptă după linia de întrerupere, cu săgeata sus. Când tăietura cade pe trepte balansate sau pe o scară în spirală, linia de întrerupere traversează drept linia de pas în acel loc. O scară aflată toată sub tăietură (treptele de la intrare) se desenează întreagă.
 
-La **În plan**, **Deasupra planului de secționare** alege **Cu linie întreruptă**, **Nedesenat** (scara se oprește la linia de întrerupere, cu săgeata pe ea, iar numerele de deasupra tăieturii lipsesc) sau **Scara întreagă, fără tăietură**; **Linia de întrerupere** e **În zigzag** sau **Două linii paralele**. Cu **Cu linie întreruptă** și treptele numerotate, debifează **Numerotează și treptele de deasupra planului de secționare** ca să numerotezi doar treptele de sub tăietură: cele de deasupra se desenează mai departe, cu linie întreruptă, fără numere. Planul de pe ecran, planșele și PDF-ul lor sunt desenate de același motor, deci arată aceeași scară.
+La **În plan**, **Deasupra planului de secționare** alege **Cu linie întreruptă**, **Nedesenat** (scara se oprește la linia de întrerupere, cu săgeata pe ea, iar numerele de deasupra tăieturii lipsesc) sau **Scara întreagă, fără tăietură**; **Linia de întrerupere** e **În zigzag** sau **Două linii paralele**. Cu **Cu linie întreruptă** și treptele numerotate, debifează **Numerotează și treptele de deasupra planului de secționare** ca să numerotezi doar treptele de sub tăietură: cele de deasupra se desenează mai departe, cu linie întreruptă, fără numere. Planul de pe ecran, planșele și PDF-ul lor sunt desenate de același motor, deci arată aceeași scară. **Rampa de la nivelul inferior în planurile de sus** spune cum desenează un plan al nivelului de deasupra o scară care urcă de jos: partea de sub secționarea propriului ei nivel (rampa dinaintea liniei de întrerupere, cea desenată deja în planul de dedesubt) **Continuu** (ca restul, toată scara ca înainte), **Cu linie întreruptă** sau **Halftone** (griul estompat al proiectului); partea de deasupra întreruperii, treptele care ajung la acest nivel, rămâne continuă, iar balustradele urmează aceeași împărțire. Un tip de scară nou e **Cu linie întreruptă**; tipurile făcute înainte păstrează **Continuu**, deci niciun plan nu se schimbă singur. **Aplică la toate tipurile de scară** pune alegerea afișată pe toate tipurile de scară din proiect deodată (rampele rămân cum sunt), un singur pas de anulare. Ca restul tipului, merge cu **Salvează în bibliotecă**.
 
 ![Tipul care numerotează doar treptele de sub tăietură](shots/stair-numbers-under-cut-type.webp)
 
 ### Scara pe etajul de deasupra
 
-Planul etajului în care ajunge o scară o arată și pe ea: partea scării care ajunge la acel etaj, tăiată de plan, cu trepte, podest și linia de pas, iar săgeata se încheie cu **DN** (în jos) la ultima treaptă, în loc de **UP** la picior. **Eticheta** cu mărimile scării se scrie doar în planul etajului de la care pornește. Treptele numerotate și celelalte alegeri de la **În plan** urmează tipul scării, ca pe etajul ei.
-
-### Scara pe etajul de deasupra
-
-Planul etajului în care ajunge o scară o arată și pe ea: partea scării care ajunge la acel etaj, tăiată de plan, cu trepte, podest și linia de pas, iar săgeata se încheie cu **DN** (în jos) la ultima treaptă, în loc de **UP** la picior. **Eticheta** cu mărimile scării se scrie doar în planul etajului de la care pornește. Treptele numerotate și celelalte alegeri de la **În plan** urmează tipul scării, ca pe etajul ei.
+Planul etajului în care ajunge o scară o arată și pe ea: partea scării care ajunge la acel etaj, tăiată de plan, cu trepte, podest și linia de pas, iar săgeata se încheie cu **DN** (în jos) la ultima treaptă, în loc de **UP** la picior. **Eticheta** cu mărimile scării se scrie doar în planul etajului de la care pornește. Treptele numerotate și celelalte alegeri de la **În plan** urmează tipul scării, ca pe etajul ei. Placa etajului ascunde ce e sub ea: planul arată doar partea scării care se vede prin golul din placă, iar restul, de sub placă, nu se desenează. Golul pe care îl cere scara cuprinde doar ce intră în înălțimea liberă, deci e de obicei mai scurt decât scara.
 
 ### Unde scara întâlnește o grindă, o placă sau un perete
 
@@ -126,15 +147,16 @@ O scară sau o rampă cedează în fața structurii în care intră. Acolo unde 
 
 ## Scara din schiță
 
-Când nicio formă gata făcută nu se potrivește, desenează scara ca în Revit. **Arhitectură → Circulații → Scară din schiță** (sau scrie `STS`) deschide o planșă proprie: un plan al nivelului, cu formularul lateral al scării alături. Desenează cu uneltele din Desen linii de trei roluri, alese cu butoanele din capul formularului:
+Când nicio formă gata făcută nu se potrivește, desenează scara ca în Revit. **Arhitectură → Circulații → Scară din schiță** (sau scrie `STS`) deschide o planșă proprie: un plan al nivelului, cu formularul lateral al scării alături. Desenează cu uneltele din Desen linii de patru roluri, alese cu butoanele din capul formularului:
 
 - **Limită** (desenată verde): cele două laturi ale scării, o linie sau arce cap la cap pe fiecare parte. O linie fără rol se socotește limită.
 - **Contratreaptă**: câte o linie pentru fiecare contratreaptă, de la o latură la cealaltă. Dacă nu desenezi nici una, regulile tipului hotărăsc câte sunt, iar ele se distribuie uniform pe linia de la mijlocul distanței dintre laturi.
 - **Traseu**: arată doar în ce sens urcă scara, de la începutul traseului. **Urcă în sens invers** îl întoarce.
+- **Podest** (desenat albastru): un contur închis, de exemplu un dreptunghi, în jurul unui podest, între cele două contratrepte de la capetele lui. Treapta din interior devine podest oricât de adâncă ar fi: o placă orizontală de grosimea podestului din tipul scării, pe care secțiunile o taie ca pe orice podest. Fără contratrepte desenate, la fiecare capăt al podestului vine o contratreaptă, iar celelalte se împart pe rampele dinainte și de după.
 
 ![Planșa scării: două linii de limită verzi, formularul lateral cu valorile pe care le dau](shots/stair-sketch-board.webp)
 
-Pe măsură ce desenezi, formularul lateral arată ce fac liniile: contratrepte (cele desenate și câte cere înălțimea), contratreapta și treapta, lățimea și podestele, sau ce nu e în regulă. Un spațiu mare între două contratrepte devine **podest**; laturile curbe (arce) dau trepte balansate care se răsucesc în jurul curbei. Dacă unele valori ies din regulile tipului de scară, **Verificările** scării spun care.
+Pe măsură ce desenezi, formularul lateral arată ce fac liniile: contratrepte (cele desenate și câte cere înălțimea), contratreapta și treapta, lățimea și podestele, sau ce nu e în regulă. Un contur **Podest** sau un spațiu mare între două contratrepte devine **podest**; laturile curbe (arce) dau trepte balansate care se răsucesc în jurul curbei. Dacă unele valori ies din regulile tipului de scară, **Verificările** scării spun care.
 
 **Termină schița** face scara într-un singur pas de anulare sau spune de ce nu se poate (planșa rămâne deschisă); **Renunță** renunță la schiță. Scara este apoi ca oricare alta: simbolul ei în plan e tăiat la planul de secționare, primește balustrade, golul din placa de deasupra, cantitățile și IFC-ul ei. Alcătuită ca **Placă înclinată sub trepte** (**Construcție** din tipul ei), stă pe o placă înclinată de grosimea plăcii, sub trepte, ca o rampă de forma tipului; podestele ei sunt plăci orizontale.
 
@@ -242,6 +264,8 @@ Segmentele unei balustrade pot fi arce. Clic dreapta lângă un segment al unei 
 
 O balustradă se împarte, se taie, se prelungește și se copiază paralel cu uneltele pereților: **Modifică → Împarte elementul** o taie în două unde dai clic (un arc în două arce ale aceluiași cerc; prima păstrează id-ul), **Modifică → Taie/Prelungește elemente** aduce capătul de dincolo de o limită înapoi la ea sau duce capătul mai apropiat mai departe pe ultimul segment (un arc pe cercul lui), iar **Paralelă** o copiază paralel, arcele concentrice, colțurile unde se întâlnesc segmentele mutate. Lungimile părților fac cât balustrada.
 
+**Continuă traseul.** Clic dreapta pe mânerul de la un capăt al unei balustrade, al unui traseu MEP, al unei alei, al unui drum sau al unui zid de sprijin → **Continuă traseul** (ori scrie **CONTINUE** cu elementul selectat și dă clic lângă un capăt): clicurile următoare adaugă puncte dincolo de acel capăt, cu lungimi și unghiuri scrise ca la orice punct, iar **A** le desenează pe următoarele ca arce tangente la linie (**L** înapoi la linii drepte, **U** retrage ultimul punct). **Enter** le adaugă pe toate deodată, un singur pas de anulare; **Esc** renunță la ele. Elementul își păstrează identitatea: stâlpii unei balustrade se așază pe toată linia, ramificațiile unui traseu rămân unde erau pe el (capătul lui lasă portul pe care era), stațiile unei alei continuă (continuată de la început, începe mai devreme). Pereții, grinzile și celelalte elemente dintr-un singur segment se desenează mai departe de la un capăt cu unealta lor, ca înainte.
+
 ![O balustradă cu un arc împărțită în două pe arc](shots/railing-split.webp)
 
 ![O balustradă cu un colț rotunjit](shots/railing-fillet.webp)
@@ -251,6 +275,10 @@ O balustradă se împarte, se taie, se prelungește și se copiază paralel cu u
 **Architecture → Balcony** (<kbd>BY</kbd>) prinde un balcon de un perete: alegi stilul în bara liniei de comandă și dai clic în afara feței peretelui, acolo unde vine; balconul stă pe acea parte a peretelui, la cota pardoselii etajului. Un **balcon franțuzesc** (Juliet) pus lângă o ușă sau o fereastră se centrează pe ea, cu 200 mm mai lat. Unde nu e niciun perete aproape, balconul stă unde dai clic. **Balcony by outline** desenează orice formă: dai clic pe colțuri, prima latură e lipită de clădire. **Gallery edge** desenează marginea unui mezanin peste un spațiu cu înălțime dublă, din două puncte (golul la stânga, galeria la dreapta).
 
 Laturile unui balcon desenat pot fi și ele arce: **Balcony by outline** are aceleași forme ca bara instrumentului Floor, iar colțurile și laturile balconului selectat primesc **Fillet corner…**, **Chamfer corner…** și **Make arc** din clicul dreapta; placa lui se construiește după arce, iar aria se măsoară pe ele. Balustrada urmează o latură în arc (și un front curb sau rotunjit) cu stâlpii sau balustrii la distanța dintre stâlpi de-a lungul arcului, ca pe o latură dreaptă: la colțuri, la capete și la distanța dată între ele, nu la fiecare bucată dreaptă scurtă în care e desenată curba.
+
+**Ce laturi ale unui balcon desenat au balustradă.** Prima latură e lipită de clădire și nu are niciodată balustradă. Laturile de lângă ea care pleacă de la clădire (mai mult spre afară decât de-a lungul ei) sunt **laturile** balconului; celelalte sunt **frontul**. Așa că **Railing on** (Balustradă pe) merge ca la orice balcon: **front** lasă întoarcerile laterale deschise, **all** le pune și lor balustradă. O latură oblică, precum obrazul la 45° al unui bovindou, ține de front; unde nicio latură nu e limpede frontul (un triunghi), frontul sunt laturile cele mai depărtate de clădire. Ca să alegi singur laturile, selectează balconul într-un plan: lângă fiecare latură în afară de prima stă, puțin înăuntru, un punct mic, marcat **R** unde e balustradă și **–** unde nu e; un clic pe punct pune balustrada pe acea latură sau o scoate (câte un pas de anulare). Laturile alese de mână rămân așa până când **Railing edges as Railing on says** din proprietățile balconului le readuce; la fel face și redesenarea conturului cu alt număr de colțuri.
+
+![Un balcon desenat după contur: Railing on front lasă întoarcerile laterale deschise; s-a dat clic pe punctul de pe latura dreaptă, așa că și ea are balustradă](shots/balcony-rail-edges.webp)
 
 Stilurile predefinite acoperă felurile de balcoane cerute:
 

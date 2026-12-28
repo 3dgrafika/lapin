@@ -3,6 +3,7 @@ using Lapin.Architecture;
 using Lapin.Architecture.Stairs;
 using Lapin.Geometry;
 using Lapin.Model;
+using Lapin.Platform;
 
 namespace Lapin.Engine.Tests;
 
@@ -211,5 +212,129 @@ public class StairPlanCutTests
         Assert.Contains("\"STAIR-NUMBERS\"", json);
         Assert.Contains("\"DN\"", json);
         Assert.DoesNotContain("\"UP\"", json);
+    }
+
+    /// <summary>
+    /// Forum topic 501: a plan of the storey above draws the flight coming up from the lower storey (under the lower plan's cut,
+    /// before the break) as the type says: continuous (a type saved before: the stair whole, as it was), dashed or halftone.
+    /// A new type is dashed; one command sets every stair type of the project at once.
+    /// </summary>
+    [Fact]
+    public void The_upper_plan_draws_the_flight_from_the_lower_storey_as_the_type_says()
+    {
+        var f = new Fixture(new ArchitectureModule());
+        var upper = (string)f.Run("storey.create", new JsonObject { ["name"] = "Level 1", ["elevation"] = 3.0, ["height"] = 3.0 })!["id"]!;
+        string UpperPens() => ((JsonObject)f.Session.Query("view.drawing", new JsonObject { ["storeyId"] = upper })!)["pens"]!.ToJsonString();
+
+        // A new type: dashed under the break, the rest seen, the break line drawn.
+        Assert.Equal("dashed", StairSpec.Default().LowerFlight);
+        var id = Place(f, StairSpec.Default());
+        var dashed = UpperPens();
+        Assert.Contains("\"STAIR-BELOW\"", dashed);
+        Assert.Contains("\"STAIR\"", dashed);
+        Assert.Contains("\"DN\"", dashed);
+        // Its own storey's plan is as it was.
+        Assert.DoesNotContain("\"STAIR-BELOW\"", Pens(f));
+
+        // A type saved before (no lowerFlight): continuous, the stair whole as before.
+        var type = f.Model.RelatingOf(id, IfcClass.RelDefinesByType)!.Id;
+        var old = StairSpec.Default().ToJson();
+        old.Remove("lowerFlight");
+        f.Run("architecture.updateStairType", new JsonObject { ["id"] = type, ["spec"] = old });
+        Assert.Equal("continuous", StairSpec.From(f.Model.Get(type)!.Attrs["spec"])!.LowerFlightStyle);
+        Assert.DoesNotContain("\"STAIR-BELOW\"", UpperPens());
+
+        // Every stair type at once: halftone, in the project's halftone grey; a ramp type left alone.
+        var ramp = (string)f.Run("architecture.createStairType", new JsonObject { ["spec"] = StairSpec.Ramp().ToJson() })!["id"]!;
+        var r = f.Run("architecture.setStairLowerFlight", new JsonObject { ["style"] = "halftone" })!;
+        Assert.Equal(1, (int)r["changed"]!);
+        Assert.Equal("halftone", StairSpec.From(f.Model.Get(type)!.Attrs["spec"])!.LowerFlight);
+        Assert.Null(StairSpec.From(f.Model.Get(ramp)!.Attrs["spec"])!.LowerFlight);
+        var half = UpperPens();
+        Assert.Contains("\"STAIR-BELOW\"", half);
+        Assert.Contains(Lapin.Platform.Links.Halftone, half);
+        // Undone in one step.
+        f.Session.Undo();
+        Assert.Null(StairSpec.From(f.Model.Get(type)!.Attrs["spec"])!.LowerFlight);
+        Assert.Throws<CommandException>(() => f.Run("architecture.setStairLowerFlight", new JsonObject { ["style"] = "dotted" }));
+    }
+    /// <summary>
+    /// Forum topic 594 (Sahrul): the plan of the storey above drew the whole stair coming up from below, though the floor's
+    /// opening over it is shorter than the stair (it holds only what comes within the headroom). The floor hides what lies under
+    /// it: the plan above draws only the part seen through the opening; its own storey's plan is as it was.
+    /// </summary>
+    [Fact]
+    public void The_upper_plan_draws_only_the_part_of_the_stair_seen_through_the_floor_opening()
+    {
+        var f = new Fixture(new ArchitectureModule());
+        var upper = (string)f.Run("storey.create", new JsonObject { ["name"] = "Level 1", ["elevation"] = 3.0, ["height"] = 3.0 })!["id"]!;
+        static JsonArray J(double x, double y) => new(x, y);
+        f.Run("architecture.addSlab", new JsonObject { ["storeyId"] = upper, ["points"] = new JsonArray(J(-3, -3), J(9, -3), J(9, 3), J(-3, 3)) });
+        foreach (var style in new[] { "dashed", "continuous" })
+        {
+            var id = Place(f, StairSpec.Default() with { LowerFlight = style, Symbols = new StairPlanSymbols(Up: true, Numbers: true) });
+            var opening = StairBuilder.OpeningOf(f.Model, id);
+            Assert.NotNull(opening);
+            var hole = Slabs.HoleContour(f.Model, opening!).ToArray();
+            var (x0, x1) = (hole.Min(p => p.X), hole.Max(p => p.X));
+            Assert.True(x0 > 0.5, "the opening is shorter than the stair: it starts well after the foot");
+
+            List<(Vec2 A, Vec2 B, string Layer)> LinesOf(string storeyId)
+            {
+                var view = (string)f.Run("view.create", new JsonObject { ["kind"] = "plan", ["storeyId"] = storeyId, ["scale"] = 50 })!["id"]!;
+                var ctx = new ViewContext(f.Model, Views.Find(f.Model, view)!, "plan", new ViewFrame(new Vec3(0, 0, 0), new Vec3(1, 0, 0), new Vec3(0, 1, 0), new Vec3(0, 0, -1)), 50, DraftingResources.Book(f.Model), default!, f.Session.Geometry) { Services = f.Session.Catalog };
+                return StairMarks.Marks(ctx).Where(mk => mk.Owner != null && mk.Owner.StartsWith(id)).SelectMany(mk => mk.Lines).Select(l => (l.A, l.B, l.Layer)).ToList();
+            }
+            // Below: the foot drawn, as before.
+            var own = LinesOf(f.Storey);
+            Assert.Contains(own, l => Math.Min(l.A.X, l.B.X) < 0.3);
+            // Above: lines only where the opening is (the slab hides the rest), and the part through the opening drawn.
+            var above = LinesOf(upper);
+            Assert.NotEmpty(above);
+            Assert.All(above, l => Assert.True(Math.Min(l.A.X, l.B.X) >= x0 - 1e-6 && Math.Max(l.A.X, l.B.X) <= x1 + 1e-6,
+                $"{style}: {l.Layer} line {l.A}–{l.B} lies under the floor (opening {x0:0.###}–{x1:0.###})"));
+            Assert.Contains(above, l => Math.Abs(l.A.X - l.B.X) < 1e-6 && l.A.X > x0 + 1e-6);
+            f.Run("element.delete", new JsonObject { ["ids"] = new JsonArray(id) });
+        }
+    }
+
+    /// <summary>
+    /// Forum topic 501 (post #5): the "UP" at the foot of the arrow and the "DN" an upper plan writes followed no language. They are
+    /// now written in the project's drawing language (the drafting standards' <c>drawingLang</c>, English by default), every
+    /// drawing language with its words, and a type may write words of its own instead (a local notation).
+    /// </summary>
+    [Fact]
+    public void Up_and_down_are_written_in_the_drawing_language_or_the_type_s_own_words()
+    {
+        var f = new Fixture(new ArchitectureModule());
+        var upper = (string)f.Run("storey.create", new JsonObject { ["name"] = "Level 1", ["elevation"] = 3.0, ["height"] = 3.0 })!["id"]!;
+        string UpperPens() => ((JsonObject)f.Session.Query("view.drawing", new JsonObject { ["storeyId"] = upper })!)["pens"]!.ToJsonString();
+        var id = Place(f, StairSpec.Default() with { Symbols = new StairPlanSymbols(Up: true) });
+
+        // English by default, as before.
+        Assert.Contains("\"UP\"", Pens(f));
+        Assert.Contains("\"DN\"", UpperPens());
+
+        // Spanish drawings: SUBE and BAJA.
+        f.Run("standards.options", new JsonObject { ["drawingLang"] = "es" });
+        Assert.Contains("\"SUBE\"", Pens(f));
+        Assert.DoesNotContain("\"UP\"", Pens(f));
+        Assert.Contains("\"BAJA\"", UpperPens());
+        Assert.DoesNotContain("\"DN\"", UpperPens());
+
+        // Every drawing language has both words.
+        foreach (var lang in DrawingWords.Languages.Where(l => l != "en"))
+        {
+            Assert.NotEqual("UP", DrawingWords.Of("UP", lang));
+            Assert.NotEqual("DN", DrawingWords.Of("DN", lang));
+        }
+
+        // The type's own words win over the language's.
+        var type = f.Model.RelatingOf(id, IfcClass.RelDefinesByType)!.Id;
+        var own = StairSpec.Default() with { Symbols = new StairPlanSymbols(Up: true, UpText: "SUBIR", DownText: "BAJAR") };
+        f.Run("architecture.updateStairType", new JsonObject { ["id"] = type, ["spec"] = own.ToJson() });
+        Assert.Contains("\"SUBIR\"", Pens(f));
+        Assert.Contains("\"BAJAR\"", UpperPens());
+        Assert.DoesNotContain("\"BAJA\"", UpperPens());
     }
 }

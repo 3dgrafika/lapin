@@ -4,9 +4,12 @@ import type { NodeDto } from '../../engine/protocol';
 import type { Grip, Vec2 } from '../../platform/module';
 import { anticlockwise, arcsOf, fromPairs } from '../../viewport/contour';
 import { middle } from '../../viewport/arc';
+import { useStandards } from '../../engine/unitsStore';
+import { degreesToPercent } from '../../shell/slopeInput';
 
-export type EdgeKind = 'eave' | 'gable';
-export type Edge = { kind?: EdgeKind; pitch?: number; overhang?: number; gutter?: boolean } | null;
+/** An edge's kind; a half-hip is a gable whose top is hipped (decision 4107). */
+export type EdgeKind = 'eave' | 'gable' | 'halfhip';
+export type Edge = { kind?: EdgeKind; pitch?: number; overhang?: number; gutter?: boolean; hipPitch?: number; hipHeight?: number } | null;
 
 /**
  * The edges with side `i` changed by `patch` (null: back to the roof's own):
@@ -90,7 +93,7 @@ function acrossEdge(outline: readonly Vec2[], i: number): number {
 
 /**
  * Each edge's automatic kind for the roof's shape, matching the engine's `Roof.Kinds`:
- * hip/mansard -> all eaves; shed -> one low eave, gables elsewhere; gable -> short convex ends.
+ * hip/mansard -> all eaves; shed -> one low eave, gables elsewhere; gable -> short convex ends; half-hip -> a gable's ends, half-hipped.
  */
 export function resolveRoofEdgeKinds(
   shape: string,
@@ -109,7 +112,9 @@ export function resolveRoofEdgeKinds(
     for (let i = 0; i < n; i++) if (i !== low) kinds[i] = 'gable';
     return kinds;
   }
-  if (shape === 'gable' || shape === 'barrel') {
+  if (shape === 'gable' || shape === 'barrel' || shape === 'halfhip') {
+    // A half-hip roof's ends are where a gable roof's are, each half-hipped.
+    const end: EdgeKind = shape === 'halfhip' ? 'halfhip' : 'gable';
     const ccw = anticlockwise(outline);
     const convex = (v: number) => {
       const a = outline[(v + n - 1) % n], b = outline[v], c = outline[(v + 1) % n];
@@ -119,24 +124,27 @@ export function resolveRoofEdgeKinds(
       for (let i = 0; i < n; i++) {
         const d = { x: outline[(i + 1) % n].x - outline[i].x, y: outline[(i + 1) % n].y - outline[i].y };
         const alongY = Math.abs(d.y) > Math.abs(d.x);
-        if (alongY === (ridgeDirection === 'x')) kinds[i] = 'gable';
+        if (alongY === (ridgeDirection === 'x')) kinds[i] = end;
       }
       return kinds;
     }
     for (let i = 0; i < n; i++) {
       if (convex(i) && convex((i + 1) % n) && len(i) <= len((i + n - 1) % n) + 1e-9 && len(i) <= len((i + 1) % n) + 1e-9) {
-        kinds[i] = 'gable';
+        kinds[i] = end;
       }
     }
-    if (kinds.every((k): boolean => k === 'gable')) for (let i = 1; i < n; i += 2) kinds[i] = 'eave';
+    if (kinds.every((k): boolean => k === end)) for (let i = 1; i < n; i += 2) kinds[i] = 'eave';
   }
   return kinds;
 }
 
-/** Next edge kind override when clicking an edge indicator: toggles between eave and gable, returning undefined when back to auto. */
+/**
+ * Next edge kind override when clicking an edge indicator: an end (gable or half-hip) becomes an eave, an eave the roof's own
+ * end kind (a gable where the roof has none), returning undefined when back to auto.
+ */
 export function nextRoofEdgeKind(autoKind: EdgeKind, overrideKind?: EdgeKind): EdgeKind | undefined {
   const current = overrideKind ?? autoKind;
-  const target: EdgeKind = current === 'eave' ? 'gable' : 'eave';
+  const target: EdgeKind = current === 'eave' ? (autoKind === 'eave' ? 'gable' : autoKind) : 'eave';
   return target === autoKind ? undefined : target;
 }
 
@@ -168,7 +176,8 @@ export function roofSlopeGrips(node: NodeDto): Grip[] {
     const overrideKind = edges[i]?.kind;
     const resolvedKind: EdgeKind = overrideKind ?? autoKinds[i];
     const pitch = typeof edges[i]?.pitch === 'number' ? edges[i]!.pitch! : defaultPitch;
-    const pitchText = `${Math.round(pitch * 10) / 10}°`;
+    // In the unit the project types slopes in (forum topic 646): 35°, or 70 %.
+    const pitchText = useStandards.getState().slopeInput === 'percent' ? `${Math.round(degreesToPercent(pitch) * 10) / 10} %` : `${Math.round(pitch * 10) / 10}°`;
     const nextKind = nextRoofEdgeKind(autoKinds[i], overrideKind);
     const nextLabel = nextKind === undefined ? `auto (${autoKinds[i]})` : nextKind;
     grips.push({
@@ -177,15 +186,59 @@ export function roofSlopeGrips(node: NodeDto): Grip[] {
       // On a curved edge, at the arc's middle (where its tangent runs as its chord), not inside the roof at the chord's.
       at: arcs?.[i] ? middle({ a, b, rise: arcs[i] }) : { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
       dir: { x: -uy * inwardSign + 0, y: ux * inwardSign + 0 },
-      label: resolvedKind === 'eave' ? pitchText : 'G',
-      slope: { kind: resolvedKind, override: overrideKind !== undefined },
+      label: resolvedKind === 'eave' ? pitchText : resolvedKind === 'halfhip' ? 'HH' : 'G',
+      // A half-hip's end is drawn as a gable's (its wall stands up to the hip's foot).
+      slope: { kind: resolvedKind === 'eave' ? 'eave' : 'gable', override: overrideKind !== undefined },
       title: resolvedKind === 'eave'
         ? `Edge ${i + 1} · Eave (${pitchText}${overrideKind ? ', override' : ', auto'}) · Click to set ${nextLabel}`
-        : `Edge ${i + 1} · Gable (${overrideKind ? 'override' : 'auto'}) · Click to set ${nextLabel}`,
+        : `Edge ${i + 1} · ${resolvedKind === 'halfhip' ? 'Half-hip' : 'Gable'} (${overrideKind ? 'override' : 'auto'}) · Click to set ${nextLabel}`,
       click: () => ({
         command: 'architecture.updateRoof',
         args: { id: node.id, edges: mergeEdge(edges, pts.length, i, { kind: nextKind }) },
       }),
+    });
+  }
+  return grips;
+}
+
+/**
+ * A roof's overhang dragged in plan (forum topic 626, decision 4660): on each straight edge, a grip on the overhang's outer line
+ * at its middle; dragged out or in, it sets that edge's own overhang (`edges[i].overhang`, 0–5 m, to the millimetre), the others
+ * staying as the roof's Eave overhang and Gable overhang say. None on a roof brought in by reference, nor where the overhang is
+ * under 2 cm (the outline's own grip is there).
+ */
+export function roofOverhangGrips(node: NodeDto): Grip[] {
+  if (node.props.reference) return [];
+  const shape = typeof node.props.shape === 'string' ? node.props.shape : 'hip';
+  const pts = fromPairs(node.props.contour);
+  if (pts.length < 3) return [];
+  const edges = Array.isArray(node.props.edges) ? (node.props.edges as Edge[]) : [];
+  const ridgeDirection = typeof node.props.ridgeDirection === 'string' ? node.props.ridgeDirection : 'auto';
+  const lowEdge = typeof node.props.lowEdge === 'number' ? node.props.lowEdge : -1;
+  const kinds = resolveRoofEdgeKinds(shape, pts, ridgeDirection, lowEdge, Boolean(node.props.shedFlip));
+  const eave = typeof node.props.overhang === 'number' ? node.props.overhang : 0.5;
+  const rake = typeof node.props.gableOverhang === 'number' ? node.props.gableOverhang : 0.3;
+  const arcs = arcsOf(node.props.arcs, pts.length);
+  const outward = anticlockwise(pts) ? 1 : -1;
+  const grips: Grip[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (arcs?.[i]) continue;
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len < 1e-6) continue;
+    const kind = edges[i]?.kind ?? kinds[i];
+    const own = typeof edges[i]?.overhang === 'number' ? edges[i]!.overhang! : null;
+    const by = own ?? (kind === 'eave' ? eave : rake);
+    if (by < 0.02) continue;
+    const n = { x: ((b.y - a.y) / len) * outward, y: (-(b.x - a.x) / len) * outward };
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    grips.push({
+      key: `overhang:${i}`, kind: 'edgeMid', at: { x: mid.x + n.x * by, y: mid.y + n.y * by },
+      title: `Edge ${i + 1} · overhang ${Math.round(by * 1000)} mm${own != null ? ' (its own)' : ''} · Drag: this edge's overhang`,
+      step: (to) => {
+        const d = Math.round(Math.min(5, Math.max(0, (to.x - mid.x) * n.x + (to.y - mid.y) * n.y)) * 1000) / 1000;
+        return { command: 'architecture.updateRoof', args: { id: node.id, edges: mergeEdge(edges, pts.length, i, { overhang: d }) } };
+      },
     });
   }
   return grips;

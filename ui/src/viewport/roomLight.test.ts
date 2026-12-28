@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import type { ProbeRoom, Vec3 } from './probes';
 import {
-  atlasSize, giActive, giBudget, giGrid, GiQueue, GI_ROOMS, GI_SIDE, inBox, lightBoxes, nearRooms, ROOM_FADE, ROOM_MARGIN, roomTable,
+  atlasSize, giActive, giBudget, giGrid, GiQueue, GI_ROOMS, GI_SIDE, inBox, lightBoxes, nearRooms, nightJump, NIGHT_JUMP, ROOM_FADE, ROOM_MARGIN, roomTable,
   shIrradiance, shPack, shProject, slotOrigin, SH_E0, SH_E1,
 } from './roomLight';
-import { installRoomLight, ROOM_UNIFORMS } from './roomLight3d';
+import { installRoomLight, RoomLight, ROOM_UNIFORMS } from './roomLight3d';
 import { glowShare, GLOW_CEILING, GLOW_THRESHOLD } from './glow';
 import { LIVE_DEFAULT, readLiveLight } from './render3d';
 import { fixtureGlow, LUX_UNIT } from './lights3d';
@@ -200,7 +200,9 @@ describe('the shader’s additions', () => {
     expect(C.lights_fragment_begin.split('lapinInBox( lapinWorld, lapinRectLo[ i ]').length).toBe(2);
     expect(C.lights_fragment_begin).toContain('lapinRoomIrradiance');
     expect(C.lights_fragment_begin).not.toContain('getLightProbeGridIrradiance');
-    expect(C.lights_fragment_end.startsWith('#if defined( RE_IndirectDiffuse )\n\tiblIrradiance *= lapinSkyKeep;')).toBe(true);
+    expect(C.lights_fragment_end.startsWith('#if defined( RE_IndirectDiffuse ) && defined( LAPIN_LIGHTS )\n\tiblIrradiance *= lapinSkyKeep;')).toBe(true);
+    // The mark that the end chunk's read of lapinSkyKeep waits for, defined where it is declared.
+    expect(C.lights_fragment_begin).toContain('#define LAPIN_LIGHTS\nvec3 lapinWorld');
     expect(C.lights_pars_begin).toContain('float lapinInBox(');
     // A material's uniforms are a clone of its kind's: the boxes must stay the same arrays (shared), not copies.
     for (const id of ['standard', 'physical', 'lambert', 'phong']) {
@@ -242,5 +244,29 @@ describe('a light fixture’s own glow', () => {
     expect(fixtureGlow(700, [0.01, 0.01, 0.01]) / LUX_UNIT).toBeCloseTo(700 / (Math.PI * 0.01), 6); // at least 1 dm²
     expect(fixtureGlow(0, [1, 1, 1])).toBe(0);
     expect(fixtureGlow(700, [Number.NaN, 0.2, 0.2])).toBeGreaterThan(0);
+  });
+});
+
+describe('the bounced light after day to night', () => {
+  it('lets the old light go when the night moves past a small step, and bakes over it below', () => {
+    expect(nightJump(0, 1)).toBe(true);
+    expect(nightJump(1, 0)).toBe(true);
+    expect(nightJump(0.6, 0.62)).toBe(false);
+    expect(nightJump(0.5, 0.5 + NIGHT_JUMP * 1.5)).toBe(true);
+    expect(nightJump(0, 0)).toBe(false);
+  });
+
+  it('restart forgets every room and shows none until baked again', () => {
+    const light = new RoomLight({} as THREE.WebGLRenderer, new THREE.Scene()) as unknown as { slots: (string | null)[]; queue: GiQueue; restart(): void };
+    light.slots = ['a', null, 'b'];
+    light.queue = new GiQueue(2);
+    light.queue.set(0, [0, 0, 1], 4);
+    light.queue.set(2, [5, 0, 1], 4);
+    ROOM_UNIFORMS.lapinGI[0] = 2;
+    light.restart();
+    expect(light.slots).toEqual([null, null, null]);
+    expect(light.queue.baked(0)).toBe(false);
+    expect(light.queue.baked(2)).toBe(false);
+    expect(ROOM_UNIFORMS.lapinGI[0]).toBe(0);
   });
 });

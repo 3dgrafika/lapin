@@ -26,15 +26,47 @@ public sealed record StairPlacement(Vec2 At, Vec2 Dir, bool TurnLeft, double Z0)
 /// </summary>
 public static class StairBuilder
 {
-    public static StairSpec SpecOf(IModelView m, Entity stair) =>
-        (m.RelatingOf(stair.Id, IfcClass.RelDefinesByType) is { } type ? StairSpec.From(type.Attrs["spec"]) : null) ?? StairSpec.Default();
+    public static StairSpec SpecOf(IModelView m, Entity stair)
+    {
+        var spec = (m.RelatingOf(stair.Id, IfcClass.RelDefinesByType) is { } type ? StairSpec.From(type.Attrs["spec"]) : null) ?? StairSpec.Default();
+        // A stair's own rules over its type's (in-app report #281).
+        return OwnRules(spec.Rules, stair.Attrs["rules"]) is { } own ? spec with { Rules = own } : spec;
+    }
+
+    /// <summary>
+    /// A stair's own rules (in-app report #281, its <c>rules</c>): the fields it gives over its type's <paramref name="type"/>, the
+    /// others, the inner tread's among them, the type's. Null when it has none, or when they no longer read over the type's (the
+    /// type's rules changed since, a least value now above its most): the stair then keeps the type's, and can still be changed.
+    /// </summary>
+    public static StairRules? OwnRules(StairRules type, JsonNode? own)
+    {
+        if (own is not JsonObject o || o.Count == 0) return null;
+        try { return ReadOwnRules(type, o); }
+        catch (CommandException) { return null; }
+    }
+
+    /// <summary>
+    /// What the inspector shows of a stair's own rules: its type's rules (the placeholders), and whether the stair has an override
+    /// that was set aside because it no longer reads over them (see <see cref="OwnRules"/>).
+    /// </summary>
+    public static (StairRules Type, bool SetAside) RulesOf(IModelView m, Entity stair)
+    {
+        var type = (m.RelatingOf(stair.Id, IfcClass.RelDefinesByType) is { } t ? StairSpec.From(t.Attrs["spec"]) : null) ?? StairSpec.Default();
+        var given = stair.Attrs["rules"] is JsonObject { Count: > 0 };
+        return (type.Rules, given && OwnRules(type.Rules, stair.Attrs["rules"]) is null);
+    }
+
+    /// <summary>A stair's own rules read over its type's, checked (<see cref="StairRuleSection.Read"/>); the inner tread's stay the type's.</summary>
+    public static StairRules ReadOwnRules(StairRules type, JsonObject own) =>
+        StairRuleSection.Read(type.Set, own, type) with { InnerTreadMin = type.InnerTreadMin, InnerTreadAt = type.InnerTreadAt };
 
     public static StairInputs InputsOf(Entity e)
     {
         static int? Whole(double? v) => v is { } x ? (int)Math.Round(x) : null;
         // A winding turn's corners (report #109): the winders at each and the straight treads between a U's.
         return new(e.NumOrNull("width"), Whole(e.NumOrNull("risers")), e.NumOrNull("riserHeight"), e.NumOrNull("tread"), e.NumOrNull("landing"), e.NumOrNull("sweep"),
-            Whole(e.NumOrNull("winders")), Whole(e.NumOrNull("windersEnd")), Whole(e.NumOrNull("treadsBetween")), e.NumOrNull("landingWidth"), Whole(e.NumOrNull("landingRiser")));
+            Whole(e.NumOrNull("winders")), Whole(e.NumOrNull("windersEnd")), Whole(e.NumOrNull("treadsBetween")), e.NumOrNull("landingWidth"), Whole(e.NumOrNull("landingRiser")),
+            Whole(e.NumOrNull("windersMid")));
     }
 
     /// <summary>The railing's sides for an instance: its own (<c>railingSides</c>), else the type's.</summary>
@@ -253,6 +285,8 @@ public static class StairBuilder
             // A sketched stair of concrete with a waist slab (report 201): each tread's soffit slopes with the walk, a waist under the
             // steps' inner corners as a flight's (FlightProfile), so together they make the inclined slab, not a stair of blocks.
             if (!plates && !solidKind && r.Sketch is { } sk && SketchTread(r, sk, wd, place, top, waist) is { } sloped) { winders.Add(sloped); }
+            // A spiral's or curved stair's waist slab smooth underneath (in-app report #323): each tread's soffit part of one helix.
+            else if (!plates && !solidKind && spec.Construction.SmoothSoffit && r.Arc is { } ha && HelicalTread(r, ha, wd, place, top, waist, place.Z0 - f - waist) is { } helical) { winders.Add(helical); }
             else
             {
                 var bottom = plates ? top - waist : top - r.RiserHeight - waist;
@@ -262,11 +296,11 @@ public static class StairBuilder
             if (bed > 0 && Prism.ExtrudeFootprint(outline, top, bed, "bed") is { } bs) beds.Add(bs);
         }
         if (winders.Count > 0) parts.Add(new GeometryPart(r.Arc != null ? "Treads" : "Winders", concreteColor, Openings.Combine(winders, "winders"), concrete, "winders"));
-        // A spiral turns round a pole from the floor to the handrail's height over its top.
-        if (spec.Shape == "spiral" && r.Arc is { } arc)
+        // A spiral turns round a pole from the floor to the handrail's height over its top, unless it has none (in-app report #323).
+        if (spec.HasPole && r.Arc is { } arc)
         {
             var c = place.World(arc.Centre);
-            var radius = Math.Max(0.03, Math.Min(0.08, arc.Inner * 0.8));
+            var radius = StairSpec.PoleRadius(arc.Inner);
             if (Prism.Cylinder(c, place.Z0, radius, r.Height + spec.Railing.Height, 16, "pole") is { } pole)
                 parts.Add(new GeometryPart("Pole", "#5a5a5a", pole, null, "pole"));
         }
@@ -441,6 +475,51 @@ public static class StairBuilder
         for (var i = 0; i < ring.Length; i++)
         {
             var j = (i + 1) % ring.Length;
+            faces.Add(new FaceInput([los[i], los[j], his[j], his[i]], null, new Vec3(world[j].Y - world[i].Y, world[i].X - world[j].X, 0), "side"));
+        }
+        return SolidBuilder.Make(verts, faces, "winder");
+    }
+
+    /// <summary>
+    /// A round stair's tread on a smooth waist slab (in-app report #323): its top level, its soffit a helix a waist (measured square
+    /// to the walking line's slope) under the line through the steps' inner corners, never lower than <paramref name="floor"/> (where
+    /// the stepped first tread's foot is). Each riser's line climbs a riser, so the soffits of the treads meet into one surface.
+    /// </summary>
+    static Solid? HelicalTread(Resolved r, ArcRun arc, Winder wd, StairPlacement place, double top, double waist, double floor)
+    {
+        var k = wd.Riser - 1;
+        var (h, b) = (r.RiserHeight, r.Tread);
+        if (k < 0 || b < 1e-6 || wd.Outline.Length < 4 || wd.Outline.Length % 2 != 0) return null;
+        var wv = waist * Math.Sqrt(h * h + b * b) / b;
+        var a0 = arc.Angle(k);
+        // How far round from this tread's front riser (0) to its back one (1) a point of its outline is.
+        double U(Vec2 p)
+        {
+            var d = Math.Atan2(p.Y - arc.Centre.Y, p.X - arc.Centre.X) - a0;
+            d = Math.IEEERemainder(d, 2 * Math.PI);
+            return Math.Clamp(d / arc.Step, 0, 1);
+        }
+        double Lo(Vec2 p) => Math.Max(floor, top - wv - (1 - U(p)) * h);
+        var ring = wd.Outline;
+        if (ring.Any(p => top - Lo(p) < 1e-4)) return null;
+        var verts = new List<Vec3>();
+        var los = ring.Select(p => { verts.Add(place.World(p).At(Lo(p))); return verts.Count - 1; }).ToArray();
+        var his = ring.Select(p => { verts.Add(place.World(p).At(top)); return verts.Count - 1; }).ToArray();
+        var faces = new List<FaceInput> { new(his, null, Vec3.UnitZ, "top") };
+        // The soffit, not flat: in triangles between the outer arc's points (0..m) and the inner one's (back from 2m + 1).
+        var m = ring.Length / 2 - 1;
+        for (var i = 0; i < m; i++)
+        {
+            var (o0, o1, i1, i0) = (i, i + 1, 2 * m - i, 2 * m + 1 - i);
+            faces.Add(new FaceInput([los[o0], los[o1], los[i1]], null, -Vec3.UnitZ, "bottom"));
+            faces.Add(new FaceInput([los[o0], los[i1], los[i0]], null, -Vec3.UnitZ, "bottom"));
+        }
+        // The sides, each square to the plan and facing out of the tread (its outline taken counter-clockwise).
+        var ccw = Polygon2.SignedArea(ring) >= 0;
+        var world = ring.Select(p => place.World(p)).ToArray();
+        for (var n = 0; n < ring.Length; n++)
+        {
+            var (i, j) = ccw ? (n, (n + 1) % ring.Length) : ((n + 1) % ring.Length, n);
             faces.Add(new FaceInput([los[i], los[j], his[j], his[i]], null, new Vec3(world[j].Y - world[i].Y, world[i].X - world[j].X, 0), "side"));
         }
         return SolidBuilder.Make(verts, faces, "winder");
@@ -727,7 +806,8 @@ public static class StairBuilder
             else if (upright && Math.Abs(path[^1].Surface - surface) > 1e-9) path.Add((p, surface));
         }
         // A U turning at two corners of its own (report #109) turns twice as an L does, the short side's treads between.
-        var quarter = r.Spec.Shape == "l" || (r.Spec.Shape == "u" && r.Flights.Count == 3);
+        // A four-flight stair (a user's question, 24.12.2026) turns three times as an L does.
+        var quarter = r.Spec.Shape is "l" or "square" || (r.Spec.Shape == "u" && r.Flights.Count == 3);
         // Forum topic 104 (a dog-leg stair): the handrail runs parallel to the pitch line, the railing's height over the nosings;
         // it starts half a tread before the first nosing (still on the pitch) and drops there to its post on the floor, and ends
         // half a tread past the last nosing, level at its height over the floor above. At a landing it runs level at its height
@@ -952,12 +1032,26 @@ public static class StairBuilder
             var world = path.Select(p => place.World(p.P, p.Surface)).ToList();
             // A handrail on the wall: the bar on brackets out to the stair's side (left as one climbs, or right).
             if (wallHandrail) { metal.AddRange(Railings.WallHandrail(world, rail, left ? 1 : -1)); continue; }
-            var (m, g) = Railings.Solids(world, rail, (at, half) => GroundUnder(r, place, at, half, at.Z + Math.Max(0.3, rail.Height)));
+            // A round stair's outer side (decision 4797): its half-step pieces one line, posts at the type's spacing along the arc,
+            // as a drawn railing's, not one at every half step. The inner (pole) side and balusters keep what decision 4774 gave them.
+            var outerArc = r.Arc is { } arc && left != (arc.Step > 0) && rail.Style != "balusters" && world.Count > 2;
+            var (m, g) = Railings.Solids(world, rail, (at, half) => GroundUnder(r, place, at, half, at.Z + Math.Max(0.3, rail.Height)),
+                outerArc ? new int[world.Count - 1] : null, minGap: PostGap(r));
             metal.AddRange(m);
             glass.AddRange(g);
         }
         return (metal, glass);
     }
+
+    /// <summary>
+    /// How close a railing's posts may stand on a stair that turns: a post closer in plan than half a tread to the one before is left
+    /// out (balusters, than half their spacing), the closest any stair's are (at its foot and top). Round a corner the short pieces of
+    /// the line (a flight's last nosing, the corner a little in, the next flight's first) would stand three posts a few centimetres apart:
+    /// a four-flight stair's three corners (decision 4772), an L's and a U's landings and winders, an arc's inner side, a sketch's turns
+    /// (decision 4774). A straight stair's stand where they always have (0, none left out).
+    /// </summary>
+    static double PostGap(Resolved r) =>
+        r.Sketch == null && r.Spec.Shape is ("straight" or "straight-landing") ? 0 : Math.Max(0, r.Tread / 2 - 0.001);
 
     /// <summary>A railing's line on one side in plan (world) with the height of the surface under it (the nosing line, world), one list per run; empty when the stair has none there.</summary>
     public static List<List<(Vec2 P, double Z)>> RailingLines(IModelView m, Entity stair, string side)
@@ -1064,7 +1158,7 @@ public static class StairBuilder
 
     // ─── The opening in the floor above ─────────────────────────────────────
 
-    /// <summary>What the stair (or ramp) asks of the floor above: the box, in plan, of everything that comes within the headroom of that floor's underside.</summary>
+    /// <summary>What the stair (or ramp) asks of the floor above: the box, in plan, of everything that comes within the headroom of that floor's underside, less the floor its top flight arrives on when that lies inside the box (<see cref="WithoutArrival"/>).</summary>
     public static IReadOnlyList<Vec2>? OpeningContour(IModelView m, Entity stair)
     {
         if (TopPoint(m, stair) is not { } topAt || Spatial.StoreyOf(m, stair.Id) is not { } storey || TopStorey(m, stair, storey) is not { } top) return null;
@@ -1086,7 +1180,53 @@ public static class StairBuilder
         foreach (var wd in r.Winders) if (wd.Z > limit) pts.AddRange(wd.Outline);
         if (pts.Count < 3) return null;
         double x0 = pts.Min(p => p.X), x1 = pts.Max(p => p.X), y0 = pts.Min(p => p.Y), y1 = pts.Max(p => p.Y);
-        return [place.World(new Vec2(x0, y0)), place.World(new Vec2(x1, y0)), place.World(new Vec2(x1, y1)), place.World(new Vec2(x0, y1))];
+        var local = WithoutArrival(r, x0, x1, y0, y1) ?? [new(x0, y0), new(x1, y0), new(x1, y1), new(x0, y1)];
+        return [.. local.Select(p => place.World(p))];
+    }
+
+    /// <summary>
+    /// The box round the stair's high parts without the floor one steps off onto (decision 4796): a stair whose top flight arrives
+    /// inside that box (a four-flight stair, beside its own foot) keeps the floor in front of its last riser, as wide as the flight,
+    /// out to the box's far side, so the opening is an L (or a U when it is notched mid-side); a split stair's two returns each keep
+    /// theirs (audit 28.12.2026). Null when the arrival lies outside the box, as a straight, L, U or split stair's does by default
+    /// (their openings unchanged), or the stair is not of straight flights square to its frame.
+    /// </summary>
+    static List<Vec2>? WithoutArrival(Resolved r, double x0, double x1, double y0, double y1)
+    {
+        const double eps = 1e-6;
+        if (r.Arc != null || r.Sketch != null || r.Flights.Count < 2) return null;
+        // What is left of the box: for each flight that reaches the top (a split stair's two returns; the last flight of any other),
+        // the strips round its arrival, joined into one outline (a ring would leave a floor island: kept a box).
+        var left = new List<(double X0, double Y0, double X1, double Y1)> { (x0, y0, x1, y1) };
+        var any = false;
+        foreach (var fl in r.Flights)
+        {
+            if (fl != r.Flights[^1] && Math.Abs(fl.Z0 + fl.Risers * r.RiserHeight - r.Height) > eps) continue;
+            var (at, dir) = (fl.Start + fl.Dir * r.RunOf(fl), fl.Dir);
+            if (Math.Abs(dir.X) > eps && Math.Abs(dir.Y) > eps) return null;
+            var across = dir.Perp * (r.WidthOf(fl) / 2);
+            var far = at + dir * (Math.Max(x1 - x0, y1 - y0) * 2 + 1);
+            Vec2[] ends = [at - across, at + across, far - across, far + across];
+            double a0 = Math.Max(x0, ends.Min(p => p.X)), a1 = Math.Min(x1, ends.Max(p => p.X));
+            double b0 = Math.Max(y0, ends.Min(p => p.Y)), b1 = Math.Min(y1, ends.Max(p => p.Y));
+            if (a1 - a0 < 1e-3 || b1 - b0 < 1e-3) continue;
+            any = true;
+            var next = new List<(double X0, double Y0, double X1, double Y1)>();
+            foreach (var (u0, v0, u1, v1) in left)
+            {
+                double c0 = Math.Max(u0, a0), c1 = Math.Min(u1, a1), d0 = Math.Max(v0, b0), d1 = Math.Min(v1, b1);
+                if (c1 - c0 < 1e-3 || d1 - d0 < 1e-3) { next.Add((u0, v0, u1, v1)); continue; }
+                next.Add((u0, v0, c0, v1));
+                next.Add((c1, v0, u1, v1));
+                next.Add((c0, v0, c1, d0));
+                next.Add((c0, d1, c1, v1));
+            }
+            left = next;
+        }
+        if (!any) return null;
+        var strips = left.Where(s => s.X1 - s.X0 > 1e-3 && s.Y1 - s.Y0 > 1e-3)
+            .Select(s => new OutlineUnion.Loop([new(s.X0, s.Y0), new(s.X1, s.Y0), new(s.X1, s.Y1), new(s.X0, s.Y1)], null)).ToList();
+        return strips.Count > 0 && OutlineUnion.Of(strips)?.Single is { } loop && loop.Corners.Count > 4 ? loop.Corners : null;
     }
 
     /// <summary>Where a stair or a ramp arrives, in plan.</summary>
@@ -1116,9 +1256,22 @@ public static class StairBuilder
             if (existing != null) ctx.Remove(existing.Id);
             return;
         }
-        if (existing != null && m.RelatingOf(existing.Id, IfcClass.RelVoidsElement)?.Id == slab.Id) return;
-        if (existing != null) ctx.Remove(existing.Id);
-        var opening = new Entity(ctx.NewId(), IfcClass.OpeningElement, stair.Class == IfcClass.Ramp ? "Ramp opening" : "Stair opening", new JsonObject { ["stairId"] = stair.Id }, "OPENING");
+        if (existing != null)
+        {
+            if (m.RelatingOf(existing.Id, IfcClass.RelVoidsElement)?.Id == slab.Id) return;
+            // Now under another slab: the same opening, its GlobalId kept, voids that one instead (audit 24.12.2026, E23).
+            if (m.RelationsOf(existing.Id, IfcClass.RelVoidsElement).FirstOrDefault(r => r.Related.Contains(existing.Id)) is { } voids)
+            {
+                if (voids.Related.Count == 1) { ctx.ReplaceRelation(voids with { Relating = slab.Id }); return; }
+                ctx.Unrelate(IfcClass.RelVoidsElement, existing.Id);
+            }
+            ctx.AddRelation(new Relation(ctx.NewId(), IfcClass.RelVoidsElement, slab.Id, [existing.Id]));
+            return;
+        }
+        // Made again (noOpening set and cleared, the stair back under a slab): the id derived from the stair's, the same each time.
+        var id = GlobalId.Derive(stair.Id, "stairOpening");
+        if (m.Get(id) != null) id = ctx.NewId();
+        var opening = new Entity(id, IfcClass.OpeningElement, stair.Class == IfcClass.Ramp ? "Ramp opening" : "Stair opening", new JsonObject { ["stairId"] = stair.Id }, "OPENING");
         ctx.Add(opening);
         ctx.AddRelation(new Relation(ctx.NewId(), IfcClass.RelVoidsElement, slab.Id, [opening.Id]));
     }
@@ -1129,7 +1282,7 @@ public static class StairBuilder
 /// in the stairs' line styles (seen under the cut, overhead over it), and what it writes on them, as the type asks
 /// (<see cref="StairPlanSymbols"/>; report #46, decision 190): each step's number in a circle beside the walking line, from
 /// the first riser up (the last one on what it climbs to; only those under the cut when the type says so, report #219), "UP" at
-/// the foot of the arrow, and a label by the foot with the risers, the riser and tread, and the width (a stair tag's default
+/// the foot of the arrow (in the drawing language, or the type's own word: forum topic 501), and a label by the foot with the risers, the riser and tread, and the width (a stair tag's default
 /// template writes the same, its fields the stair's own: <see cref="StairFields"/>, report #218). Drawn by the engine as marks, so the plan on screen, a sheet and its PDF are one.
 /// </summary>
 public static class StairMarks
@@ -1144,7 +1297,7 @@ public static class StairMarks
         var style = Standards.TextOf(c.Book, Standards.DefaultRoomTag.TextStyle);
         // A site plan draws the stairs by their bodies, seen from above: no symbol, no cut.
         var site = SitePlans.Of(c.View) != null;
-        double? cut = site ? null : Views.Range(m, c.View).Cut;
+        double? cutAll = site ? null : Views.Range(m, c.View).Cut;
         var filters = c.Services?.All<IViewElementFilter>() ?? [];
         var storeyZ = (storeyId != null ? m.Get(storeyId) : null)?.Num("elevation");
         var stairs = m.OfClass(IfcClass.Stair).Where(s => !hidden.Contains(s.Id) && !graphics.Hides(s) && (
@@ -1162,18 +1315,42 @@ public static class StairMarks
             var symbols = spec.Symbols ?? new StairPlanSymbols();
             var mark = new ViewMark(stair.Id);
             Vec2 V(Vec2 local) => c.Map(place.World(local), place.Z0);
+            // Within a plan region, broken at the region's own cut (decision 4123), taken where the stair starts.
+            double? cut = cutAll != null ? Views.Range(m, PlanRegions.At(m, c.View, V(new Vec2(0, 0)))).Cut : null;
             var hc = cut - place.Z0;
-            var plan = StairPlan.Of(r, hc, symbols.AboveCut, symbols.Break, 3 * c.Mm);
+            // A plan of a storey above (forum topic 501): the stair broken where its own storey's plan cuts it (as high over
+            // its storey as this plan's cut is over this one), the flight from below that break dashed or in halftone as the
+            // type says; continuous (a type saved before), the stair whole as it always was.
+            var lowerStyle = spec.LowerFlightStyle;
+            double? lowerCut = upper && lowerStyle != "continuous" && cut is { } cz0 && storeyZ is { } sz0 && Spatial.StoreyOf(m, stair.Id) is { } own
+                ? own.Num("elevation") + (cz0 - sz0) : null;
+            var plan = lowerCut is { } lc ? StairPlan.Of(r, lc - place.Z0, "dashed", symbols.Break, 3 * c.Mm) : StairPlan.Of(r, hc, symbols.AboveCut, symbols.Break, 3 * c.Mm);
+            // A plan of a storey above (forum topic 594): the floor this stair climbs to hides what lies under it, so only the
+            // part seen through its opening is drawn (the opening holds only what comes within the headroom, shorter than the stair).
+            var covers = upper && cut is { } cc ? Covers(m, place.Z0, place.Z0 + r.Height, cc, hidden, graphics) : [];
+            void Draw(IEnumerable<Vec2> local, bool closed, string layer, double w, string ink, double[]? dash)
+            {
+                foreach (var (pts, shut) in Uncovered([.. local.Select(p => place.World(p))], closed, covers))
+                    mark.Polyline(pts.Select(p => c.Map(p, place.Z0)).ToList(), shut, layer, w, ink, dash);
+            }
             if (!site)
             {
                 var seen = pens.Of(stair, LineRole.Projection, filtered?.Color);
                 var over = pens.Of(stair, LineRole.Overhead, filtered?.Color);
+                var below = LowerFlightPen(lowerStyle, seen, over, graphics);
                 foreach (var line in plan.Lines.Concat(plan.Walk))
                 {
+                    if (lowerCut != null)
+                    {
+                        // Over the lower plan's cut: this storey's part, seen; under it: the flight from below.
+                        var (lw, lInk, lDash) = line.Above ? seen : below;
+                        Draw(line.Points, line.Closed, line.Above ? "STAIR" : "STAIR-BELOW", lw, lInk, lDash);
+                        continue;
+                    }
                     var (w, ink, dash) = line.Above ? over : seen;
-                    mark.Polyline(line.Points.Select(V).ToList(), line.Closed, line.Above ? "STAIR-OVERHEAD" : "STAIR", w, ink, dash);
+                    Draw(line.Points, line.Closed, line.Above ? "STAIR-OVERHEAD" : "STAIR", w, ink, dash);
                 }
-                foreach (var br in plan.Breaks) mark.Polyline(br.Select(V).ToList(), false, "STAIR", seen.Width, seen.Color, null);
+                foreach (var br in plan.Breaks) Draw(br, false, "STAIR", seen.Width, seen.Color, null);
             }
             var color = style.Color ?? "#000000";
             var h = Math.Max(1.8, style.Height * 0.8);
@@ -1186,22 +1363,25 @@ public static class StairMarks
                     // Over the cut and not drawn: no number either; drawn, numbered unless the type numbers only the steps under the cut (report #219).
                     if (!site && hc is { } top && n * r.RiserHeight > top + 1e-9
                         && (symbols.AboveCut == "hidden" || (!symbols.NumbersAboveCut && symbols.AboveCut != "whole"))) continue;
+                    if (Covered(place.World(at), covers)) continue;
                     var p = V(at);
                     mark.Polyline(ViewMark.Circle(p, radius, 20), true, "STAIR-NUMBERS", Pens.Default.Hatch, color);
                     mark.Text(new PenText(p, n.ToString(System.Globalization.CultureInfo.InvariantCulture), nh, 0, "middle", "middle", false, style.Font), color);
                 }
             }
             var foot = r.Foot;
+            // The arrow's words (forum topic 501, post #5): the type's own, else the project's drawing language's.
+            string Word(string? own, string english) => string.IsNullOrWhiteSpace(own) ? DrawingWords.Of(english, c.Book.DrawingLang) : own.Trim();
             if (symbols.Up)
             {
                 if (upper && r.Flights.Count > 0)
                 {
                     var topFl = r.Flights[^1];
                     var topAt = topFl.Start + topFl.Dir * (r.RunOf(topFl) + r.Tread * 0.8);
-                    mark.Text(new PenText(V(topAt), "DN", h, 0, "middle", "middle", true, style.Font), color);
+                    mark.Text(new PenText(V(topAt), Word(symbols.DownText, "DN"), h, 0, "middle", "middle", true, style.Font), color);
                 }
                 else if (!upper)
-                    mark.Text(new PenText(V(foot.At - foot.Dir * (r.Tread * 0.8)), "UP", h, 0, "middle", "middle", true, style.Font), color);
+                    mark.Text(new PenText(V(foot.At - foot.Dir * (r.Tread * 0.8)), Word(symbols.UpText, "UP"), h, 0, "middle", "middle", true, style.Font), color);
             }
             if (symbols.Label && !upper)
             {
@@ -1234,18 +1414,120 @@ public static class StairMarks
                             pieces.Add((x, b.P, b.Z > cz));
                         }
                         else pieces.Add((a.P, b.P, cut is { } cz2 && Math.Max(a.Z, b.Z) > cz2 + 1e-9));
+                        // A plan of a storey above: the railing under the lower plan's cut drawn as the flight from below (forum topic 501).
+                        if (lowerCut is { } lcz)
+                        {
+                            var bel = LowerFlightPen(lowerStyle, seen, over, graphics);
+                            foreach (var (pa, pb) in SplitAt(a, b, lcz))
+                            {
+                                var under = Math.Max(Lerp(a, b, pa), Lerp(a, b, pb)) <= lcz + 1e-9;
+                                var (w, ink, dash) = under ? bel : seen;
+                                foreach (var (qa, qb) in UncoveredSpans(pa, pb, covers))
+                                    rail.Line(c.Map(qa, place.Z0), c.Map(qb, place.Z0), under ? "STAIR-BELOW" : "STAIR", w, ink, dash);
+                            }
+                            continue;
+                        }
                         foreach (var (pa, pb, above) in pieces)
                         {
                             if (above && symbols.AboveCut == "hidden") continue;
                             var overhead = above && symbols.AboveCut != "whole";
                             var (w, ink, dash) = overhead ? over : seen;
-                            rail.Line(c.Map(pa, place.Z0), c.Map(pb, place.Z0), overhead ? "STAIR-OVERHEAD" : "STAIR", w, ink, dash);
+                            foreach (var (qa, qb) in UncoveredSpans(pa, pb, covers))
+                                rail.Line(c.Map(qa, place.Z0), c.Map(qb, place.Z0), overhead ? "STAIR-OVERHEAD" : "STAIR", w, ink, dash);
                         }
                     }
                 if (rail.Lines.Count > 0) yield return rail;
             }
             if (mark.Texts.Count > 0 || mark.Lines.Count > 0) yield return mark;
         }
+    }
+
+    /// <summary>
+    /// The floors that hide a stair from a plan above (forum topic 594): those shown whose top is over the stair's foot and no
+    /// higher than the plan's cut, and that the stair climbs to (their top no lower than a quarter metre under the stair's top: a
+    /// stair through two storeys stays whole on the one between). Each one's outline and its holes, even-odd, in plan.
+    /// </summary>
+    static List<Vec2[][]> Covers(IModelView m, double foot, double top, double cut, IReadOnlySet<string> hidden, VisibilityGraphics graphics)
+    {
+        var o = new List<Vec2[][]>();
+        foreach (var slab in m.OfClass(IfcClass.Slab))
+        {
+            if (hidden.Contains(slab.Id) || graphics.Hides(slab)) continue;
+            var z = Slabs.Top(m, slab);
+            if (z <= foot + 0.05 || z > cut + 1e-6 || z < top - 0.25) continue;
+            var outline = Slabs.Contour(slab);
+            if (outline.Count < 3) continue;
+            o.Add([[.. outline], .. Slabs.Holes(m, slab.Id).Select(h => h.Contour.ToArray())]);
+        }
+        return o;
+    }
+
+    static bool Covered(Vec2 p, List<Vec2[][]> covers) => covers.Any(rings => Polygon2.Inside(rings, p));
+
+    /// <summary>The parts of segment a→b that no floor of <paramref name="covers"/> hides.</summary>
+    static IEnumerable<(Vec2 A, Vec2 B)> UncoveredSpans(Vec2 a, Vec2 b, List<Vec2[][]> covers)
+    {
+        if (covers.Count == 0) { yield return (a, b); yield break; }
+        var spans = new List<(double, double)>();
+        foreach (var rings in covers) Polygon2.InsideIntervals(rings, a, b, 0, 1, spans);
+        var d = b - a;
+        foreach (var (t0, t1) in Polygon2.Outside(spans))
+            if ((t1 - t0) * d.Length > 1e-6) yield return (a + d * t0, a + d * t1);
+    }
+
+    /// <summary>A polyline (in plan) less what the floors of <paramref name="covers"/> hide: itself when nothing does, else its seen pieces, open.</summary>
+    static List<(List<Vec2> Points, bool Closed)> Uncovered(List<Vec2> pts, bool closed, List<Vec2[][]> covers)
+    {
+        if (covers.Count == 0 || pts.Count < 2) return [(pts, closed)];
+        var o = new List<(List<Vec2>, bool)>();
+        List<Vec2>? piece = null;
+        var whole = true;
+        var n = closed ? pts.Count : pts.Count - 1;
+        for (var i = 0; i < n; i++)
+        {
+            Vec2 a = pts[i], b = pts[(i + 1) % pts.Count];
+            var seen = UncoveredSpans(a, b, covers).ToList();
+            if (seen.Count != 1 || (seen[0].A - a).Length > 1e-9 || (seen[0].B - b).Length > 1e-9) whole = false;
+            foreach (var (sa, sb) in seen)
+            {
+                if (piece != null && (piece[^1] - sa).Length < 1e-9) piece.Add(sb);
+                else { piece = [sa, sb]; o.Add((piece, false)); }
+            }
+            if (seen.Count == 0 || (seen[^1].B - b).Length > 1e-9) piece = null;
+        }
+        return whole ? [(pts, closed)] : o;
+    }
+
+    /// <summary>
+    /// The pen of the flight from the lower storey in a plan above (forum topic 501): the seen pen dashed (the overhead pen's
+    /// dash), or the seen pen in the project's halftone grey.
+    /// </summary>
+    static (double Width, string Color, double[]? Dash) LowerFlightPen(string style,
+        (double Width, string Color, double[]? Dash) seen, (double Width, string Color, double[]? Dash) over, VisibilityGraphics graphics) => style switch
+    {
+        "dashed" => (seen.Width, seen.Color, over.Dash ?? [2, 1]),
+        "halftone" => (seen.Width, graphics.HalftoneColor, seen.Dash),
+        _ => seen,
+    };
+
+    /// <summary>A railing's segment split where its height passes <paramref name="z"/>, in plan.</summary>
+    static IEnumerable<(Vec2 A, Vec2 B)> SplitAt((Vec2 P, double Z) a, (Vec2 P, double Z) b, double z)
+    {
+        if ((a.Z - z) * (b.Z - z) < 0)
+        {
+            var x = a.P + (b.P - a.P) * ((z - a.Z) / (b.Z - a.Z));
+            yield return (a.P, x);
+            yield return (x, b.P);
+        }
+        else yield return (a.P, b.P);
+    }
+
+    /// <summary>The height at a point of a railing's segment in plan (between its ends).</summary>
+    static double Lerp((Vec2 P, double Z) a, (Vec2 P, double Z) b, Vec2 p)
+    {
+        var d = b.P - a.P;
+        var t = d.Length < 1e-12 ? 0 : Math.Clamp(Vec2.Dot(p - a.P, d) / Vec2.Dot(d, d), 0, 1);
+        return a.Z + (b.Z - a.Z) * t;
     }
 
     /// <summary>

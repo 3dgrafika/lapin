@@ -13,7 +13,7 @@ namespace Lapin.Drafting.Cad;
 /// group it is in (<see cref="Group"/>), which shows and locks its layers together (<see cref="Shows"/>, <see cref="Held"/>).
 /// One list, the project's <c>draftLayers</c> (<see cref="DraftLayers"/>, decision 714), whichever way it was made.
 /// </summary>
-public sealed record CadLayer(string Name, string Color = "#18181b", double Weight = 0.25, string LineType = "continuous", bool Visible = true, bool Locked = false, string? Group = null)
+public sealed record CadLayer(string Name, string Color = "#18181b", double Weight = 0.25, string LineType = "continuous", bool Visible = true, bool Locked = false, string? Group = null, bool Greyed = false)
 {
     /// <summary>Its group hidden (read from the standards; never written with the layer).</summary>
     public bool GroupHidden { get; init; }
@@ -36,6 +36,7 @@ public sealed record CadLayer(string Name, string Color = "#18181b", double Weig
     {
         var o = new JsonObject { ["name"] = Name, ["color"] = Color, ["weight"] = Weight, ["lineType"] = LineType, ["visible"] = Visible, ["locked"] = Locked };
         if (Group != null) o["group"] = Group;
+        if (Greyed) o["greyed"] = true;
         return o;
     }
 
@@ -46,7 +47,7 @@ public sealed record CadLayer(string Name, string Color = "#18181b", double Weig
         // Lapin's line types, or one of the project's own by its name (an unknown one draws continuous).
         var lt = (string?)o["lineType"] is { Length: > 0 and <= 64 } l ? l : "continuous";
         var group = o["group"] is JsonValue gv && gv.TryGetValue<string>(out var g) && g.Length > 0 ? g : null;
-        return new CadLayer(name, (string?)o["color"] ?? "#18181b", Math.Clamp(Json.Number(o["weight"]) ?? 0.25, 0.05, 2), lt, B(o["visible"], true), B(o["locked"], false), group);
+        return new CadLayer(name, (string?)o["color"] ?? "#18181b", Math.Clamp(Json.Number(o["weight"]) ?? 0.25, 0.05, 2), lt, B(o["visible"], true), B(o["locked"], false), group, B(o["greyed"], false));
     }
 }
 
@@ -196,15 +197,15 @@ public static class Drafts
     /// <summary>
     /// What a drafted shape is for, so Studio's operations find their parts:
     /// construction lines (draft: shown, never printed), a profile, a hole, a
-    /// path, a second rail, an axis, the profile a sweep ends with; a stair's sketch's sides and risers (its path is a path).
+    /// path, a second rail, an axis, the profile a sweep ends with; a stair's sketch's sides, risers and landings (its path is a path).
     /// </summary>
-    public static readonly string[] Roles = ["draft", "profile", "hole", "path", "rail", "axis", "endProfile", "boundary", "riser"];
+    public static readonly string[] Roles = ["draft", "profile", "hole", "path", "rail", "axis", "endProfile", "boundary", "riser", "landing"];
 
     /// <summary>The colour a shape of a stair's sketch is drawn in when it has none of its own (as Revit's: the sides green, the path blue).</summary>
     /// <summary>Whether a draft is one of a sketch board's own lines: drawn (no role, or a profile's), not a construction line.</summary>
     public static bool IsSketchLine(Entity e) => e.Str("role") is null or "profile" && e.Str("layer") != ConstructionLayer;
 
-    public static string? RoleColor(string? role) => role switch { "boundary" => "#16a34a", "riser" => "#18181b", _ => null };
+    public static string? RoleColor(string? role) => role switch { "boundary" => "#16a34a", "riser" => "#18181b", "landing" => "#2563eb", _ => null };
 
     public static string? CheckRole(JsonNode? role) => (string?)role switch
     {
@@ -362,10 +363,12 @@ public static class Drafts
     /// <paramref name="mk"/>: its background and solid fills, its batts or its pattern's strokes, and what DXF writes it as (a HATCH on
     /// <paramref name="boundary"/>). Its pattern; null when the library has none of that name (drawn solid).
     /// </summary>
-    static HatchPattern? Lay(ViewContext c, ViewMark mk, JsonObject h, IReadOnlyList<IReadOnlyList<Vec2>> loops, List<PenPath> boundary, string layer, string color, IReadOnlyList<HatchPattern> patterns)
+    static HatchPattern? Lay(ViewContext c, ViewMark mk, JsonObject h, IReadOnlyList<IReadOnlyList<Vec2>> loops, List<PenPath> boundary, string layer, string color, IReadOnlyList<HatchPattern> patterns, bool greyed = false)
     {
         var pattern = HatchLibrary.Find((string?)h["pattern"] ?? "LINES45", patterns);
         var bg = HexColor.IsColour((string?)h["background"]) ? ((string)h["background"]!).Trim() : null;
+        // On a Greyed layer the fill's own colour goes grey too (its stored colour kept).
+        if (greyed && bg != null) bg = color;
         if (bg != null && pattern is { Solid: false }) { mk.Fills.Add((loops, FillInk(h, bg))); mk.Hatches.Add(PenHatch.Filled(boundary, loops)); }
         // A solid fill in its own colour when it has one (decision 1124: a fill chosen before drawing), else the outline's.
         if (pattern == null || pattern.Solid) { mk.Fills.Add((loops, FillInk(h, bg ?? color))); mk.Hatches.Add(PenHatch.Filled(boundary, loops)); }
@@ -397,9 +400,37 @@ public static class Drafts
     public static string FillInk(JsonObject h, string colour) =>
         Json.Number(h["fillOpacity"]) is { } o && o < 100 ? HexColor.WithAlpha(colour, HexColor.Alpha(colour) * Math.Clamp(o, 0, 100) / 100) : colour;
 
+    /// <summary>
+    /// A wipeout (in-app report #310): a closed shape's fill (<c>infill.wipeout: true</c>) of the paper's colour, which covers what is
+    /// drawn under it in the view's draw order. The screen draws the paper's white as its own background (a dark plan's paper), sheets
+    /// and the PDF as the sheet's paper, DXF as a WIPEOUT. The fill's other fields are kept under it, so turning it off gives them back.
+    /// </summary>
+    public const string PaperColour = "#ffffff";
+
+    /// <summary>The layer a wipeout's fill is drawn on (and DXF writes its WIPEOUT on): the screen fills it with its own background.</summary>
+    public const string WipeoutLayer = "WIPEOUT";
+
+    /// <summary>The project's WIPEOUTFRAME (in-app report #310), as AutoCAD's: 0 frames hidden and not printed, 1 shown and printed, 2 shown, not printed.</summary>
+    public const string WipeoutFrameKey = "wipeoutFrame";
+
+    /// <summary>Whether a shape's fill is a wipeout.</summary>
+    public static bool IsWipeout(JsonObject? infill) => infill?["wipeout"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+
+    /// <summary>The project's WIPEOUTFRAME: 0, 1 or 2; 1 (frames on) when it says none, as AutoCAD's default.</summary>
+    public static int WipeoutFrame(IModelView m) =>
+        Json.Number(Spatial.Project(m)?.Attrs[WipeoutFrameKey]) is { } v && v is 0 or 1 or 2 ? (int)v : 1;
+
+    /// <summary>
+    /// Whether a wipeout's frame is drawn: always when the shape says so (<c>frame: "on"</c>, Lapin's own, beyond AutoCAD's), else by
+    /// the project's WIPEOUTFRAME (<paramref name="global"/>): 1 always, 2 on the screen only (not on a sheet, the PDF or a print), 0 never.
+    /// </summary>
+    public static bool WipeoutFrameShows(JsonObject infill, int global, bool print) =>
+        (string?)infill["frame"] == "on" || global == 1 || (global == 2 && !print);
+
     /// <summary>The view's drafted shapes, on their layers' pens.</summary>
     public static IEnumerable<ViewMark> Marks(ViewContext c)
     {
+        var wipeoutFrame = WipeoutFrame(c.Model);
         var layers = Layers(c.Model).ToDictionary(l => l.Name);
         var hidden = (c.View.Attrs["hiddenLayers"] as JsonArray)?.Select(x => (string?)x).ToHashSet() ?? [];
         var patterns = DraftingResources.Patterns(c.Model);
@@ -414,6 +445,8 @@ public static class Drafts
             if (e.Attrs["pathHidden"] is JsonValue ph && ph.TryGetValue<bool>(out var phb) && phb) continue;
             var color = e.Str("color") ?? RoleColor(e.Str("role")) ?? (sketch != null && IsSketchLine(e) ? sketch : null) ?? layer.Color;
             var toned = false;
+            // A Greyed layer (LAYERVIS, in-app report #326): its shapes in the view's halftone, their fills and measurements too.
+            if (layer.Greyed) { color = vg.HalftoneColor; toned = true; }
             // A link's shapes: out when it is hidden, grey when it is halftone.
             if (e.Str(Links.Key) is { } linkId)
             {
@@ -428,7 +461,7 @@ public static class Drafts
             {
                 var loops = HatchLoops(c.Model, e);
                 if (loops.Count == 0) continue;
-                var pattern = Lay(c, mk, h, loops, PenHatch.Straight(loops), layer.Name, color, patterns);
+                var pattern = Lay(c, mk, h, loops, PenHatch.Straight(loops), layer.Name, color, patterns, layer.Greyed);
                 var bg = HexColor.IsColour((string?)h["background"]) ? ((string)h["background"]!).Trim() : null;
                 foreach (var l in loops) mk.Shapes.Add(new Polyline(l, true).ToJson().Also(j => j["hatch"] = true));
                 // A hatch is taken by its outline and by a click inside it: a solid one has no lines to click (report #122, decision 429).
@@ -443,9 +476,19 @@ public static class Drafts
             var construction = e.Str("role") == "draft";
             // A closed shape's own fill or hatch (in-app report #216, decision 1054), under its outline: one object, laid inside it
             // wherever its points go; DXF writes the outline and a HATCH on its layer.
-            if (!construction && e.Attrs[InfillKey] is JsonObject infill && InfillLoops(shape) is { } inside)
+            var wipeout = !construction && e.Attrs[InfillKey] is JsonObject wi && IsWipeout(wi) && InfillLoops(shape) is { } masked ? (Infill: wi, Loops: masked) : ((JsonObject Infill, IReadOnlyList<IReadOnlyList<Vec2>> Loops)?)null;
+            if (wipeout is { } wo)
             {
-                var pattern = Lay(c, mk, infill, inside, InfillBoundary(shape), layer.Name, color, patterns);
+                // A wipeout (in-app report #310): the paper over what is under it, whatever the shape's colour or a halftone; one
+                // solid area a click inside takes; DXF writes it as a WIPEOUT.
+                mk.Fills.Add((wo.Loops, PaperColour));
+                mk.FillLayer = WipeoutLayer;
+                mk.Hatches.Add(PenHatch.Wipeout(wo.Loops));
+                mk.Hit = (wo.Loops, true);
+            }
+            else if (!construction && e.Attrs[InfillKey] is JsonObject infill && InfillLoops(shape) is { } inside)
+            {
+                var pattern = Lay(c, mk, infill, inside, InfillBoundary(shape), layer.Name, color, patterns, layer.Greyed);
                 var bg = HexColor.IsColour((string?)infill["background"]) ? ((string)infill["background"]!).Trim() : null;
                 mk.Hit = (inside, pattern == null || pattern.Solid || bg != null);
             }
@@ -457,7 +500,16 @@ public static class Drafts
             var cloud = hiddenSides.Count == 0 && e.NumOrNull("cloud") is double arc && arc > 0 && shape is Polyline { Closed: true } or Circle ? arc : 0;
             // A complex line type (forum topic 372, decision 1110): its texts, marks and runs laid along the line as it prints.
             var complex = construction ? null : ComplexOf(e, layer, c.Book);
-            foreach (var line in drawn.SelectMany(d => Geo.Polylines(d)))
+            // A wipeout's frame hidden (WIPEOUTFRAME 0, or 2 when printed): no lines, its outline still what a click and a
+            // selection take (and show while it is selected).
+            var frameless = wipeout is { } wf && !WipeoutFrameShows(wf.Infill, wipeoutFrame, c.Print);
+            if (frameless)
+            {
+                foreach (var line in drawn.SelectMany(d => Geo.Polylines(d)))
+                    for (var i = 0; i + 1 < line.Count; i++) mk.Edges.Add((line[i], line[i + 1]));
+                cloud = -1;
+            }
+            else foreach (var line in drawn.SelectMany(d => Geo.Polylines(d)))
                 if (construction) mk.Polyline(line, false, ConstructionLayer, Pens.Default.Hatch, "#8f98a3", [2, 1.5]);
                 else if (complex != null) mk.Patterned(cloud > 0 ? Cloud(line, cloud * c.Mm) : line, complex, c.Mm, layer.Name, WeightOf(e, layer), color, Standards.TextOf(c.Book, Standards.Standard).Font, c.Scale);
                 else if (cloud > 0) mk.Polyline(Cloud(line, cloud * c.Mm), false, layer.Name, WeightOf(e, layer), color, DashOf(e, layer, c.Book));

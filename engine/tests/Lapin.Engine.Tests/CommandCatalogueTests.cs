@@ -25,7 +25,7 @@ public class CommandCatalogueTests
         new ArchitectureModule(), new StructureModule(), new DraftingModule(), new CivilModule(), new Lapin.Phases.PhasesModule(), new StudioModule(),
         new WoodModule(), new SteelModule(), new FurnitureModule(), new Lapin.Mep.MepModule(), new Lapin.Rebar.RebarModule(), new Lapin.SiteWorks.SiteWorksModule(),
         new Lapin.Planning.PlanningModule(), new Lapin.Cost.CostModule(), new Lapin.Transport.TransportModule(), new Lapin.Clash.ClashModule(),
-        new Lapin.Analysis.AnalysisModule(), new Lapin.Scripting.ScriptingModule(),
+        new Lapin.Analysis.AnalysisModule(), new Lapin.Scripting.ScriptingModule(), new Lapin.Options.OptionsModule(),
     ];
 
     static JsonObject Reply(EngineDispatcher d, string method, JsonObject p, Caller caller)
@@ -43,6 +43,22 @@ public class CommandCatalogueTests
         Assert.True(missing.Count == 0, $"Not in catalogue.json (run node scripts/command-catalogue.mjs): {string.Join(", ", missing)}");
         var queries = f.Session.Catalog.QueryNames.Where(n => !CommandCatalogue.SourceQueries.Contains(n)).ToList();
         Assert.True(queries.Count == 0, $"Not in catalogue.json (run node scripts/command-catalogue.mjs): {string.Join(", ", queries)}");
+    }
+
+    [Fact]
+    public void Session_catalogue_carries_the_typed_vocabulary_words()
+    {
+        // Decision 3807: the command words (vocabulary.json, written into catalogue.json by command-catalogue.mjs) are served too.
+        var f = new Fixture(new ArchitectureModule());
+        var d = new EngineDispatcher(f.Session, PackageFiles.Create());
+        var r = Reply(d, "session.catalogue", [], Caller.Local);
+        var words = r["result"]!["words"]!.AsArray().Select(x => x!.AsObject()).ToList();
+        Assert.True(words.Count >= 29, $"{words.Count} words");
+        var line = words.Single(w => (string?)w["command"] == "LINE");
+        Assert.Contains("L", line["autocad"]!.AsArray().Select(x => (string?)x));
+        Assert.Contains("Line", line["rhino"]!.AsArray().Select(x => (string?)x));
+        var cplane = words.Single(w => (string?)w["command"] == "CPLANE");
+        Assert.Contains("CPlane", cplane["rhino"]!.AsArray().Select(x => (string?)x));
     }
 
     [Fact]

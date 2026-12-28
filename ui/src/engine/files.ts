@@ -11,7 +11,8 @@ import { confirmAction, phrase, promptText } from '../shell/prompts';
 import { forget3d } from '../viewport/viewState3d';
 import { brand } from '../platform/brand';
 import { dismissAbsentExtensions, tellAbsentExtensions } from '../platform/extensions/absent';
-import { activeStorey, engine, engineInBrowser, restartEngine, useSession } from './session';
+import { activeStorey, engine, engineInBrowser, execute, query, restartEngine, useSession } from './session';
+import { isSvgName, rasteriseSvg, svgRasterSize } from './svgRaster';
 import { projectOpenedHooks } from './projectOpened';
 import { LONG_TIMEOUT_MS } from './client';
 import { begin, editableText, end, surveyIfc, useIfcImport, type EditableReport } from './ifcImport';
@@ -538,23 +539,25 @@ const MIME: Record<string, string> = { pdf: 'application/pdf', dxf: 'application
 export async function exportFile(method: string, args: Record<string, unknown>, name: string, ext: string): Promise<boolean> {
   let target: SaveTarget | null = null;
   try {
+    // Only an export's warnings (an IFC's restraint the file does not carry) go with the notice; its notes stay in the reply.
+    const done = (fileName: string, warnings?: string[]) => notify(warnings?.length ? `Exported ${fileName}. ${warnings.join(' ')}` : `Exported ${fileName}.`);
     if (isDesktop()) {
       const dialog = await import('@tauri-apps/plugin-dialog');
       const path = await dialog.save({ defaultPath: name, filters: [{ name: ext.toUpperCase(), extensions: [ext] }] });
       if (typeof path !== 'string') return false;
-      await engine.call(method, { ...args, path }, { timeoutMs: LONG_TIMEOUT_MS });
-      notify(`Exported ${path.split(/[\\/]/).pop()}.`);
+      const r = await engine.call<{ warnings?: string[] }>(method, { ...args, path }, { timeoutMs: LONG_TIMEOUT_MS });
+      done(path.split(/[\\/]/).pop()!, r?.warnings);
       return true;
     }
     // Asked before the engine works: the picker needs the click that began the export, which a long export outlives.
     target = await chooseTarget(name, MIME[ext] ?? 'application/octet-stream');
     if (!target) return false;
     // The file's bytes as they are in the reply's frame (`binary`), not as base64 text, which a large export outgrew (report #156).
-    const r = await engine.call<{ data: string | Uint8Array }>(method, { ...args, binary: true }, { timeoutMs: LONG_TIMEOUT_MS });
+    const r = await engine.call<{ data: string | Uint8Array; warnings?: string[] }>(method, { ...args, binary: true }, { timeoutMs: LONG_TIMEOUT_MS });
     const bytes = fileBytes(r?.data);
     if (!bytes) throw new Error('The engine sent back no file.');
     await writeTarget(target, bytes, MIME[ext] ?? 'application/octet-stream');
-    notify(`Exported ${target.name}.`);
+    done(target.name, r?.warnings);
     return true;
   } catch (e) {
     // The browser's save picker made the file when it was chosen: a failed export takes it away again, so no empty file is left behind.
@@ -607,9 +610,9 @@ export async function openStartupFile(): Promise<void> {
       return;
     }
     // An IFC brings its own storeys: the new project starts with a ground floor only.
-    await engine.call('project.new', { plain: !/\.dxf$/i.test(name) });
+    await engine.call('project.new', { plain: !/\.(dxf|dwg)$/i.test(name) });
     enter();
-    if (/\.dxf$/i.test(name)) { dxfFile.current = { name, path }; useUi.setState({ dialog: 'importDxf' }); return; }
+    if (/\.(dxf|dwg)$/i.test(name)) { dxfFile.current = { name, path }; useUi.setState({ dialog: 'importDxf' }); return; }
     // An IFC opened on its own: what of it comes in chosen first, as for an import.
     await surveyIfc({ name, path }, 'auto', 'ifc', true);
   } catch (e) {
@@ -623,9 +626,9 @@ export const dxfFile: { current: { name: string; path?: string; data?: string; /
 /** The PDF or picture the user picked to trace over, waiting for its dialog (decision 371): by path, or its bytes. */
 export const traceFile: { current: { name: string; path?: string; data?: string } | null } = { current: null };
 
-/** A PDF or a picture (PNG, JPEG) into the view in front, to trace over: picked here, placed from the import dialog. */
+/** A PDF or a picture (PNG, JPEG, SVG) into the view in front, to trace over: picked here, placed from the import dialog. */
 export async function importTrace(): Promise<void> {
-  const exts = ['pdf', 'png', 'jpg', 'jpeg'];
+  const exts = ['pdf', 'png', 'jpg', 'jpeg', 'svg'];
   const picked = isDesktop() ? null : await pickFile('PDF or image', exts);
   const path = isDesktop() ? await pickPath('open', undefined, [{ name: 'PDF or image', extensions: exts }]) : picked?.name ?? null;
   if (!path) return;
@@ -633,10 +636,47 @@ export async function importTrace(): Promise<void> {
   useUi.setState({ dialog: 'importTrace' });
 }
 
-/** A DXF into the view in front, as Lapin's own drafting: the file is picked here, the rest is asked in the import dialog. */
+/**
+ * An SVG picked to place as a picture (forum topic 562, decision 3875): the engine reads it and makes it safe
+ * (`drafting.svgSource`), the browser rasterises the safe text into a PNG at 600 dpi for `paperMm` millimetres of paper
+ * (svgRaster.ts); both go to `drafting.placeImage`, the PNG as the picture, the SVG kept beside it for the PDF and DXF.
+ */
+export async function svgImageArgs(file: { name: string; path?: string; data?: string }, paperMm: number): Promise<{ name: string; data: string; svg: string }> {
+  const source = await query<{ svg: string; width: number; height: number }>('drafting.svgSource', { ...file });
+  if (!source) throw new Error('The SVG could not be read.');
+  const { width, height } = svgRasterSize(source.width, source.height, paperMm);
+  const png = await rasteriseSvg(source.svg, width, height, source.width, source.height);
+  return { name: file.name, data: toBase64(png), svg: source.svg };
+}
+
+/**
+ * The title block editor's "Logo or image…" (forum topic 562): a PNG, a JPEG or an SVG picked, then put on the board as an opaque
+ * picture in the bottom-left corner, `width` metres wide (paper mm / 1000). Finish sketch keeps it as the template's image
+ * item. The button used to open the trace dialog with no file picked, which draws nothing. An SVG (decision 3875)
+ * comes with its picture made at print resolution for that width, and prints as vectors.
+ */
+export async function importLogo(viewId: string, width = 0.03): Promise<string | null> {
+  const exts = ['png', 'jpg', 'jpeg', 'svg'];
+  const picked = isDesktop() ? null : await pickFile('PNG, JPEG or SVG image', exts);
+  const path = isDesktop() ? await pickPath('open', undefined, [{ name: 'PNG, JPEG or SVG image', extensions: exts }]) : picked?.name ?? null;
+  if (!path) return null;
+  const file = picked ? { name: picked.name, data: toBase64(picked.bytes) } : { name: path.split(/[\\/]/).pop() ?? path, path };
+  const args = isSvgName(file.name) ? await svgImageArgs(file, width * 1000) : file;
+  const r = await execute('drafting.placeImage', { ...args, viewId, width, at: [0.005, 0.005], opacity: 1 }) as { id?: string } | null;
+  return r?.id ?? null;
+}
+
+/**
+ * The CAD drawings File → Import DXF or DWG… and Link DXF or DWG… pick: a DWG is read by Lapin's DWG reader into the same drawing
+ * a DXF gives (DWG 2004 to 2018), so the dialog, its options and the import are the same (docs/dxf-import.md, DWG).
+ */
+export const CAD_EXTENSIONS = ['dxf', 'dwg'];
+const CAD_FILTER = [{ name: 'DXF or DWG drawing', extensions: CAD_EXTENSIONS }];
+
+/** A DXF or a DWG into the view in front, as Lapin's own drafting: the file is picked here, the rest is asked in the import dialog. */
 export async function importDxf(): Promise<void> {
-  const picked = isDesktop() ? null : await pickFile('DXF', 'dxf');
-  const path = isDesktop() ? await pickPath('open', undefined, [{ name: 'DXF', extensions: ['dxf'] }]) : picked?.name ?? null;
+  const picked = isDesktop() ? null : await pickFile('DXF or DWG drawing', CAD_EXTENSIONS);
+  const path = isDesktop() ? await pickPath('open', undefined, CAD_FILTER) : picked?.name ?? null;
   if (!path) return;
   dxfFile.current = picked ? { name: picked.name, data: toBase64(picked.bytes) } : { name: path.split(/[\\/]/).pop() ?? path, path };
   useUi.setState({ dialog: 'importDxf' });
@@ -647,8 +687,8 @@ export async function importDxf(): Promise<void> {
  * same dialog as the import asks where it lands and which layers show, the engine reads it into tiles the plan draws.
  */
 export async function linkDxf(): Promise<void> {
-  const picked = isDesktop() ? null : await pickFile('DXF', 'dxf');
-  const path = isDesktop() ? await pickPath('open', undefined, [{ name: 'DXF', extensions: ['dxf'] }]) : picked?.name ?? null;
+  const picked = isDesktop() ? null : await pickFile('DXF or DWG drawing', CAD_EXTENSIONS);
+  const path = isDesktop() ? await pickPath('open', undefined, CAD_FILTER) : picked?.name ?? null;
   if (!path) return;
   dxfFile.current = picked ? { name: picked.name, data: toBase64(picked.bytes), mode: 'xref' } : { name: path.split(/[\\/]/).pop() ?? path, path, mode: 'xref' };
   useUi.setState({ dialog: 'importDxf' });
@@ -693,6 +733,9 @@ export function linkHeight(r: Record<string, string | number>): { elevation: 'ab
   return r.elevation === 'fixed' ? { elevation: 'fixed', z: Number(r.z) || 0 } : { elevation: 'absolute' };
 }
 
+/** What Hold apart does, said in the link's box. */
+export const LINK_APART_HINT = 'Hold apart: the project stays a model of its own beside this one, read once however many times it is placed: lighter and quicker. Its elements are picked, tagged and listed in schedules, read-only. Off for now: it becomes the default in a later version.';
+
 /**
  * Another Lapin project linked in, read-only, as a module placed where asked (docs/links.md, Hotlinks). The same project may be
  * linked many times; Manage → Links reads a link again when its file changes.
@@ -703,10 +746,13 @@ export async function linkLapin(): Promise<void> {
   if (!path) return;
   const name = path.split(/[\\/]/).pop() ?? path;
   const { ask, choiceField, lengthField, numberField } = await import('../shell/AskBox');
+  // Held apart (docs/plan-federation-chunks.md, S2b): the source a model of its own beside the project, off until it becomes the default (S2c).
   const r = await ask(`Link ${name}`, [lengthField('x', 'Placed at x', 0), lengthField('y', 'Placed at y', 0), numberField('rotation', 'Turned (°)', 0), choiceField('mirror', 'Mirrored', 'no', [{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }]),
-    choiceField('elevation', 'Height', 'absolute', LINK_HEIGHTS), lengthField('z', 'Raised by', 0)]);
+    choiceField('elevation', 'Height', 'absolute', LINK_HEIGHTS), lengthField('z', 'Raised by', 0),
+    choiceField('apart', 'Hold apart (lighter)', 'no', [{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }])],
+  { message: LINK_APART_HINT });
   if (!r) return;
-  const place = { x: Number(r.x), y: Number(r.y), rotation: Number(r.rotation), mirror: r.mirror === 'yes', ...linkHeight(r) };
+  const place = { x: Number(r.x), y: Number(r.y), rotation: Number(r.rotation), mirror: r.mirror === 'yes', ...linkHeight(r), ...(r.apart === 'yes' ? { separate: true } : {}) };
   begin(`Linking ${name}`, 'Reading the project');
   try {
     const done = await engine.call<{ notes?: string[] }>('project.linkLapin', picked ? { name: picked.name, data: toBase64(picked.bytes), ...place } : { path, ...place }, { timeoutMs: LONG_TIMEOUT_MS });

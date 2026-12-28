@@ -11,7 +11,8 @@ namespace Lapin.Architecture;
 /// (<c>layerExtents</c>, carried in Lapin_Intent): a layer (its index in the set), an edge, an offset (metres; positive past the
 /// edge, negative short of it) and whether the piece past the edge cuts the walls and floors it meets (<see cref="Extent.Cuts"/>;
 /// off, it overlaps them and both keep their volumes). A wall's edges are its start and end (along its axis, whatever ends
-/// there) and its bottom and top; a floor's are its outline, all round, or one edge of it (its contour's edge
+/// there) and its bottom and top, and past its faces <c>exterior</c> and <c>interior</c> (the outermost layer there only:
+/// <see cref="WallFaceExtents"/>, decision 3868); a floor's are its outline, all round, or one edge of it (its contour's edge
 /// <see cref="Extent.Index"/>, from corner i to the next), an edge's own over the outline's. What is short is taken off the
 /// layer where it is built; what is past is a piece of its own, added after the cut priorities (which would take it back), one
 /// body with the layer it goes on from.
@@ -258,10 +259,14 @@ public static class LayerExtents
         int? mine = null;
         var mineRead = false;
         var cutters = new List<Solid>();
+        // A design option's element cuts only its own option's (docs/plan-design-options.md), as the cut order's cutters do.
+        var options = DesignOptions.Any(m);
+        var targetOption = options ? DesignOptions.OptionOf(m, target) : null;
         foreach (var cls in Classes)
             foreach (var id in LayerExtentReads.Holders(m, cls))
             {
                 if (id == target.Id) continue;
+                if (options && m.Get(id) is { } holder && DesignOptions.OptionOf(m, holder) is { } theirs && theirs != targetOption) continue;
                 // Its place in plan from its attributes, before anything is built: most holders are far.
                 if (m.Get(id) is not { } e || Effective(e, m).Where(x => x.Cuts && x.Offset > 1e-9).ToList() is not { Count: > 0 } cutting || PlanBox(e, m) is not { } pb) continue;
                 if (pb.X0 > tb.Max.X || pb.X1 < tb.Min.X || pb.Y0 > tb.Max.Y || pb.Y1 < tb.Min.Y) continue;

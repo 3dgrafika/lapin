@@ -24,7 +24,15 @@ With a project open, press **Back to** *(its name)*, the first button, or <kbd>E
 
 ![The start screen](shots/start-screen.webp)
 
+**Your role, and what you are used to.** Beside the recent projects, the role cards (**Architect**, **Structural engineer**, **Roads & site**, **MEP engineer**, **Drafting 2D**, **All disciplines**) choose the ribbon tabs. A second row under them, **Used to**, takes the program you come from: **Revit**, **Archicad**, **AutoCAD**, **SketchUp**, **Vectorworks** or **none**. One click sets the mouse style, the shortcut set (and whether typed letters start a tool) the way that program has them, and **Commands…** (<kbd>Ctrl</kbd> <kbd>K</kbd>) then finds a command by that program's word first (type *grid* and it offers **Axis**, naming the Lapin word). **none** puts Lapin's own back. Each stays changeable afterwards in **File → Preferences**; the window stays in Comfortable. For Architects, Structural and MEP engineers and Roads & site, the card also starts the ribbon in **Essentials** ([View → Interface](interface.md#the-ribbons-density)).
+
 A new project already has three levels: **Foundations** (−1.50), **Ground floor** (±0.00) and **First floor** (+3.00). It opens on the ground floor's plan, ready for the first wall.
+
+![The Used to row under the role cards](shots/used-to.webp)
+
+**The first steps.** In a new, empty project the plan shows a strip at its top: **Draw a wall**, **Place a door**, **Add dimensions**, **Make a section**, **Put views on a sheet**. Each button arms that tool (its letters are in the tooltip). The strip is shown once: it goes away for good with the first wall you draw, or with its **×** (**Hide these suggestions**), and does not come back in other projects.
+
+![The first steps over an empty plan](shots/first-steps.webp)
 
 ## The window
 
@@ -46,7 +54,7 @@ Want more room for the drawing? **View → Interface…** chooses a more compact
 - **Zoom.** Turn the mouse wheel or pinch on a trackpad. Lapin zooms where the cursor is.
 - **Pan.** Drag with the middle or the right mouse button, or with two fingers on a trackpad.
 - **Orbit in 3D.** Drag with the left mouse button. With elements selected, the view turns round them; otherwise round the point of the model under the cursor. To move a selected element by dragging it, press and hold briefly on it, then drag; a plain drag always orbits.
-- **Show the model.** Press the **Fit** button or double-click the middle button: the view frames the model's main body, so the building fills it even when something stands far away (a survey point kilometres off, a text an imported drawing left at its origin, a stray line). What is left out is counted in a message. <kbd>ZE</kbd> frames everything, those far things included. A plan opens framed the same way, and so does the 3D view.
+- **Show the model.** Press the **Fit** button or double-click the middle button: the view frames the model's main body, so the building fills it even when something stands far away (a survey point kilometres off, a text an imported drawing left at its origin, a stray line). What is left out is counted in a message. <kbd>ZE</kbd> frames everything, those far things included. A plan opens framed the same way, and so does the 3D view. **ZOOM** (<kbd>Z</kbd>) on the command line takes a window of two corners, and in a plan, a section, an elevation or a drawing view the same options as CAD's: <kbd>All</kbd> (or <kbd>E</kbd>) frames everything, <kbd>S</kbd> the selection, <kbd>P</kbd> the view before, <kbd>A</kbd> the paper size, <kbd>SC</kbd> **Scale** by a factor (<kbd>2</kbd> is twice the whole drawing, <kbd>0.5X</kbd> half the view as it is), <kbd>L</kbd> and <kbd>R</kbd> **Left** and **Right** (the new view's lower-left or lower-right corner, then its height, a point or a value, Enter keeping the height it has), <kbd>D</kbd> **Dynamic** (the centre of a box shown at the view's size, then its size by a point, Enter keeping it) and <kbd>EN</kbd> **Entity** (click a drawn shape or an element: the view frames it). Left, Right and Dynamic do not work in a turned plan or on a sheet, where the command says so.
 
 ## Units
 
@@ -57,6 +65,8 @@ Lapin works in millimetres unless you choose otherwise. To change the units, ope
 Every length follows this setting: the panels, the values you type while drawing, the command line and the dimensions. The model itself is kept in metres, so changing the units never changes your building. Levels and grid axes follow it too.
 
 In millimetres, centimetres and metres, lengths are kept and shown to a tenth of a millimetre: a 12.5 mm board stays 12.5 mm (1.25 cm), and whole values are written without decimals. Feet and inches go to the nearest 1/16". Dimensions on drawings are rounded as their dimension style says.
+
+**Typing feet and inches.** In feet and inches or inches you type a length the way it is written, with its fractions: `5'-6 1/2"`, `5' 6-1/2"`, `5'6.5"`, `6 1/2"`, `1/2"` or `9/16"`, in the panels, in the box at the cursor while you draw, on the command line and in the 3D tools. A number with no mark is in the project's unit: feet in feet and inches (`5 3/8` is 5 3/8 feet), inches in inches. Between the whole number and its fraction a space or a dash both work; on the command line, where Space runs what is typed, use the dash (`5-3/8`). A length may still name its own unit (`5 3/8in`, `240cm`), and sums such as `10 1/2+1/2` add up.
 
 ### Scales, areas and volumes in feet
 

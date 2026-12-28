@@ -17,15 +17,17 @@ import { storeyPlanView } from '../../../viewport/storeyPlan';
 import { pickFolder } from '../cde/cde';
 
 /** The formats; `dxfProfile` the DXF export profile its DXFs are written with (decision 1520), empty or absent: the classic DXF. */
-export interface PublishFormats { pdf: boolean; combined: boolean; dxf: boolean; dxfProfile?: string }
+/** The print colours an export writes in (forum topic 611): '' (or none) as each sheet says, else over every sheet's own. */
+export type ExportColour = '' | 'colour' | 'greyscale' | 'blackLines';
+export interface PublishFormats { pdf: boolean; combined: boolean; dxf: boolean; dxfProfile?: string; colorMode?: ExportColour }
 export interface PublishSet { id: string; name: string; sheets: string[]; views: string[]; missing: number; formats: PublishFormats }
 export interface PublishChoice { sheets: string[]; views: string[]; formats: PublishFormats }
 
 export const DEFAULT_FORMATS: PublishFormats = { pdf: true, combined: false, dxf: false };
 
 /** The kinds of view a set takes: those that print as a drawing (schedules and profiles go on sheets). */
-export const PUBLISHABLE: ItemKind[] = ['plan', 'site', 'section', 'elevation', 'plane', '3d'];
-export const KIND_LABEL: Record<string, string> = { plan: 'Floor plans', site: 'Site', section: 'Sections', elevation: 'Elevations', plane: 'Reference planes', '3d': '3D views' };
+export const PUBLISHABLE: ItemKind[] = ['plan', 'site', 'section', 'elevation', 'plane', 'drafting', '3d'];
+export const KIND_LABEL: Record<string, string> = { plan: 'Floor plans', site: 'Site', section: 'Sections', elevation: 'Elevations', plane: 'Reference planes', drafting: 'Drafting views', '3d': '3D views' };
 
 /** The views a set can take, as the project browser lists them (a level's default plan until it has a plan of its own, the 3D view), in its order by kind. */
 export function publishableViews(nodes: Map<string, NodeDto>, relations: Map<string, RelationDto>): BrowserItem[] {
@@ -51,7 +53,7 @@ export function sameAs(set: PublishSet | null | undefined, c: PublishChoice): bo
   if (!set) return false;
   const eq = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
   return eq(set.sheets, c.sheets) && eq(set.views, c.views) && set.formats.pdf === c.formats.pdf && set.formats.combined === c.formats.combined && set.formats.dxf === c.formats.dxf
-    && (set.formats.dxfProfile || '') === (c.formats.dxfProfile || '');
+    && (set.formats.dxfProfile || '') === (c.formats.dxfProfile || '') && (set.formats.colorMode || '') === (c.formats.colorMode || '');
 }
 
 /** A name for a new set that no set has yet: "Set 1", "Set 2"… */

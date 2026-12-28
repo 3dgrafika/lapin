@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
 import unittest
 
@@ -99,6 +100,15 @@ class NameTests(unittest.TestCase):
         self.assertIn("Returns: {rejected}", Entry({"name": "scan.zones", "returns": "{rejected}"}, "query").doc())
         self.assertIsNone(Entry({"name": "x.y", "args": []}, "command").returns)
 
+    def test_a_description_and_an_old_name_kept_for_one_release_are_in_the_docstring(self):
+        e = Entry({"name": "mep.heatLoss", "args": [], "description": "Every room's heat loss and its emitters' output."}, "query")
+        self.assertEqual(e.description, "Every room's heat loss and its emitters' output.")
+        self.assertIn("Every room's heat loss", e.doc())
+        old = Entry({"name": "studio.createFamily", "label": "New part", "args": [], "deprecated": True, "use": "studio.createPart"}, "command")
+        self.assertEqual(old.use, "studio.createPart")
+        self.assertTrue(old.doc().startswith("Deprecated: use studio.createPart."))
+        self.assertIsNone(Entry({"name": "x.y", "use": "x.z"}, "command").use)
+
     def test_the_repos_catalogue_has_the_scan_tools_with_their_notes(self):
         path = Path(__file__).resolve().parents[2] / "engine/src/Platform/Lapin.Protocol/catalogue.json"
         if not path.exists():
@@ -113,6 +123,23 @@ class NameTests(unittest.TestCase):
         self.assertEqual(accept.kind, "command")
         self.assertIn("exterior_thickness", accept.py)
         self.assertIn("Returns:", accept.doc())
+
+    def test_the_repos_catalogue_has_the_sub_move_called_by_keyword(self):
+        path = Path(__file__).resolve().parents[2] / "engine/src/Platform/Lapin.Protocol/catalogue.json"
+        if not path.exists():
+            self.skipTest("no checkout of the repo beside the package")
+        c = Catalogue(json.loads(path.read_text(encoding="utf-8")))
+        move = c.namespaces["studio"]["move_sub"]
+        self.assertEqual(move.kind, "command")
+        self.assertEqual(move.name, "studio.moveSub")
+        self.assertEqual(move.to_args(None, {"id": "s1", "picks": [{"kind": "edge", "a": [0, 0, 1], "b": [2, 0, 1]}], "by": [0, 0, 0.5], "dry_run": True}),
+                         {"id": "s1", "picks": [{"kind": "edge", "a": [0, 0, 1], "b": [2, 0, 1]}], "by": [0, 0, 0.5], "dryRun": True})
+        self.assertIn("picks", move.notes)
+        self.assertIn("route", move.returns)
+        star = c.namespaces["studio"]["sub_star"]
+        self.assertEqual(star.kind, "query")
+        self.assertEqual(star.to_args(None, {"id": "s1", "picks": []}), {"id": "s1", "picks": []})
+        self.assertIn("vertices", c.entry("studio.subAt").args)
 
     def test_the_catalogue_names_namespaces_and_plurals_and_a_query_named_as_a_command(self):
         info = {"product": {"id": "lapin"}, "engineVersion": "0.1.5",
@@ -234,6 +261,110 @@ class WebSocketTests(unittest.TestCase):
         t.join(5)
         sock.close()
         self.assertEqual(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")  # RFC 6455's example
+
+
+class LongCallTests(unittest.TestCase):
+    """A long call (decision 3402): its progress to the caller, a heartbeat while it runs, and ``idle`` that fails a call only
+    when the engine says nothing."""
+
+    @staticmethod
+    def event(srv, conn, name, data):
+        srv.send(conn, TEXT, json.dumps({"event": name, "data": data}).encode())
+
+    def call_id(self, srv, conn):
+        opcode, payload = srv.read(conn)
+        msg = json.loads(payload)
+        srv.got.append(msg)
+        return msg["id"]
+
+    def test_a_batch_tells_its_steps_done_and_another_windows_progress_is_not_its_own(self):
+        from lapinbim import Lapin
+
+        def script(srv, conn):
+            id = self.call_id(srv, conn)
+            for done in (1, 2, 3):
+                self.event(srv, conn, "progress", {"stage": "Running the batch", "done": done, "total": 3})
+            self.event(srv, conn, "progress", {"stage": "Running the batch", "done": 1, "total": 9, "others": True})
+            self.event(srv, conn, "heartbeat", {"seconds": 5})
+            srv.send(conn, TEXT, json.dumps({"id": id, "result": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}).encode())
+            time.sleep(0.3)
+
+        srv = _Server(script)
+        lapin = Lapin(srv.port)
+        seen = []
+        try:
+            with lapin.batch("Bars", progress=lambda stage, done, total: seen.append((stage, done, total)), idle=5) as b:
+                ids = [lapin.execute("rebar.addBar", {"points": [[0, 0, k], [1, 0, k]]}) for k in range(3)]
+        finally:
+            lapin.close()
+        srv.thread.join(5)
+        self.assertIsNone(srv.error)
+        self.assertEqual(seen, [("Running the batch", 1, 3), ("Running the batch", 2, 3), ("Running the batch", 3, 3)])
+        self.assertEqual([d.id for d in ids], ["a", "b", "c"])
+        self.assertEqual(b.results, [{"id": "a"}, {"id": "b"}, {"id": "c"}])
+        sent = srv.got[0]
+        self.assertEqual((sent["method"], sent["params"]["command"], sent["params"]["args"]["label"]), ("doc.execute", "edit.batch", "Bars"))
+        self.assertEqual(len(sent["params"]["args"]["steps"]), 3)
+
+    def test_progress_heard_before_the_call_has_finished_sending_is_still_the_calls_own(self):
+        # The flake of the test above (1 run in 20): the engine's first progress reached the reader before send returned.
+        from lapinbim import Lapin
+
+        def script(srv, conn):
+            id = self.call_id(srv, conn)
+            for done in (1, 2):
+                self.event(srv, conn, "progress", {"stage": "Running the batch", "done": done, "total": 2})
+            self.event(srv, conn, "heard", {})
+            srv.send(conn, TEXT, json.dumps({"id": id, "result": [{"id": "a"}, {"id": "b"}]}).encode())
+            srv.read(conn)                          # the client's close
+
+        srv = _Server(script)
+        lapin = Lapin(srv.port)
+        engine_heard = threading.Event()
+        lapin.on("heard", lambda data: engine_heard.set())
+        send = lapin._ws.send_text
+
+        def send_and_hear_the_engine_before_returning(text):
+            send(text)
+            if not engine_heard.wait(5):
+                raise AssertionError("the engine's reply to the request never reached the client")
+
+        lapin._ws.send_text = send_and_hear_the_engine_before_returning
+        seen = []
+        try:
+            with lapin.batch("Bars", progress=lambda stage, done, total: seen.append((stage, done, total))):
+                for k in range(2):
+                    lapin.execute("rebar.addBar", {"points": [[0, 0, k], [1, 0, k]]})
+        finally:
+            lapin.close()
+        srv.thread.join(5)
+        self.assertIsNone(srv.error)
+        self.assertEqual(seen, [("Running the batch", 1, 2), ("Running the batch", 2, 2)])
+
+    def test_idle_waits_for_a_long_call_that_sends_its_heartbeat_and_fails_one_that_says_nothing(self):
+        from lapinbim import Lapin, LapinError
+
+        def script(srv, conn):
+            id = self.call_id(srv, conn)
+            for _ in range(6):                      # 1.2 s of heartbeats, each 0.2 s apart: under idle=0.6 each time
+                time.sleep(0.2)
+                self.event(srv, conn, "heartbeat", {"seconds": 1})
+            srv.send(conn, TEXT, json.dumps({"id": id, "result": 7}).encode())
+            self.call_id(srv, conn)                 # the second call: never answered
+            time.sleep(1.5)
+
+        srv = _Server(script)
+        lapin = Lapin(srv.port)
+        try:
+            self.assertEqual(lapin.call("doc.query", {"name": "slow"}, idle=0.6), 7)
+            t = time.monotonic()
+            with self.assertRaises(LapinError) as e:
+                lapin.call("doc.query", {"name": "stuck"}, idle=0.5)
+            self.assertIn("said nothing for 0.5 s", str(e.exception))
+            self.assertLess(time.monotonic() - t, 1.4)
+        finally:
+            lapin.close()
+        srv.thread.join(5)
 
 
 if __name__ == "__main__":

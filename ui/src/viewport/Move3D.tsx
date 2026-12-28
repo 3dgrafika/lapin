@@ -23,13 +23,14 @@ import { claimValue } from '../app/valueOwner';
 import { activeStorey, execute, useSession } from '../engine/session';
 import { num } from '../engine/model';
 import { shownSelection } from '../platform/groups';
-import { useCamera, type Vec3 } from './camera';
+import { useCameraWhile, type Vec3 } from './camera';
 import { useCad } from './cad/session';
 import { formatLength, parseLength } from './liveInput';
 import { beginMove3d, carriedWith, endMove3d, moveArgs, moves, moveTarget, rowRepeat, rowTyped, staysOnLevel, typedTarget, useMove3d, vertical } from './moveIn3d';
 import { hitAt, insideView, projector, rayAt, snapAt, type ViewRefs } from './scene3d';
 import { arrowLock3 } from './snap3d';
 import { letterAxis } from './path3dModel';
+import { Docked } from '../shell/OverlayDock';
 
 /** How long a press stays still on the selection before a drag moves it (ms). */
 const HOLD_MS = 350;
@@ -37,9 +38,11 @@ const HOLD_MS = 350;
 const sub = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
 
 export function Move3D({ camera, canvas, scene, invalidate }: ViewRefs & { invalidate: React.RefObject<() => void> }) {
-  useCamera();
   const st = useMove3d();
   const active = st.ids.length > 0;
+  // Drawn again as the camera moves only while it shows something (forum topic 391, decision 4250: idle, each overlay was drawn
+  // again on every moving frame, garbage the collector paused panning for).
+  useCameraWhile(active);
   const tool = useUi((s) => s.tool);
   const command = useCad((s) => s.command);
   const dragOn = useDisplay((d) => d.dragMove3d);
@@ -333,14 +336,16 @@ export function Move3D({ camera, canvas, scene, invalidate }: ViewRefs & { inval
           onEnter={() => enterRef.current()}
         />
       )}
-      <div className="axis-drag-chip mode-chip" data-move3d="chip">
-        <span>{title}</span>
-        <span className="mode-hint">{hint}</span>
-        {st.base && <span className="mode-hint">{st.lock ? 'Locked: the same key again or Shift lets go' : '→ or X red · ← or Y green · ↑ or Z blue · Shift holds'}</span>}
-        {rowHint && <span className="mode-hint" data-move3d="row">{rowHint}</span>}
-        {st.base && onLevel.current && !vertical(st.lock, at, st.text) && <span className="mode-hint" data-move3d="level">Kept on its level: ↑ (blue) or dx,dy,dz moves it up or down</span>}
-        <button type="button" className="mode-close" title="Cancel (Esc)" aria-label="Cancel" onClick={endMove3d}><X size={12} /></button>
-      </div>
+      <Docked at="bc" order={3}>
+        <div className="axis-drag-chip mode-chip" data-move3d="chip">
+          <span>{title}</span>
+          <span className="mode-hint">{hint}</span>
+          {st.base && <span className="mode-hint">{st.lock ? 'Locked: the same key again or Shift lets go' : '→ or X red · ← or Y green · ↑ or Z blue · Shift holds'}</span>}
+          {rowHint && <span className="mode-hint" data-move3d="row">{rowHint}</span>}
+          {st.base && onLevel.current && !vertical(st.lock, at, st.text) && <span className="mode-hint" data-move3d="level">Kept on its level: ↑ (blue) or dx,dy,dz moves it up or down</span>}
+          <button type="button" className="mode-close" title="Cancel (Esc)" aria-label="Cancel" onClick={endMove3d}><X size={12} /></button>
+        </div>
+      </Docked>
     </>
   );
 }

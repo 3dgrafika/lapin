@@ -131,7 +131,8 @@ public static class Openings
             var placed = Place(edit.Model, opening);
             // The door or window stays standing where it stood: its sill becomes the opening's.
             var sill = placed.FillSill;
-            CheckFits(edit.Model, wall, placed.Along, sill, w, h, opening.Id);
+            if (HoleKept(opening)) CheckInHole(edit.Model, opening, typeSpec with { Width = w, Height = h });
+            else CheckFits(edit.Model, wall, placed.Along, sill, w, h, opening.Id);
             ClearOwnHole(edit, opening);
         }
         edit.Replace(fill.With(attrs: attrs));
@@ -141,6 +142,8 @@ public static class Openings
     static void ClearOwnHole(IEdit edit, Entity opening)
     {
         if (opening.Attrs[HoleWidthKey] == null && opening.Attrs[HoleHeightKey] == null && opening.Attrs[FillOffsetKey] == null) return;
+        // A hole kept as it is (decision 4460) stays: the door or window stands inside it.
+        if (HoleKept(opening)) return;
         var attrs = opening.CloneAttrs();
         attrs["sill"] = opening.Num("sill") + opening.Num(FillOffsetKey);
         attrs.Remove(HoleWidthKey);
@@ -156,6 +159,46 @@ public static class Openings
     /// neither and is its type's size; choosing another type clears them.
     /// </summary>
     public const string HoleWidthKey = "holeWidth", HoleHeightKey = "holeHeight", FillOffsetKey = "fillOffset";
+
+    /// <summary>
+    /// An opening whose own hole a door or window fills without reshaping it (decision 4460, <c>openingToFill {keepHole: true}</c>):
+    /// its size (<see cref="HoleWidthKey"/>, <see cref="HoleHeightKey"/>), its head or outline (<c>shape</c>, <c>rise</c>, <c>profile</c>)
+    /// and its finish and lintel stay its own; the fill stands at its type's size centred on it, at its sill, inside it.
+    /// </summary>
+    public const string HoleKeptKey = "holeKept";
+
+    /// <summary>Whether a door or window fills this opening's own hole, kept as it is (<see cref="HoleKeptKey"/>).</summary>
+    public static bool HoleKept(Entity opening) => opening.Bool(HoleKeptKey);
+
+    /// <summary>
+    /// What the hole is cut by when it is not a rectangle: a kept hole's own head or outline (decision 4460), else the door's or window's
+    /// type's, else a bare opening's head; null for a rectangle (or a kept rectangular hole round a shaped door).
+    /// </summary>
+    public static JoinerySpec? HoleSpec(Placed p) =>
+        p.Fill != null && HoleKept(p.Opening) ? (p.Shape is { } kept ? BareSpec with { Shape = kept } : null)
+        : p.Spec ?? (p.Shape is { } bare ? BareSpec with { Shape = bare } : null);
+
+    /// <summary>The door's or window's type's own lintel over its opening: none of its own in a hole it keeps (the hole's is the opening's, decision 4460).</summary>
+    public static LintelRule? TypeLintel(Placed p) => p.Fill != null && HoleKept(p.Opening) ? null : p.Spec?.Lintel;
+
+    /// <summary>
+    /// A door or window of <paramref name="spec"/> standing in the kept hole of <paramref name="opening"/> (decision 4460): centred on it, at
+    /// its sill, it must lie inside the hole's outline (its head or own outline; taken in by the hole's reveal finish where it has one), to
+    /// 1 mm. Refused otherwise, saying both sizes.
+    /// </summary>
+    public static void CheckInHole(IModelView m, Entity opening, JoinerySpec spec)
+    {
+        var p = Place(m, opening);
+        var hole = BareSpec with { Width = p.Width, Height = p.Height, Shape = p.Shape };
+        var t = BareOpenings.RevealOf(opening)?.Thickness ?? 0;
+        const double tol = 0.001;
+        var room = JoineryShapes.Outline(hole, t - tol, (p.Sill > 1e-6 ? t : 0) - tol).ToArray();
+        var fill = JoineryShapes.Outline(spec, 0, 0);
+        var inner = JoineryShapes.Outline(spec, tol, tol).ToArray();
+        var clear = JoineryShapes.Outline(hole, t, p.Sill > 1e-6 ? t : 0);
+        if (fill.All(q => Polygon2.Inside([room], q)) && !clear.Any(q => Polygon2.Inside([inner], q))) return;
+        throw new CommandException($"A {(spec.IsDoor ? "door" : "window")} {spec.Width * 1000:0} × {spec.Height * 1000:0} does not fit inside the opening's hole ({p.Width * 1000:0} × {p.Height * 1000:0}, its head kept): choose a smaller type.");
+    }
 
     /// <summary>
     /// A bare opening's own outline in plan (decision 1103: a recess, a beam pocket), [[u, n], …]: along the wall from the opening's
@@ -184,12 +227,15 @@ public static class Openings
         // The wall in front of a monoblock box set into the reveal (decision 1624): only where the opening grew by it.
         var cover = spec != null && opening.NumOrNull(HoleHeightKey) == null && !JoineryShapes.Shaped(spec) && Sunshades.CoverOf(m, fill!) is { } c
             && c.BoxHeight < height - 1e-6 ? c : (MonoblockCover?)null;
-        return new Placed(opening, fill, spec, opening.Num("along"), sill - drop, width, height + drop, fill == null ? BareShape(opening) : spec?.Shape,
+        return new Placed(opening, fill, spec, opening.Num("along"), sill - drop, width, height + drop, fill == null || HoleKept(opening) ? BareShape(opening) : spec?.Shape,
             offset + drop, sillBase, drop, cover);
     }
 
-    /// <summary>The head kinds a bare opening takes (decision 253): "round" is the semicircle.</summary>
-    public static readonly string[] BareKinds = ["rect", "segmental", "elliptical", "round", "radiused", "circle"];
+    /// <summary>
+    /// The head kinds a bare opening takes (decision 253): "round" is the semicircle; "pointed" (the Sagrada Família's finding 14,
+    /// decision 4369) two arcs meeting at the apex, equilateral unless its rise is given, as a pointed window's head.
+    /// </summary>
+    public static readonly string[] BareKinds = ["rect", "segmental", "elliptical", "pointed", "round", "radiused", "circle"];
 
     /// <summary>A bare opening's own outline (its <c>shape</c> and <c>rise</c>); null for a rectangle.</summary>
     public static JoineryShape? BareShape(Entity opening) =>
@@ -315,6 +361,49 @@ public static class Openings
         }
     }
 
+    /// <summary>
+    /// The ends and length of walls drawn in Lapin (not recognised from a file: <see cref="PlacesOnRecognised"/> keeps those), taken
+    /// before an edit that may move their ends, for <see cref="KeepFromEnds"/> (GitHub #256).
+    /// </summary>
+    public static List<(string Wall, Vec2 Start, Vec2 End, double Length)> DrawnEnds(IModelView m, IEnumerable<string> wallIds)
+    {
+        var o = new List<(string, Vec2, Vec2, double)>();
+        foreach (var id in wallIds.Distinct())
+            if (m.Get(id) is { Class: IfcClass.Wall } w && w.Attrs["imported"] == null && Of(m, id).Any())
+                o.Add((id, Walls.Start(w), Walls.End(w), PathCurve.Of(w).Length));
+        return o;
+    }
+
+    /// <summary>Whether a wall of <see cref="DrawnEnds"/> moved its start alone (the end where it was), as it is in <paramref name="m"/> now.</summary>
+    public static bool StartAloneMoved(Entity wall, Vec2 start, Vec2 end) =>
+        (Walls.End(wall) - end).Length <= 1e-9 && (Walls.Start(wall) - start).Length > 1e-9;
+
+    /// <summary>
+    /// GitHub #256: an opening is stored by its distance from its wall's start, so a wall whose start alone moved (its start grip
+    /// dragged, or a joined neighbour's end that drags it) carried its openings with the start, while its end dragged left them
+    /// where they stood: the same wall behaving by the way it was drawn. A wall whose start moved and whose end stayed now keeps its
+    /// openings as far from that end as they were (for a wall stretched along itself, where they stand in plan), as dragging the
+    /// end keeps them as far from the start. A wall moved by both ends takes its openings with it. Refused where one would no longer fit.
+    /// </summary>
+    public static void KeepFromEnds(IEdit edit, IEnumerable<(string Wall, Vec2 Start, Vec2 End, double Length)> before)
+    {
+        foreach (var (wallId, start, end, length) in before)
+        {
+            if (edit.Model.Get(wallId) is not { } w || !StartAloneMoved(w, start, end)) continue;
+            var delta = PathCurve.Of(w).Length - length;
+            if (Math.Abs(delta) < 1e-12) continue;
+            // All moved first, then each checked against the others where they now are (moved one by one, two close
+            // openings would seem to run into each other on the way).
+            foreach (var opening in Of(edit.Model, wallId).ToList())
+            {
+                var attrs = opening.CloneAttrs();
+                attrs["along"] = Math.Round(opening.Num("along") + delta, 9);
+                edit.Replace(opening.With(attrs: attrs));
+            }
+            foreach (var p in PlacedOn(edit.Model, wallId)) CheckFits(edit.Model, w, p.Along, p.Sill, p.Width, p.Height, p.Opening.Id);
+        }
+    }
+
     /// <summary>Where a point falls along the wall's axis, metres from its start.</summary>
     public static double AlongOf(Entity wall, Vec2 p)
     {
@@ -434,15 +523,18 @@ public static class Openings
     /// </summary>
     public static void Resize(IEdit edit, Entity opening, double? width, double? height)
     {
-        if (FillOf(edit.Model, opening.Id) is { } fill) { SetSize(edit, fill, width, height); return; }
+        var kept = HoleKept(opening);
+        if (FillOf(edit.Model, opening.Id) is { } fill && !kept) { SetSize(edit, fill, width, height); return; }
         var wall = WallOf(edit.Model, opening.Id) ?? throw new CommandException("The opening is in no wall.");
         var p = Place(edit.Model, opening);
         var (w, h) = (width ?? p.Width, height ?? p.Height);
         CheckFits(edit.Model, wall, p.Along, p.Sill, w, h, opening.Id);
         var attrs = opening.CloneAttrs();
-        attrs["width"] = w;
-        attrs["height"] = h;
+        // A hole kept round its door or window (decision 4460) is resized itself, the door or window still inside it.
+        attrs[kept ? HoleWidthKey : "width"] = w;
+        attrs[kept ? HoleHeightKey : "height"] = h;
         edit.Replace(opening.With(attrs: attrs));
+        if (kept && FillOf(edit.Model, opening.Id) is { } inside && SpecOf(edit.Model, inside.Id) is { } spec) CheckInHole(edit.Model, edit.Model.Get(opening.Id)!, spec);
     }
 
     /// <summary>
@@ -451,10 +543,13 @@ public static class Openings
     /// </summary>
     public static void Reshape(IEdit edit, Entity opening, string? kind, double? rise, bool clearRise)
     {
-        if (FillOf(edit.Model, opening.Id) is { } fill) throw new CommandException($"„{fill.Name}” sets its opening's shape: change its type.");
+        var kept = HoleKept(opening);
+        if (FillOf(edit.Model, opening.Id) is { } fill && !kept) throw new CommandException($"„{fill.Name}” sets its opening's shape: change its type.");
         var attrs = opening.CloneAttrs();
         SetShape(attrs, kind ?? opening.Str("shape") ?? "rect", rise ?? (clearRise || kind != null && kind != opening.Str("shape") ? null : opening.NumOrNull("rise")));
         edit.Replace(opening.With(attrs: attrs));
+        // A kept hole's head (decision 4460) is its own: reshaped, the door or window must still lie inside it.
+        if (kept && FillOf(edit.Model, opening.Id) is { } inside && SpecOf(edit.Model, inside.Id) is { } spec) CheckInHole(edit.Model, edit.Model.Get(opening.Id)!, spec);
     }
 
     /// <summary>The head's kind and rise into a bare opening's attributes, checked; a rectangle keeps neither.</summary>
@@ -515,7 +610,8 @@ public static class Openings
         var sized = Sized(spec, fill);
         if (!ReferenceEquals(sized, spec) && Joinery.Problem(sized) is { } problem) throw new CommandException($"„{fill.Name}”, {sized.Width * 1000:0} × {sized.Height * 1000:0}: {problem}");
         // Where it will stand: its hole's sill raised by the offset the hole's clearing below folds into it (as SetSize checks).
-        if (OpeningOf(edit.Model, fill.Id) is { } opening && WallOf(edit.Model, opening.Id) is { } wall && Place(edit.Model, opening) is var placed)
+        if (OpeningOf(edit.Model, fill.Id) is { } kept && HoleKept(kept)) CheckInHole(edit.Model, kept, sized);
+        else if (OpeningOf(edit.Model, fill.Id) is { } opening && WallOf(edit.Model, opening.Id) is { } wall && Place(edit.Model, opening) is var placed)
             CheckFits(edit.Model, wall, placed.Along, placed.FillSill, sized.Width, sized.Height, opening.Id);
         // Another type: its opening is the door's or window's size again, the file's own hole (an imported one's) left behind.
         if (OpeningOf(edit.Model, fill.Id) is { } own) ClearOwnHole(edit, own);
@@ -556,7 +652,85 @@ public static class Openings
 
     /// <summary>What an opening takes out of a curved wall: the wall's band between its sides, cut radially, a little past both faces.</summary>
     public static Solid? ArcCutter(PathCurve c, double baseZ, double yMin, double yMax, Placed p) =>
-        Prism.ExtrudeFootprint(c.Band(_ => p.Along - p.Width / 2, _ => p.Along + p.Width / 2, yMin - 0.05, yMax + 0.05), baseZ + p.Sill, p.Height, "opening");
+        ShapedArcCutter(c, baseZ, yMin - 0.05, yMax + 0.05, p)
+        ?? Prism.ExtrudeFootprint(c.Band(_ => p.Along - p.Width / 2, _ => p.Along + p.Width / 2, yMin - 0.05, yMax + 0.05), baseZ + p.Sill, p.Height, "opening");
+
+    /// <summary>
+    /// A shaped opening's hole in a curved wall (forum topic 528): its outline (an arched or round head, a circle, its own outline)
+    /// drawn on the wall's developed face and carried across the wall on the lines across it (radial), as its band is: at each
+    /// station along the arc (the chord rule, and each corner of the outline) the outline's height there, from <paramref name="y0"/>
+    /// to <paramref name="y1"/>. Null for a rectangle, or an outline a line up the face crosses more than once (its band is cut then).
+    /// </summary>
+    static Solid? ShapedArcCutter(PathCurve c, double baseZ, double y0, double y1, Placed p)
+    {
+        var shaped = HoleSpec(p);
+        if (shaped is not { } spec || !JoineryShapes.Shaped(spec)) return null;
+        var outline = JoineryShapes.Outline(spec with { Width = p.Width, Height = p.Height }, 0, 0);
+        if (outline.Count < 3) return null;
+        var edges = outline.Select((a, i) => (A: a, B: outline[(i + 1) % outline.Count])).Where(e => (e.B - e.A).Length > 1e-9).ToList();
+        var (xMin, xMax) = (outline.Min(q => q.X), outline.Max(q => q.X));
+        if (!(xMax - xMin > 1e-6)) return null;
+        // Where it is laid across: every corner's X and the arc's stations, so no step is longer than the chord rule allows.
+        var xs = outline.Select(q => q.X).Concat(c.Stations(p.Along + xMin, p.Along + xMax).Select(s => s - p.Along))
+            .Where(x => x >= xMin - 1e-12 && x <= xMax + 1e-12).Order().ToList();
+        var steps = new List<double> { xs[0] };
+        foreach (var x in xs.Skip(1)) if (x - steps[^1] > 1e-7) steps.Add(x);
+        if (Math.Abs(steps[^1] - xMax) > 1e-12) steps[^1] = xMax;
+        // The outline's span up the face at x: one interval, or null when a line up it crosses the outline more than once.
+        (double Lo, double Hi)? Span(double x, bool strict)
+        {
+            var zs = new List<double>();
+            foreach (var (a, b) in edges)
+            {
+                var (lo, hi) = a.X <= b.X ? (a, b) : (b, a);
+                if (x < lo.X - 1e-9 || x > hi.X + 1e-9) continue;
+                if (hi.X - lo.X < 1e-9) { zs.Add(a.Y); zs.Add(b.Y); continue; }
+                zs.Add(lo.Y + (hi.Y - lo.Y) * Math.Clamp((x - lo.X) / (hi.X - lo.X), 0, 1));
+            }
+            if (zs.Count == 0) return null;
+            if (strict)
+            {
+                // Between two corners a line up the face crosses an x-monotone outline exactly twice.
+                var crossings = edges.Count(e => (e.A.X < x) != (e.B.X < x));
+                if (crossings != 2) return null;
+            }
+            return (zs.Min(), zs.Max());
+        }
+        for (var i = 0; i + 1 < steps.Count; i++)
+            if (Span((steps[i] + steps[i + 1]) / 2, true) == null) return null;
+
+        var vertices = new List<Vec3>();
+        var index = new Dictionary<(long, long, long), int>();
+        int V(double x, double y, double z)
+        {
+            var q = c.At(p.Along + x, y).At(baseZ + p.Sill + z);
+            var key = ((long)Math.Round(q.X * 1e7), (long)Math.Round(q.Y * 1e7), (long)Math.Round(q.Z * 1e7));
+            if (index.TryGetValue(key, out var k)) return k;
+            vertices.Add(q);
+            return index[key] = vertices.Count - 1;
+        }
+        // Each station's section across the wall: inner foot, inner head, outer head, outer foot.
+        var sections = steps.Select(x => Span(x, false) is var (lo, hi) ? new[] { V(x, y0, lo), V(x, y0, hi), V(x, y1, hi), V(x, y1, lo) } : null).ToList();
+        if (sections.Any(s => s == null)) return null;
+        var tris = new List<(int A, int B, int C)>();
+        void Quad(int a, int b, int cc, int d)
+        {
+            foreach (var t in new[] { (a, b, cc), (a, cc, d) })
+                if (t.Item1 != t.Item2 && t.Item2 != t.Item3 && t.Item1 != t.Item3) tris.Add(t);
+        }
+        for (var i = 0; i + 1 < sections.Count; i++)
+        {
+            var (s, n) = (sections[i]!, sections[i + 1]!);
+            for (var k = 0; k < 4; k++) Quad(s[k], n[k], n[(k + 1) % 4], s[(k + 1) % 4]);
+        }
+        var (first, last) = (sections[0]!, sections[^1]!);
+        Quad(first[0], first[1], first[2], first[3]);
+        Quad(last[3], last[2], last[1], last[0]);
+        // Faces outwards: flipped when the mesh's volume comes out negative (the arc's sense and the side it is cut from vary).
+        var signed = tris.Sum(t => Vec3.Dot(vertices[t.A], Vec3.Cross(vertices[t.B], vertices[t.C]))) / 6;
+        if (signed < 0) tris = tris.Select(t => (t.A, t.C, t.B)).ToList();
+        return SolidFromMesh.Build(vertices, tris, "opening");
+    }
 
     /// <summary>
     /// What an opening takes out of a curved wall (forum topic 288): its band (<see cref="ArcCutter"/>) and, for a door or window, the
@@ -576,8 +750,34 @@ public static class Openings
     {
         var f = FrameOf(m, wall, p.Along);
         if (PathCurve.Of(wall) is { IsArc: true } c) return ArcCutter(c, f.Base, f.YMin, f.YMax, p);
+        // Through the layers past the faces too (decision 3868), so IFC's void cuts them as the body is cut.
+        if (WallFaceExtents.Reach(wall, m) is var (lo, hi) && lo + hi > 1e-9) f = f with { YMin = f.YMin - lo, YMax = f.YMax + hi };
         // A leaning wall's hole leans with it (plan-wall-lean-taper, L1), as its body is cut.
         return WallLean.Leaned(m, wall, Cutter(f, p));
+    }
+
+    /// <summary>
+    /// Everything an opening cuts its wall with, as the wall's body is cut (forum topic 612): its box through the wall
+    /// (<see cref="CutterIn"/>, past the layers beyond the faces too) and the room its door's or window's details need (the
+    /// reveals, the sills let in, the rebates; <see cref="Cutters"/> or <see cref="ArcCutters"/>), leaned with a leaning wall.
+    /// What IFC's void for the opening is made from (<c>VoidShapes.ExportShape</c>), less what the wall keeps.
+    /// </summary>
+    public static List<Solid> AllCutters(IModelView m, Entity wall, Placed p)
+    {
+        var o = new List<Solid>();
+        if (CutterIn(m, wall, p) is { } box) o.Add(box);
+        if (p.Spec == null || p.Fill == null) return o;
+        if (PathCurve.Of(wall) is { IsArc: true } c)
+        {
+            var f = FrameOf(m, wall, p.Along);
+            o.AddRange(ArcCutters(m, wall, c, f.Base, f.YMin, f.YMax, p).Select(x => x.Box));
+            return o;
+        }
+        // A leaning wall's are the plumb wall's leaned with it (WallsLean), a straight one's in its frame where the opening is.
+        var lean = WallLean.Of(m, wall) != null;
+        foreach (var (_, b) in Cutters(m, wall, FrameOf(m, wall, lean ? 0 : p.Along), p))
+            if ((lean ? WallLean.Leaned(m, wall, b) : b) is { } x) o.Add(x);
+        return o;
     }
 
     /// <summary>
@@ -645,7 +845,7 @@ public static class Openings
     public static Solid? Cutter(WallFrame f, Placed p)
     {
         // An arched or round door or window, or a bare opening with a shaped head (decision 253), takes its own outline out of the wall.
-        var shaped = p.Spec ?? (p.Shape is { } bare ? BareSpec with { Shape = bare } : null);
+        var shaped = HoleSpec(p);
         if (shaped is { } spec && JoineryShapes.Shaped(spec))
         {
             var sized = spec with { Width = p.Width, Height = p.Height };
@@ -859,7 +1059,7 @@ public static class Openings
         {
             S(p.Name); S(p.Color); S(p.Key); S(p.Material);
             // The material as it is (its name and every field): any change to it is a new body, and the same material in two sessions the same key.
-            S(p.Material is { } id && m.Get(id) is { } mat ? mat.Name + "|" + mat.Attrs.ToJsonString() : null);
+            S(p.Material is { } id && m.Get(id) is { } mat ? mat.Name + "|" + CanonicalJson.Text(mat.Attrs) : null);
             S(string.Join(",", ViewStyles.HiddenBy(m, fill.Id, p, bands) ?? []));
             L((p.Smooth ? 1 : 0) | (p.LodKeepsEdges ? 2 : 0));
             var s = p.Solid;
@@ -1031,7 +1231,12 @@ public static class Openings
             _m = m;
             _arc = PathCurve.Of(wall) is { IsArc: true } c ? c : null;
             (_f, _along, _z, _sx, _sy) = (f, p.Along, f.Base + p.FillSill, sx, sy);
-            if (p.Fill is { } fe && _arc == null && !JoineryShapes.Shaped(spec) && Sunshades.MonoblockOf(m, fe) is { } mb)
+            // In a hole kept as it is (decision 4460): nothing of the type's dressing round its own outline (finishes, closures, sills,
+            // surrounds, linings, architraves, wings, shutters, boxes), which would reshape the hole or stand in its void; its threshold
+            // and grille only. The hole's faces are its own (its reveal finish, its lintel).
+            var kept = p.Fill != null && HoleKept(p.Opening);
+            if (kept) spec = spec with { Details = new JoineryDetails(Reveal: new JoineryReveal(Mode: "none"), Threshold: spec.Details?.Threshold, Grille: spec.Details?.Grille) };
+            if (!kept && p.Fill is { } fe && _arc == null && !JoineryShapes.Shaped(spec) && Sunshades.MonoblockOf(m, fe) is { } mb)
                 (_boxSide, _boxInset, _boxCovered, _boxReturn) = (mb.OnMax == (sy < 0) ? 0 : 1, mb.Inset, p.Cover != null, mb.Return);
             // A bay, bow or box window (report #60) keeps only the reveal: its sills, seat and roof are its own.
             if (revealOnly) spec = spec with { Details = new JoineryDetails(Reveal: spec.Details?.Reveal) };
@@ -1048,16 +1253,19 @@ public static class Openings
             // takes the place of the reveal's finish. A bay window keeps its own reveal, a curved wall today's skin.
             // Each edge may have its own (decision 1282): left and right (in the door's or window's frame, so they follow its hand), the
             // head, and the sill, whose bottom stays open unless one is given (a door's always does).
-            if (!revealOnly && _arc == null && !JoineryShapes.Shaped(spec))
+            if (!revealOnly && !kept && _arc == null && !JoineryShapes.Shaped(spec))
             {
                 var reveal = _d.Reveal ?? new JoineryReveal();
                 var whole = OpeningClosures.Of(m, p.Fill, wall, reveal);
                 var edges = OpeningClosures.EdgesOf(m, p.Fill);
                 if (spec.IsDoor) edges[3] = null;
-                if (whole != null || edges.Any(e => e != null))
+                // The wall's finish layers (GitHub #340, decision 4742): a reveal of the wall's turns every finish layer of each face,
+                // nested, as a closure returning each does; a face of one finish layer alone keeps the finish it always had.
+                var finishes = reveal.Mode == "wall" ? WallFinishes(m, wall) : null;
+                if (whole != null || edges.Any(e => e != null) || finishes is { Exterior.Count: > 1 } or { Interior.Count: > 1 })
                 {
-                    // An edge of none of its own: the element's (or its wall type's) closure, else the reveal's default (the wall's finish).
-                    var rest = whole ?? (reveal.Mode == "wall" ? OpeningClosures.BuiltIn[0].Closure : new OpeningClosures.Closure("", [], []));
+                    // An edge of none of its own: the element's (or its wall type's) closure, else the reveal's default (the wall's finish layers).
+                    var rest = whole ?? finishes ?? new OpeningClosures.Closure("", [], []);
                     var byEdge = Enumerable.Range(0, 4).Select(e => edges[e] ?? (e < 3 ? rest : null)).ToArray();
                     _closure =
                     [
@@ -1076,6 +1284,33 @@ public static class Openings
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// The wall's finish layers as a closure (GitHub #340, decision 4742): on each face, the outermost layer with a thickness
+        /// returning, as the reveal's finish always took it (at most 25 mm), and, when it is a finish (<see cref="LayerSets.IsFinish"/>),
+        /// each finish layer inside it up to the first that is not, each returning likewise, nested from the face inwards. The core never.
+        /// </summary>
+        OpeningClosures.Closure WallFinishes(IModelView m, Entity wall)
+        {
+            var bands = LayerSets.BandsOf(m, wall.Id);
+            bool Finish(Walls.Band b) => bands != null && b.Index < bands.Count && LayerSets.IsFinish(m, bands[b.Index]);
+            double TypeY(double wy) => _sy * (_f.Centre - wy);
+            var thick = Walls.Section(m, wall).Where(b => b.To - b.From > 1e-9).ToList();
+            List<OpeningClosures.Rule> Side(bool exterior)
+            {
+                if (thick.Count < 2) return [];
+                var ordered = thick.OrderByDescending(b => exterior ? Math.Max(TypeY(b.From), TypeY(b.To)) : -Math.Min(TypeY(b.From), TypeY(b.To))).ToList();
+                var rules = new List<OpeningClosures.Rule>();
+                for (var i = 0; i < ordered.Count; i++)
+                {
+                    var b = ordered[i];
+                    if (b.Core || b.Material == null || i > 0 && !(Finish(b) && Finish(ordered[0]))) break;
+                    rules.Add(new OpeningClosures.Rule(i + 1, OpeningClosures.Return, "= min(0.025, layer.thickness)"));
+                }
+                return rules;
+            }
+            return new OpeningClosures.Closure("Wall finish layers", Side(true), Side(false));
         }
 
         /// <summary>The wall's layers on one side of the frame, from that face inwards, their depth from the frame's face (negative: behind it).</summary>
@@ -1315,8 +1550,10 @@ public static class Openings
         /// reveal of the wall's material joins its layer there as in 3D, a closure's returns show at the jambs; the layer laid under a
         /// sill stays under it, never cut.
         /// </summary>
+        // A reveal's pieces go on from the wall's layers: their texture lies in the world as the wall's does, also when the door or
+        // window is drawn as a copy (GitHub #340, decision 4743), so a render's or a tile's pattern runs on round the corner.
         public IEnumerable<GeometryPart> Parts() => Made().Select(p => p.Key is { } k && k.StartsWith("reveal", StringComparison.Ordinal)
-            && !k.StartsWith("reveal:under", StringComparison.Ordinal) ? p with { CutInPlan = true, CutInPlanWithLayers = true, CoversInPlan = true } : p);
+            ? !k.StartsWith("reveal:under", StringComparison.Ordinal) ? p with { CutInPlan = true, CutInPlanWithLayers = true, CoversInPlan = true, WorldTexture = true } : p with { WorldTexture = true } : p);
 
         IEnumerable<GeometryPart> Made()
         {

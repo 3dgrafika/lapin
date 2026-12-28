@@ -4,7 +4,8 @@
 // separation lines, gates) opened by the engine and turned in the 3D view, its measures held to the budgets in perf-budgets.json.
 // It fails (exit 1) when one is over:
 //
-//   - per display (Drawing, Diagram, Medium, Realistic; Edges): the draw calls and the main thread's time of a turning frame, the
+//   - per display (Drawing, Diagram, Medium, Realistic; Edges): the draws (a multi-draw's ranges each one, as ANGLE runs them:
+//     decision 3590) and the main thread's time of a turning frame, the
 //     triangles drawn, and the share of the elements with something to draw that draw alone instead of from the merged batches
 //     (MergedLayer.stats.why: a new kind of element that cannot be merged shows here at once, with its reason), and the elements
 //     drawn as instances of a shared mesh (decision 2408: the tower's furniture), at least `instancedMin` of them, and of each class
@@ -30,6 +31,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { engineEnv } from './engine-env.mjs';
 import { resolveProduct } from './product.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,13 +65,14 @@ if (!existsSync(project) || args.includes('--again')) {
   if (g.status !== 0 || !existsSync(project)) { console.error('✗ the stress tower could not be built'); process.exit(1); }
 }
 
-// 3. The engine alone: the project opened without a window, its time and what it holds (session.memory).
+// 3. The engine alone: the project opened without a window, its time and what it holds (session.memory); its garbage collector
+//    as the desktop app sets it (engine-env.mjs), as in perf-3d-view.mjs's engine.
 const manifest = join(dir, 'product.json');
 writeFileSync(manifest, JSON.stringify(resolveProduct(root, 'lapin'), null, 2));
 const job = join(dir, 'open-job.json');
 writeFileSync(job, JSON.stringify({ open: project, steps: [{ method: 'session.memory' }] }));
 const answer = join(dir, 'open-answer.json');
-const h = spawnSync('dotnet', [join(root, 'engine/src/Host/Lapin.Host/bin/Release/net10.0/Lapin.Host.dll'), '--product', manifest, '--modules-dir', join(root, 'engine/artifacts/modules'), '--run', job, '--out', answer], { stdio: ['ignore', 'ignore', 'inherit'] });
+const h = spawnSync('dotnet', [join(root, 'engine/src/Host/Lapin.Host/bin/Release/net10.0/Lapin.Host.dll'), '--product', manifest, '--modules-dir', join(root, 'engine/artifacts/modules'), '--run', job, '--out', answer], { stdio: ['ignore', 'ignore', 'inherit'], env: engineEnv() });
 const opened = h.status === 0 && existsSync(answer) ? JSON.parse(readFileSync(answer, 'utf8')) : null;
 const memory = opened?.steps?.[0]?.result ?? null;
 
@@ -102,7 +105,8 @@ const atLeast = (what, value, floor) => { const ok = value !== null && value !==
 for (const r of view?.displays ?? []) {
   const b = budgets.displays[r.display];
   if (!b) continue;
-  check(`${r.display}: draws`, r.turning.draws, b.draws);
+  // The draws the graphics chip makes (decision 3590): a multi-draw's ranges each one, as ANGLE runs them on Metal and Direct3D 11.
+  check(`${r.display}: draws`, r.turning.real ?? r.turning.draws, b.draws);
   check(`${r.display}: triangles`, r.turning.triangles, b.triangles);
   if (!software) check(`${r.display}: frame (ms, main thread)`, r.turning.frameMs, b.frameMs * timeScale);
   const share = r.unmerged?.aloneShare ?? null;

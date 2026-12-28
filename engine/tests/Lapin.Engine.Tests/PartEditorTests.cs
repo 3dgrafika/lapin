@@ -71,6 +71,8 @@ public sealed class PartEditorTests
         f.Wall(-3, 0.2, 3, 0.2, height: 3);
         var id = (string)f.Run("studio.openPartEditor", O(("typeId", part), ("storeyId", f.Storey)))!["id"]!;
         Assert.Equal(0.4, Volume(f, id), 6);
+        // A copy placed there is cut by the wall when the project asks for its parts to be cut (decision 4334).
+        f.Run("cutOrder.set", O(("partsCut", true)));
         Assert.True(Volume(f, Place(f, part)) < 0.39);
     }
 
@@ -140,6 +142,21 @@ public sealed class PartEditorTests
         var high = Sketch(f, part, "xy", J(Rect("r", 0.25, 0.25, 0.75, 0.75)), J(0, 0, 1));
         f.Run("studio.addPartBody", O(("partId", a), ("sketchId", low), ("op", "loft"), ("profiles", J(high))));
         Assert.Equal(0.4 + (1 + 0.25 + 0.5) / 3, Volume(f, a), 4);
+    }
+
+    [Fact]
+    public void A_part_placed_before_any_part_command_ran_still_joins_and_intersects_its_bodies()
+    {
+        // As in a project just opened: the booleans PartBodies remembers are not there until some part command ran.
+        var f = F();
+        var part = (string)f.Run("studio.createPart", O(("name", "Half"), ("def", O(("bodies", J(
+            O(("name", "Body"), ("plane", "xy"), ("points", J(J(0, 0), J(1, 0), J(1, 1), J(0, 1))), ("depth", 1)),
+            O(("name", "Keep"), ("plane", "xy"), ("points", J(J(0, 0), J(0.5, 0), J(0.5, 1), J(0, 1))), ("depth", 1), ("mode", "intersect"))))))))!["id"]!;
+        var field = typeof(PartBodies).GetField("_booleans", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var was = field.GetValue(null);
+        field.SetValue(null, null);
+        try { Assert.Equal(0.5, Volume(f, Place(f, part)), 6); }
+        finally { field.SetValue(null, was); }
     }
 
     [Fact]

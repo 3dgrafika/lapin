@@ -150,6 +150,34 @@ describe('glass merged in drawing order', () => {
     }
   });
 
+  it('keeps its order while the camera moves a little, writes it again after a large turn and when still (decision 3552)', () => {
+    const ws = [window3('a', 0, 0), window3('b', 0, 3), window3('c', 2, 1.5), window3('d', -2, 6)];
+    const { layer } = layerWith(...ws);
+    const tb = [...layer.through.values()][0];
+    const glassMeshes = ws.map((w) => w.children[1] as THREE.Mesh);
+    tb.order(camera([0, -12, 2]));
+    const orders = tb.orders;
+    layer.moving = true;
+    // A small turn while moving: the last order kept (no upload), the still frame owed.
+    tb.order(camera([0.5, -12, 2]));
+    expect(tb.orders).toBe(orders);
+    expect(tb.deferred).toBe(true);
+    // A large turn: written again for it, even while moving.
+    const far = camera([12, 2, 3]);
+    tb.order(far);
+    expect(tb.orders).toBe(orders + 1);
+    expect(drawn(tb.object)).toEqual(oneByOne(glassMeshes, far));
+    // Still again: exact for its camera, whatever the last turn was.
+    tb.order(camera([11.5, 2.5, 3]));
+    expect(tb.orders).toBe(orders + 1);
+    layer.moving = false;
+    const still = camera([11.5, 2.5, 3]);
+    tb.order(still);
+    expect(tb.orders).toBe(orders + 2);
+    expect(tb.deferred).toBe(false);
+    expect(drawn(tb.object)).toEqual(oneByOne(glassMeshes, still));
+  });
+
   it('hides each window whole and draws the batch, while nothing else blended of its render order is drawn', () => {
     const a = window3('a', 0), b = window3('b', 0, 3);
     const { scene, layer } = layerWith(a, b);
@@ -320,5 +348,55 @@ describe('glass merged in drawing order', () => {
     expect(now).not.toBe(first);
     expect(now.members).toHaveLength(3);
     expect(first.object.parent).toBeNull();
+  });
+});
+
+describe('the glass\'s blockers kept while only the camera moves (orbiting, step 4)', () => {
+  it('walks the scene on a still frame, keeps what it found while moving, and walks again after any change', () => {
+    const a = window3('a', 0), b = window3('b', 0, 3);
+    const { scene, layer } = layerWith(a, b);
+    const overlay = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.4 }));
+    overlay.visible = false;
+    scene.add(overlay);
+    layer.stale();
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(1);
+    // Moving, nothing else changed: the walk is not made again (an overlay shown without a word is not seen yet)…
+    layer.moving = true;
+    overlay.visible = true;
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(1);
+    // …a still frame walks again and finds it,
+    layer.moving = false;
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(0);
+    // and while moving after a change (stale) the walk is made too.
+    overlay.visible = false;
+    layer.moving = true;
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(0);
+    layer.stale();
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(1);
+    // A child added to the scene while moving is looked at at once.
+    const another = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.4 }));
+    scene.add(another);
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(0);
+  });
+
+  it('an element leaving its batches while moving (a highlight) has the scene walked again', () => {
+    const a = window3('a', 0), b = window3('b', 0, 3);
+    const { layer } = layerWith(a, b);
+    layer.before(); layer.after();
+    layer.moving = true;
+    layer.before(); layer.after();
+    expect(layer.stats.throughOn).toBe(1);
+    ((a.children[1] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0xff0000);
+    layer.stale();
+    layer.before();
+    // a's glass is drawn as itself: it blocks the batch of its render order.
+    expect(layer.stats.throughOn).toBe(0);
+    layer.after();
   });
 });

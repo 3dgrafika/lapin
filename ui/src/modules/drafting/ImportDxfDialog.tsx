@@ -8,7 +8,7 @@
  * them, through the project's survey point (Manage → Location).
  */
 
-import { backdropClose } from '../../shell/Dialog';
+import { backdropClose, DialogFooter } from '../../shell/Dialog';
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { notify, useUi } from '../../app/store';
@@ -22,9 +22,15 @@ import { zoomHost } from '../../viewport/zoom';
 import { openConvertLayers } from './convert/convert';
 import { recallLayer, rememberLayers } from '../core/tables/tableModel';
 import { shortNumber } from '../../platform/vec';
+import { askGeo, type GeoCheck } from '../../shell/geoConfirm';
 
 interface Info {
   version: string;
+  /** DXF, or DWG: read by Lapin's DWG reader into the same drawing (docs/dxf-import.md, DWG), with its release ("2018"). */
+  format?: 'DXF' | 'DWG';
+  release?: string | null;
+  /** What a DWG holds that its reader leaves out, and the way round it (saved as DXF). */
+  leftOutNote?: string | null;
   units: DxfUnitsInfo;
   extents: { min: number[]; max: number[] } | null;
   counts: Record<string, number>;
@@ -33,7 +39,7 @@ interface Info {
   blocks: number;
   view: { kind: string; scale: number; flip: boolean } | null;
   /** Whether the drawing looks like map coordinates, and whether the project is tied to the map. */
-  map?: { likely: boolean; units?: string; georeferenced: boolean; crs: string | null };
+  map?: { likely: boolean; units?: string; georeferenced: boolean; crs: string | null; geo?: GeoCheck };
   /** A file Lapin wrote (decision 1523): its profile, map, proposed conversions, elements by GlobalId; null: not one. */
   lapin?: LapinDxfInfo | null;
 }
@@ -59,6 +65,8 @@ export function ImportDxfDialog() {
   const [flip, setFlip] = useState<'auto' | 'yes' | 'no'>('auto');
   const [scale, setScale] = useState('1');
   const [texts, setTexts] = useState(true);
+  // How its texts are sized (in-app report #377): as the file has them (annotative on paper, the others in the model), or all one way.
+  const [textSize, setTextSize] = useState<'file' | 'paper' | 'model'>('file');
   const [hatches, setHatches] = useState(true);
   const [surfaces, setSurfaces] = useState(true);
   // Where they go (decision 960): references (the default) or each layer's a terrain, asked each import.
@@ -136,6 +144,9 @@ export function ImportDxfDialog() {
     if (!viewId || busy) return;
     setBusy(true);
     try {
+      // By the map's coordinates, the drawing's system said or chosen first, as the Site tab's imports ask (forum topic 645): a DXF names none.
+      const geo = byMap ? await askGeo(info?.map?.geo) : {};
+      if (!geo) { setBusy(false); return; }
       const layers = info ? info.layers.map((l) => l.name).filter((n) => !off.has(n)) : undefined;
       const r = await execute('drafting.importDxf', {
         ...file, viewId,
@@ -145,7 +156,7 @@ export function ImportDxfDialog() {
         ...(flip === 'auto' ? {} : { flip: flip === 'yes' }),
         scale: Number(scale.replace(',', '.')) || 1,
         ...(layers && off.size ? { layers } : {}),
-        texts, hatches, surfaces, ...(surfaces && surfacesTo(surfacesAs, link, hasModule('civil')) === 'terrain' ? { surfacesTo: 'terrain' } : {}), dimensions, joinDimensions, link, ...(blocks ? { blocks: 'symbols' } : {}), ...(byMap ? { map: true } : {}),
+        texts, ...(texts && textSize !== 'file' ? { textSize } : {}), hatches, surfaces, ...(surfaces && surfacesTo(surfacesAs, link, hasModule('civil')) === 'terrain' ? { surfacesTo: 'terrain' } : {}), dimensions, joinDimensions, link, ...(blocks ? { blocks: 'symbols' } : {}), ...(byMap ? { map: true, ...geo } : {}),
       }) as Result | null;
       if (r) {
         const parts = [r.shapes ? `${r.shapes} shapes` : '', r.hatches ? `${r.hatches} hatches` : '', r.texts ? `${r.texts} texts` : '', r.dimensions ? `${r.dimensions} dimensions` : '', r.symbols ? `${r.symbols} symbols` : '', r.instances ? `${r.instances} block instances` : '', r.surfaces?.elements ? `${r.surfaces.faces} 3D faces in ${r.surfaces.elements} model elements` : '', terrainSummary(r.surfaces?.terrains)].filter(Boolean);
@@ -167,10 +178,13 @@ export function ImportDxfDialog() {
       setBusy(false);
     }
   };
+  // A DWG goes through the same dialog, named for what was picked.
+  const dwg = /\.dwg$/i.test(file.name);
+  const title = xref ? (dwg ? 'Link DWG' : 'Link DXF') : dwg ? 'Import DWG' : 'Import DXF';
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
-      <div className="dialog" role="dialog" aria-label={xref ? 'Link DXF' : 'Import DXF'} onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">{xref ? 'Link DXF' : 'Import DXF'} · {file.name}</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+      <div className="dialog" role="dialog" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <header className="dialog-head"><span className="panel-title">{title} · {file.name}</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body">
           {problem && <p className="muted" role="alert" data-field="dxf-problem">{problem}</p>}
           {problem && detail && <p className="muted small" data-field="dxf-problem-detail">{detail}</p>}
@@ -179,7 +193,7 @@ export function ImportDxfDialog() {
             <>
               <dl className="fields">
                 <dt>{xref ? 'Onto' : 'Into'}</dt><dd>{view ? `${view.name} (${info.view?.kind ?? 'view'}, 1:${info.view?.scale ?? 100})` : '…'}</dd>
-                <dt>File</dt><dd className="muted small">{info.version || 'DXF'}{extent ? ` · ${extent}` : ''}{info.blocks ? ` · ${info.blocks} blocks` : ''}</dd>
+                <dt>File</dt><dd className="muted small" data-field="dxf-file">{info.format === 'DWG' ? `DWG${info.release ? ` ${info.release}` : ''} (${info.version})` : info.version || 'DXF'}{extent ? ` · ${extent}` : ''}{info.blocks ? ` · ${info.blocks} blocks` : ''}</dd>
                 {info.view?.kind === 'plan' && (
                   <>
                     <dt title="By the map's coordinates: the file's x and y are eastings and northings (a cadastral plan in Stereo 70), laid through the project's survey point and its angle to true north (Manage → Location)">Placed</dt>
@@ -226,6 +240,16 @@ export function ImportDxfDialog() {
                   <label><input type="checkbox" checked={texts} onChange={(e) => setTexts(e.target.checked)} /> texts</label>
                   <label><input type="checkbox" checked={hatches} onChange={(e) => setHatches(e.target.checked)} /> hatches</label>
                 </dd>
+                {texts && <>
+                  <dt title="In the model, a text grows and shrinks with the drawing when the view's scale changes; on the paper (annotative), it keeps its printed height at any scale">Text size</dt>
+                  <dd>
+                    <select data-field="dxf-text-size" value={textSize} onChange={(e) => setTextSize(e.target.value as 'file' | 'paper' | 'model')}>
+                      <option value="file">as in the file (annotative on the paper, the others in the model)</option>
+                      <option value="model">all in the model</option>
+                      <option value="paper">all on the paper (annotative)</option>
+                    </select>
+                  </dd>
+                </>}
                 {(found.faces3d > 0 || found.meshes > 0) && <>
                   <dt title="3DFACE, polyface and polygon meshes and MESH entities, as references in the model on the view's storey: one per layer for the 3D faces, one per mesh while there are few; selected, moved, hidden, seen in 3D and in schedules, in the layer's colour">3D surfaces</dt>
                   <dd className="pair" data-field="dxf-surfaces">
@@ -279,6 +303,7 @@ export function ImportDxfDialog() {
               </dl>
               {xref && <p className="muted small" data-field="dxf-xref-note">Linked, not imported: the file stays where it is and is never changed. The plan draws it and snaps to it; Manage → Links places it, turns its layers off, reads it again or imports it.</p>}
               <p className="muted small">{byMap ? (info.map?.georeferenced ? `Laid by the project's map coordinates${info.map.crs ? ` (${info.map.crs})` : ''}.` : xref ? 'The project is not tied to the map yet: tie it first (Manage → Location), or place the drawing by its origin.' : 'The project is not tied to the map yet: the drawing ties it, its survey point on the drawing\'s lower-left corner (Manage → Location).') : willFlip ? 'The drawing will be mirrored for this view.' : 'The drawing keeps its orientation.'} {Object.keys(info.unsupported).length ? `Not brought in: ${Object.entries(info.unsupported).map(([k, n]) => `${n} ${k.toLowerCase()}`).join(', ')}.` : ''}</p>
+              {info.leftOutNote && <p className="muted small" data-field="dxf-dwg-left-out">{info.leftOutNote}</p>}
               <table className="layer-table dxf-layers">
                 <thead><tr><th>{xref ? 'Shown' : 'Import'}</th><th data-i18n-ctx="cad">Layer</th><th>Colour</th><th>Line</th><th>Shown</th><th>Entities</th></tr></thead>
                 <tbody>
@@ -297,11 +322,9 @@ export function ImportDxfDialog() {
             </>
           )}
         </div>
-        <footer className="dialog-foot">
-          <span className="grow" />
-          <button type="button" onClick={close}>Cancel</button>
-          <button type="button" className="btn primary" disabled={!info || !viewId || busy} onClick={() => void run()}>{xref ? (busy ? 'Linking…' : 'Link') : busy ? 'Importing…' : 'Import'}</button>
-        </footer>
+        <DialogFooter mode="commit"
+          onClose={close}
+          primary={{ label: xref ? (busy ? 'Linking…' : 'Link') : busy ? 'Importing…' : 'Import', disabled: !info || !viewId || busy, onClick: () => void run() }} />
       </div>
     </div>
   );

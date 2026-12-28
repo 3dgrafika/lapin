@@ -15,7 +15,7 @@
  */
 
 import { confirmAction } from '../../shell/prompts';
-import { backdropClose } from '../../shell/Dialog';
+import { backdropClose, DialogFooter } from '../../shell/Dialog';
 import { Fragment, useEffect, useState } from 'react';
 import { Copy, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import { useUi } from '../../app/store';
@@ -25,7 +25,7 @@ import { SmallScaleCutControl } from './SmallScaleCutControl';
 import { t } from '../../i18n';
 import { useMaterialGraphicsSets } from './materialGraphicsSets';
 import { BeyondFields, BeyondStyleCells } from './ViewDepth';
-import { materialSetChoice, materialSetPatch, ENTOURAGE_FILLS, parseMinSpacing, ENTOURAGE_MODES, FINISH_FIELDS, LOD_HELP, LODS, STRUCTURE_MODES, structureLabel, styleStructure, useViewStyles, VEGETATION_HELP, VEGETATION_MODES, DIAGRAM_HELP, DIAGRAM_MODES, type DiagramMode, type EntourageMode, type LayerMode, type VegetationMode, type ViewStyle } from './viewStyles';
+import { materialSetChoice, materialSetPatch, ENTOURAGE_FILLS, parseMinSpacing, ENTOURAGE_MODES, FINISH_FIELDS, LOD_HELP, LODS, STRUCTURE_MODES, structureLabel, styleStructure, useViewStyles, VEGETATION_HELP, VEGETATION_MODES, DIAGRAM_HELP, DIAGRAM_MODES, LINTEL_MODES, LINTELS_HELP, type DiagramMode, type LintelMode, type EntourageMode, type LayerMode, type VegetationMode, type ViewStyle } from './viewStyles';
 import { frontView } from '../../viewport/frontView';
 import { VIEW_LEVEL_MODES, viewDatumChoice, viewDatumPatch } from '../../shell/levelDatum';
 import { storeys } from '../../engine/model';
@@ -81,7 +81,7 @@ function ViewSettingsEditor({ view }: { view: NodeDto }) {
   const threeD = view.props.kind === '3d';
   const section = view.props.kind === 'section';
   const Reset = ({ field }: { field: string }) => own(field)
-    ? <button type="button" className="icon mini" title="Back to the style's" onClick={() => set({ [field]: null })}><RotateCcw size={11} /></button>
+    ? <button type="button" className="icon mini" title="Back to the style's" aria-label="Back to the style's" onClick={() => set({ [field]: null })}><RotateCcw size={11} /></button>
     : <span className="by-style" title="The value comes from the view's style">by style</span>;
   /** A pencil beside a dropdown, for the dialog that edits what it lists (Edit styles…, Edit sets…). */
   const Edit = ({ label, dialog }: { label: string; dialog: string }) => <button type="button" className="icon mini" title={label} aria-label={label} onClick={() => useUi.setState({ dialog })}><Pencil size={12} /></button>;
@@ -221,6 +221,12 @@ function ViewSettingsEditor({ view }: { view: NodeDto }) {
             <dd><input type="checkbox" data-testid="view-furniture-mask" checked={state.resolved.furnitureMask === true} onChange={(e) => set({ furnitureMask: e.target.checked })} /><Reset field="furnitureMask" /></dd>
             <dt title="A plan looking down on a roof draws an arrow down each roof plane with its pitch; off: place slope tags of your own (Annotate → Tag by category), which move, hide and delete as any annotation. The gutters' fall arrows stay">Roof slope arrows</dt>
             <dd><input type="checkbox" data-testid="view-slope-arrows" checked={state.resolved.slopeArrows !== false} onChange={(e) => set({ slopeArrows: e.target.checked })} /><Reset field="slopeArrows" /></dd>
+            <dt title={LINTELS_HELP}>Lintels in plan</dt>
+            <dd>
+              <select data-testid="view-lintels" value={state.resolved.lintels ?? 'off'} onChange={(e) => set({ lintels: e.target.value as LintelMode })}>
+                {LINTEL_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+              </select><Reset field="lintels" />
+            </dd>
             <dt title="From above: a plan. From below: a reflected ceiling plan, what lies above the cut up to the range's top (soffits, beams, formwork), drawn the way the plan lies">Seen from</dt>
             <dd>
               <select value={view.props.look === 'up' ? 'up' : 'down'} onChange={(e) => void execute('view.setRange', { id: view.id, look: e.target.value })}>
@@ -229,6 +235,8 @@ function ViewSettingsEditor({ view }: { view: NodeDto }) {
             </dd>
             <dt>Cut plane and depth</dt>
             <dd><button type="button" className="btn small" onClick={() => useUi.setState({ dialog: 'viewRange' })}>View range…</button></dd>
+            <dt title="The outlines of this plan's regions (View → Plan region) printed on its sheets, PDF and DXF; off, they show on the screen only. The view style can say it for all its plans, as a view template">Print plan regions</dt>
+            <dd><input type="checkbox" data-testid="view-print-plan-regions" checked={typeof view.props.printPlanRegions === 'boolean' && !state.overrides.includes('printPlanRegions') ? view.props.printPlanRegions : state.resolved.printPlanRegions === true} onChange={(e) => set({ printPlanRegions: e.target.checked })} /><Reset field="printPlanRegions" /></dd>
             <dt title="Another level's plan drawn under this one on screen, faded, never picked but snapped to; it does not print">Reference level</dt>
             <dd>
               <select value={typeof view.props.underlay === 'string' ? view.props.underlay : ''} onChange={(e) => void execute('view.setUnderlay', { id: view.id, storeyId: e.target.value || null })}>
@@ -299,9 +307,9 @@ export function ViewSettingsDialog() {
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog" role="dialog" aria-label="View settings" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">View settings{view ? ` · ${view.name}` : ''}</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">View settings{view ? ` · ${view.name}` : ''}</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body">{view ? <ViewSettingsEditor view={view} /> : <p className="muted">…</p>}</div>
-        <footer className="dialog-foot">{error && <p className="error-text" role="alert">{error}</p>}<span className="grow" /><button type="button" className="btn primary" onClick={close}>Done</button></footer>
+        <DialogFooter mode="live" onClose={close} error={error} />
       </div>
     </div>
   );
@@ -321,10 +329,10 @@ export function ViewStylesDialog() {
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog wide" role="dialog" aria-label="View styles" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">View styles</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">View styles</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body">
           <table className="layer-table view-styles">
-            <thead><tr><th>Name</th><th title="The views of this discipline take this style unless they name another">Discipline</th><th title={LOD_HELP}>Level of development</th><th title="Partial structure display of the style's plans: which layers of walls, floors and roofs they draw">Structure in plans</th><th title="Partial structure display of the style's sections and elevations">Structure in sections</th><th title="Partial structure display of the style's 3D views and other views">Structure in 3D</th><th title="The partial structure display leaves out the rooms' finishes, the skirtings and the finish coverings with the finish layers; a project made before draws them until this is ticked">Finish elements</th><th title="One material goes on from element to element without a line">Join materials</th><th title="Plans draw what lies above their cut">Overhead</th><th title="Its views draw what is not of their discipline grey (an MEP plan's architecture); on by default for the MEP discipline">Other disciplines halftone</th><th title="Plans draw the 2D an IFC file gave its elements instead of their cut">IFC 2D symbols</th><th title="Plans, sections and elevations draw the openings' voids, crossed, with their marks">Opening voids</th><th title="Under each void's mark its width × height (a round one's diameter) and a wall opening's bottom level">Void sizes</th><th title="Plans hatch the rooms' floor finishes as their types say (a plan seen from below, their ceilings)">Floor finish hatches</th><th title="Plans hatch the top of the floors they see below their cut with the surface pattern of the floor's top layer material (Manage → Materials, Elevation), under the walls; a room's floor finish draws its own hatch over it">Floor surface hatches</th><th title="Plans cut the floor finish and floor surface hatches away under furniture and sanitary fixtures, and draw a type's plan fill there (Furniture types); a project made before this option draws them as before until it is ticked">Mask under furniture</th><th title="Elevations and sections hatch the faces they see with their materials' elevation hatch (Manage → Materials), where nothing nearer hides them">Surface hatches</th>{FINISH_FIELDS.map((f) => <th key={f.key} title={f.title}>{f.column}</th>)}<th title="How people, cars and plants draw in plans, elevations and sections: outlines (simple symbols and silhouettes), abstract (circles and boxes), detailed (every line of their symbols and bodies) or not at all; their bodies stay in 3D">Entourage in 2D</th><th title="The fill of the silhouettes elevations and sections draw for people, cars and plants">Silhouette fill</th><th title={VEGETATION_HELP}>Vegetation</th><th title={DIAGRAM_HELP}>Diagram</th><th title="Hatch lines closer together than this on paper are not drawn: the area shows as an outline with a plain fill. 0 draws every line.">Min. hatch spacing (mm)</th><th title="What cut elements draw from a small scale on: as their materials say, plain solid, an outline only, or the core layer alone">Small-scale cut</th><th title="What the style's sections and elevations draw beyond their cut: everything up to their depth, the near part with the rest in a grey background pen, or only the cut">Beyond the cut</th><th title="With Cut + near: how far from the cut elements draw in full before the background">Near depth</th><th title="The Visibility / Graphics set its views take when they have none of their own, as a view template">Graphics set</th><th title="How the materials draw in the style's views: a material graphics set (Manage → Material graphics sets), or the materials' own graphics">Material graphics</th><th /></tr></thead>
+            <thead><tr><th>Name</th><th title="The views of this discipline take this style unless they name another">Discipline</th><th title={LOD_HELP}>Level of development</th><th title="Partial structure display of the style's plans: which layers of walls, floors and roofs they draw">Structure in plans</th><th title="Partial structure display of the style's sections and elevations">Structure in sections</th><th title="Partial structure display of the style's 3D views and other views">Structure in 3D</th><th title="The partial structure display leaves out the rooms' finishes, the skirtings and the finish coverings with the finish layers; a project made before draws them until this is ticked">Finish elements</th><th title="One material goes on from element to element without a line">Join materials</th><th title="Plans draw what lies above their cut">Overhead</th><th title="Its views draw what is not of their discipline grey (an MEP plan's architecture); on by default for the MEP discipline">Other disciplines halftone</th><th title="Plans draw the 2D an IFC file gave its elements instead of their cut">IFC 2D symbols</th><th title="Plans, sections and elevations draw the openings' voids, crossed, with their marks">Opening voids</th><th title="Under each void's mark its width × height (a round one's diameter) and a wall opening's bottom level">Void sizes</th><th title="Plans hatch the rooms' floor finishes as their types say (a plan seen from below, their ceilings)">Floor finish hatches</th><th title="Plans hatch the top of the floors they see below their cut with the surface pattern of the floor's top layer material (Manage → Materials, Elevation), under the walls; a room's floor finish draws its own hatch over it">Floor surface hatches</th><th title="Plans cut the floor finish and floor surface hatches away under furniture and sanitary fixtures, and draw a type's plan fill there (Furniture types); a project made before this option draws them as before until it is ticked">Mask under furniture</th><th title={LINTELS_HELP}>Lintels in plan</th><th title="Elevations and sections hatch the faces they see with their materials' elevation hatch (Manage → Materials), where nothing nearer hides them">Surface hatches</th><th title="The style's plans print their regions' outlines (View → Plan region) on sheets, PDF and DXF; off, they show on the screen only">Print plan regions</th>{FINISH_FIELDS.map((f) => <th key={f.key} title={f.title}>{f.column}</th>)}<th title="How people, cars and plants draw in plans, elevations and sections: outlines (simple symbols and silhouettes), abstract (circles and boxes), detailed (every line of their symbols and bodies) or not at all; their bodies stay in 3D">Entourage in 2D</th><th title="The fill of the silhouettes elevations and sections draw for people, cars and plants">Silhouette fill</th><th title={VEGETATION_HELP}>Vegetation</th><th title={DIAGRAM_HELP}>Diagram</th><th title="Hatch lines closer together than this on paper are not drawn: the area shows as an outline with a plain fill. 0 draws every line.">Min. hatch spacing (mm)</th><th title="What cut elements draw from a small scale on: as their materials say, plain solid, an outline only, or the core layer alone">Small-scale cut</th><th title="What the style's sections and elevations draw beyond their cut: everything up to their depth, the near part with the rest in a grey background pen, or only the cut">Beyond the cut</th><th title="With Cut + near: how far from the cut elements draw in full before the background">Near depth</th><th title="The Visibility / Graphics set its views take when they have none of their own, as a view template">Graphics set</th><th title="How the materials draw in the style's views: a material graphics set (Manage → Material graphics sets), or the materials' own graphics">Material graphics</th><th /></tr></thead>
             <tbody>
               {styles.map((s) => (
                 <tr key={s.id}>
@@ -344,7 +352,9 @@ export function ViewStylesDialog() {
                   <td><input type="checkbox" checked={s.finishHatch !== false} onChange={(e) => update(s.id, { finishHatch: e.target.checked })} /></td>
                   <td><input type="checkbox" data-testid="style-floor-hatch" checked={s.floorHatch === true} onChange={(e) => update(s.id, { floorHatch: e.target.checked })} /></td>
                   <td><input type="checkbox" data-testid="style-furniture-mask" checked={s.furnitureMask === true} onChange={(e) => update(s.id, { furnitureMask: e.target.checked })} /></td>
+                  <td><select data-testid="style-lintels" value={s.lintels ?? 'off'} onChange={(e) => update(s.id, { lintels: e.target.value as LintelMode })}>{LINTEL_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></td>
                   <td><input type="checkbox" checked={s.surfaceHatch !== false} onChange={(e) => update(s.id, { surfaceHatch: e.target.checked })} /></td>
+                  <td><input type="checkbox" data-testid="style-print-plan-regions" checked={s.printPlanRegions === true} onChange={(e) => update(s.id, { printPlanRegions: e.target.checked })} /></td>
                   {FINISH_FIELDS.map((f) => <td key={f.key}><input type="checkbox" data-testid={`style-${f.key}`} checked={s[f.key] !== false} onChange={(e) => update(s.id, { [f.key]: e.target.checked })} /></td>)}
                   <td><select value={s.entourage ?? 'outline'} onChange={(e) => update(s.id, { entourage: e.target.value as EntourageMode })}>{ENTOURAGE_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></td>
                   <td><select value={s.entourageFill ?? ''} onChange={(e) => update(s.id, { entourageFill: e.target.value || null })}>{ENTOURAGE_FILLS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></td>
@@ -356,8 +366,8 @@ export function ViewStylesDialog() {
                   <td><select data-testid="style-graphics-set" value={s.graphicsSet ?? ''} onChange={(e) => update(s.id, { graphicsSet: e.target.value || null })}><option value="">none</option>{sets.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></td>
                   <td><select data-testid="style-material-graphics-set" value={s.materialGraphicsSet ?? ''} onChange={(e) => update(s.id, { materialGraphicsSet: e.target.value || null })}><option value="">none</option>{matSets.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></td>
                   <td className="row-tools">
-                    <button type="button" className="icon mini" title="Duplicate" onClick={() => void execute('viewStyle.create', { from: s.id })}><Copy size={12} /></button>
-                    <button type="button" className="icon mini" title="Delete: its views take their discipline's style" disabled={styles.length < 2}
+                    <button type="button" className="icon mini" title="Duplicate" aria-label="Duplicate" onClick={() => void execute('viewStyle.create', { from: s.id })}><Copy size={12} /></button>
+                    <button type="button" className="icon mini" title="Delete: its views take their discipline's style" aria-label="Delete: its views take their discipline's style" disabled={styles.length < 2}
                       onClick={async () => { if (await confirmAction('Delete the view style {name}? Its views take their discipline\'s style.', { name: s.name })) void execute('viewStyle.delete', { id: s.id }); }}><Trash2 size={12} /></button>
                   </td>
                 </tr>
@@ -372,7 +382,7 @@ export function ViewStylesDialog() {
           <p className="muted small">A layer's own category in its type (Wall types, Floor types) wins over its material's. Plans, and sections with elevations, each say whether they draw the walls' finishes and the floors'.</p>
           <p className="muted small">The partial structure display is said for plans, for sections and elevations, and for 3D views; a view sets its own in its settings or from its corner, beside its scale. The finish columns are its advanced detail, element kind by element kind.</p>
         </div>
-        <footer className="dialog-foot">{error && <p className="error-text" role="alert">{error}</p>}<span className="grow" /><button type="button" className="btn primary" onClick={close}>Done</button></footer>
+        <DialogFooter mode="live" onClose={close} error={error} />
       </div>
     </div>
   );

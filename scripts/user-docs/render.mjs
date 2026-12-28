@@ -27,7 +27,8 @@ import { Marked } from 'marked';
 import { LANGS, LANGUAGES } from './languages.mjs';
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const slugify = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/<[^>]+>/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+// Letters of any script stay (Greek, Lao…), so a heading in them has an id of its own; accents are stripped and Latin ids are as before.
+const slugify = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/<[^>]+>/g, '').replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-|-$/g, '');
 
 /** A WebP's size in pixels (lossy, lossless or extended), for the page to keep its place before the picture loads. */
 function webpSize(file) {
@@ -75,6 +76,15 @@ const WORDS = {
   pt: { video: 'Vídeo em inglês', play: 'Reproduzir', watch: 'Assistir no YouTube', command: 'Comando', keys: 'Teclas', guide: 'Guia do usuário do Lapin', brand: 'guia do usuário', eyebrow: 'Guia do usuário', search: 'Pesquisar no guia', theme: 'Claro ou escuro', open: 'Abrir o Lapin', pages: 'Páginas', onPage: 'Nesta página', prev: 'Anterior', next: 'Próxima', none: 'Nada encontrado. Experimente Pergunte-me no aplicativo.', language: 'Idioma',
     english: 'Esta página ainda não foi traduzida: ela é mostrada em inglês.',
     footer: (date, commit) => `Imagens tiradas do próprio Lapin em ${dmy(date, '/')}${commit ? ` (build ${commit})` : ''}. Falta algo ou há um erro? Pergunte no aplicativo: <b>Pergunte-me</b>, ou <b>?</b> → Relatar um problema.` },
+  lo: { video: 'ວິດີໂອພາສາອັງກິດ', play: 'ຫຼິ້ນ', watch: 'ເບິ່ງໃນ YouTube', command: 'ຄຳສັ່ງ', keys: 'ປຸ່ມ', guide: 'ຄູ່ມືຜູ້ໃຊ້ Lapin', brand: 'ຄູ່ມືຜູ້ໃຊ້', eyebrow: 'ຄູ່ມືຜູ້ໃຊ້', search: 'ຄົ້ນຫາໃນຄູ່ມື', theme: 'ແຈ້ງ ຫຼື ມືດ', open: 'ເປີດ Lapin', pages: 'ໜ້າ', onPage: 'ໃນໜ້ານີ້', prev: 'ກ່ອນໜ້າ', next: 'ຖັດໄປ', none: 'ບໍ່ພົບຜົນລັບ. ລອງໃຊ້ Ask Me ໃນແອັບ.', language: 'ພາສາ',
+    english: 'ໜ້ານີ້ຍັງບໍ່ທັນໄດ້ແປ: ສະແດງເປັນພາສາອັງກິດ.',
+    footer: (date, commit) => `ຮູບພາບຖ່າຍຈາກ Lapin ເອງໃນວັນທີ ${dmy(date, '/')}${commit ? ` (build ${commit})` : ''}. ມີຫຍັງຂາດ ຫຼື ຜິດພາດບໍ? ຖາມໃນແອັບ: <b>Ask Me</b>, ຫຼື <b>?</b> → ລາຍງານບັນຫາ.` },
+  sv: { video: 'Video på engelska', play: 'Spela', watch: 'Se på YouTube', command: 'Kommando', keys: 'Tangenter', guide: 'Användarguide för Lapin', brand: 'användarguide', eyebrow: 'Användarguide', search: 'Sök i guiden', theme: 'Ljust eller mörkt', open: 'Öppna Lapin', pages: 'Sidor', onPage: 'På den här sidan', prev: 'Föregående', next: 'Nästa', none: 'Inget hittades. Prova Fråga mig i appen.', language: 'Språk',
+    english: 'Den här sidan är inte översatt ännu: den visas på engelska.',
+    footer: (date, commit) => `Bilder tagna direkt från Lapin den ${date}${commit ? ` (build ${commit})` : ''}. Saknas något eller är något fel? Fråga i appen: <b>Fråga mig</b>, eller <b>?</b> → Rapportera ett problem.` },
+  el: { video: 'Βίντεο στα Αγγλικά', play: 'Αναπαραγωγή', watch: 'Δείτε στο YouTube', command: 'Εντολή', keys: 'Πλήκτρα', guide: 'Οδηγός χρήσης Lapin', brand: 'οδηγός χρήσης', eyebrow: 'Οδηγός χρήσης', search: 'Αναζήτηση στον οδηγό', theme: 'Φωτεινό ή σκούρο', open: 'Άνοιγμα Lapin', pages: 'Σελίδες', onPage: 'Σε αυτή τη σελίδα', prev: 'Προηγούμενη', next: 'Επόμενη', none: 'Δεν βρέθηκε τίποτα. Δοκιμάστε το Ask Me στην εφαρμογή.', language: 'Γλώσσα',
+    english: 'Αυτή η σελίδα δεν έχει μεταφραστεί ακόμα: εμφανίζεται στα Αγγλικά.',
+    footer: (date, commit) => `Εικόνες από το ίδιο το Lapin στις ${dmy(date, '/')}${commit ? ` (build ${commit})` : ''}. Λείπει κάτι ή υπάρχει σφάλμα; Ρωτήστε στην εφαρμογή: <b>Ask Me</b>, ή <b>?</b> → Αναφορά προβλήματος.` },
 };
 for (const l of LANGS) if (!WORDS[l]) throw new Error(`render.mjs: the guide's words in ${l} are missing (WORDS)`);
 
@@ -94,6 +104,36 @@ function shortcutsTable(rows, W) {
   const body = cats.map((c) => `<tr><th colspan="2">${esc(c)}</th></tr>` + rows.filter((r) => r.category === c)
     .map((r) => `<tr><td>${esc(r.command)}</td><td>${r.keys.map((k) => `<kbd>${esc(k)}</kbd>`).join(' ')}</td></tr>`).join('')).join('');
   return `<table class="shortcuts"><thead><tr><th>${W.command}</th><th>${W.keys}</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
+/**
+ * <!-- commands -->: the typed vocabulary (ui/src/viewport/cad/vocabulary.json, the table the command line, HELP and the command
+ * catalogue read too), one row a command: AutoCAD's words, Rhino's words, where it runs. Its headings and places in two languages;
+ * the others read the English page (and so its English table).
+ */
+const COMMAND_HEADS = {
+  en: { rhino: 'Rhino words', autocad: 'AutoCAD words', where: 'Where it runs' },
+  ro: { rhino: 'Cuvinte Rhino', autocad: 'Cuvinte AutoCAD', where: 'Unde merge' },
+};
+const COMMAND_PLACES_RO = {
+  "every view's drafts, a face sketch in 3D, a part's sketch, the sketch boards": 'desenele oricărei vederi, o schiță pe o față în 3D, schița unei piese, planșele de schiță',
+  "every view's drafts, a face sketch in 3D, a part's sketch, the sketch boards (a Draft dimension on drafted points)": 'desenele oricărei vederi, o schiță pe o față în 3D, schița unei piese, planșele de schiță (o cotă din Desen pe puncte desenate)',
+  "every view's drafts, a face sketch in 3D, a part's sketch, the sketch boards; a dimension string on elements spaces them once": 'desenele oricărei vederi, o schiță pe o față în 3D, schița unei piese, planșele de schiță; un lanț de cote pe elemente le distanțează o dată',
+  "every view, the 3D view, a part's board": 'orice vedere, vederea 3D, planșa unei piese',
+  '2D views and 3D': 'vederile 2D și 3D',
+  '2D drafts and 3D solids': 'desene 2D și solide 3D',
+  "the 3D view, a part's board": 'vederea 3D, planșa unei piese',
+  "the 3D view, a part's edit mode": 'vederea 3D, modul de editare al unei piese',
+  '2D regions on a view; 3D solids': 'regiuni 2D într-o vedere; solide 3D',
+};
+function commandsTable(root, W, lang) {
+  const file = join(root, 'ui/src/viewport/cad/vocabulary.json');
+  const words = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).words : [];
+  const H = COMMAND_HEADS[lang] ?? COMMAND_HEADS.en;
+  const place = (w) => (lang === 'ro' ? COMMAND_PLACES_RO[w] ?? w : w);
+  const code = (xs) => (xs.length ? xs.map((x) => `<kbd>${esc(x)}</kbd>`).join(' ') : '—');
+  const body = words.map((e) => `<tr><td>${esc(e.label)}</td><td>${code(e.autocad)}</td><td>${code(e.rhino)}</td><td>${esc(place(e.where))}</td></tr>`).join('');
+  return `<table class="shortcuts"><thead><tr><th>${W.command}</th><th>${H.autocad}</th><th>${H.rhino}</th><th>${H.where}</th></tr></thead><tbody>${body}</tbody></table>`;
 }
 
 /** The video tutorials, as docs/user/videos/videos.json lists them. */
@@ -208,6 +248,7 @@ export function render(root, out, lang = 'en', docs = join(root, 'docs/user')) {
       if (!existsSync(file)) { if (!page.english) missing.push(`${page.file}: shortcuts.json`); }
       else article = article.replace('<!-- shortcuts -->', shortcutsTable(JSON.parse(readFileSync(file, 'utf8')), Ws));
     }
+    if (article.includes('<!-- commands -->')) article = article.replace('<!-- commands -->', commandsTable(root, Ws, lang));
     if (page.english) article = `<aside class="note untranslated" lang="${lang}"><p>${esc(W.english)}</p></aside>\n${article}`;
     const videoText = page.body.includes('<!-- videos -->') ? videos.map((v) => `${inLang(v.title, said)} ${inLang(v.summary, said)}`).join(' ') : '';
     const plain = (page.body.replace(/<!--[\s\S]*?-->/g, ' ') + ' ' + videoText).replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/[#*_`>|[\]()-]/g, ' ').replace(/\s+/g, ' ');

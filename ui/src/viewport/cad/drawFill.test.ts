@@ -4,7 +4,7 @@ import { drawFillArgs, fillKind, withFillKind, withFillUnits } from './drawFill'
 describe('the fill chosen before drawing (in-app report #226, decision 1124)', () => {
   it('goes with the shapes of PLINE, RECTANGLE, CIRCLE, ELLIPSE and SPLINE, never with LINE or ARC', () => {
     const fill = { pattern: 'lines45', scale: 2, angle: 30, background: '#ffeecc' };
-    for (const c of ['PLINE', 'RECTANGLE', 'CIRCLE', 'ELLIPSE', 'SPLINE']) expect(drawFillArgs(c, fill)).toEqual({ pattern: 'LINES45', scale: 2, angle: 30, background: '#ffeecc' });
+    for (const c of ['PLINE', 'RECTANGLE', 'CIRCLE', 'ELLIPSE', 'POLYGON', 'SPLINE']) expect(drawFillArgs(c, fill)).toEqual({ pattern: 'LINES45', scale: 2, angle: 30, background: '#ffeecc' });
     expect(drawFillArgs('LINE', fill)).toBeNull();
     expect(drawFillArgs('ARC', fill)).toBeNull();
     expect(drawFillArgs(null, fill)).toBeNull();
@@ -20,6 +20,12 @@ describe('the fill chosen before drawing (in-app report #226, decision 1124)', (
     expect(drawFillArgs('CIRCLE', { pattern: 'SOLID', background: '#336699', fillOpacity: 40 })).toEqual({ pattern: 'SOLID', background: '#336699', fillOpacity: 40 });
     expect(drawFillArgs('CIRCLE', { pattern: 'SOLID', fillOpacity: 100 })).toEqual({ pattern: 'SOLID' });
     expect(drawFillArgs('CIRCLE', { pattern: 'SOLID', fillOpacity: null })).toEqual({ pattern: 'SOLID' });
+  });
+
+  it('carries a wipeout and its own frame (in-app report #310)', () => {
+    expect(drawFillArgs('PLINE', { pattern: 'SOLID', wipeout: true })).toEqual({ pattern: 'SOLID', wipeout: true });
+    expect(drawFillArgs('RECTANGLE', { pattern: 'SOLID', wipeout: true, frame: 'on' })).toEqual({ pattern: 'SOLID', wipeout: true, frame: 'on' });
+    expect(drawFillArgs('LINE', { pattern: 'SOLID', wipeout: true })).toBeNull();
   });
 
   it('switches between none, solid and hatch, a hatch keeping its pattern and a solid its colour', () => {

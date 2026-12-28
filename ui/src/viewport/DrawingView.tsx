@@ -11,7 +11,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLeanCallback } from '../app/leanCallback';
-import { FileText, Maximize, RotateCw } from 'lucide-react';
+import { FileText, RotateCw } from 'lucide-react';
 import { select, setTool, useUi } from '../app/store';
 import { useViewTheme } from '../app/viewTheme';
 import { usePaneActive, usePaneField } from '../app/pane';
@@ -25,9 +25,12 @@ import { chainBackAction, setChainBackAvailable, trailPush, trailUndone, useChai
 import { completeTool } from './tools';
 import { DrawingLayer } from './DrawingLayer';
 import { drawsOnDark, useDrawing } from './drawing';
+import { underlayViewIdOf } from './storeyPlan';
+import { referenceViews, storeysByHeight } from './traceReference';
 import { doubleClickEdit } from './doubleClickEdit';
 import { pickDrawing, pickDrawingAll } from './drawingPick';
 import { openContextMenu } from '../shell/ContextMenu';
+import { openContextOrQuad } from '../shell/quad';
 import { useHighlight } from '../app/highlight';
 import { createSimilarItems, groupItems } from '../shell/selectionMenu';
 import { shapeOpItems } from '../modules/drafting/shapeBooleans';
@@ -37,23 +40,27 @@ import { dimensionItems } from '../modules/drafting/dimensionMenu';
 import { symbolMenuItems } from '../modules/core/symbols/symbolTools';
 import { membersOf, pickTarget, shownSelection } from '../platform/groups';
 import { pickByMods, pickRegion, wholeOf } from '../platform/assemblies';
+import { takesPick, useSelectFilter } from '../app/selectFilter';
 import { modsOf, pansIn2d, regionMode, regionSelection, wheelFactor } from '../app/navStyle';
-import { currentNavStyle } from '../app/navStyleStore';
+import { clickAddsNow, currentNavStyle, dragMovesNow } from '../app/navStyleStore';
 import { clearShown, hiddenInDrawing, publishShown } from './cad/shown';
 import { drawOrderItems, isDrafted } from './drawOrder';
 import { CadOverlay } from './cad/canvas';
 import { Crosshair } from './Crosshair';
-import { setDatum, useDatum } from './datum';
+import { fromBase, setDatum, useDatum } from './datum';
 import { DatumMark } from './DatumMark';
-import { useCadCanvas, type Aimed } from './cad/aim';
+import { snapShapes, useCadCanvas, type Aimed } from './cad/aim';
 import { CommandLine } from './cad/CommandLine';
-import { doubleClickStep, feedPoint, finishStep, frameArg, useCad } from './cad/session';
+import { clickPoint, doubleClickStep, feedPoint, finishStep, frameArg, useCad } from './cad/session';
 import { toolMenuItems } from './cad/toolMenu';
 import { overridePress, spendOverride } from './cad/snapOverride';
+import { canvasCursorClass, selectingGesture } from './toolCursor';
+import { takeCompound } from './cad/snapCompound';
 import type { Shape } from './cad/shapes';
 import { carryBegin, carryBy, carryEnd, carrying, useTrace } from './moveTrace';
-import { clearLiveRise, inModel, setLiveRise, viewFrameAt } from './viewFrame';
+import { clearLiveRise, inModel, setLiveRise, toolFrameAt, viewFrameAt } from './viewFrame';
 import { markIds, markOwner, markSelected } from './planPick';
+import { isLinkedKey, useLinkedPicks, withLinked } from './linkedPicks';
 import { inScope } from '../platform/scope';
 import { dismissHeldMeasure, useMeasureHeld } from '../modules/core/measure';
 import { MeasureMarks } from '../modules/core/MeasureMarks';
@@ -61,7 +68,7 @@ import { cycledId, cycleOpen, clearCycle, setCycleSource, usePickCycle, withFirs
 import { markPaths } from './markPaths';
 import { holdRefresh } from './tabHold';
 import { autoholdOn, clickEnds, onAutoholdCancel, releaseEnds } from '../app/autohold';
-import { boxOutcome, dragTo, regionTestOf, SelectRegion, useLassoKey, type SelectDrag } from './selectDrag';
+import { boxOutcome, dragTo, regionBox, regionTestOf, SelectRegion, useLassoKey, type SelectDrag } from './selectDrag';
 import { MarqueeShape } from './MarqueeOverlay';
 import type { RegionTest } from './selectBox';
 import { useGripEditor } from './GripLayer';
@@ -70,12 +77,17 @@ import { LiveBar, LiveBox } from './LiveBox';
 import { InPlaceText } from './inPlaceText/InPlaceText';
 import { liveBegin, liveCommit, liveCursor, liveEnd, livePoint, liveTaken, useLive } from './liveInput';
 import { actualScale, boundsOf, framing, middleDouble, popHistory, pushHistory, recall, remember, useZoomHost, wheelGesture, wheelZoom, type View2, type ZoomHost } from './zoom';
+import { useFlatNavigator } from './useViewNavigator';
 import { ScaleChip, ScalePicker, StructurePicker } from './ScaleChip';
 import { KeyPlan } from './KeyPlan';
+import { ViewZoom } from './ViewZoom';
 import { elementViewTurn, turnableElementView, turnItems } from './elementViewTurn';
+import { movePartDim, partDimAt, partDimItems } from './partDimDrag';
+import type { MarkDto } from '../platform/module';
 import { isPaperView, openSheetOf, sheetOfPaper } from './paperView';
-import { insetUnder as insetUnderMarks, PLACES_INSETS } from './insetMap';
+import { insetFrameOf, insetUnder as insetUnderMarks, PLACES_INSETS } from './insetMap';
 import { tagTargets, trackTagHover, useTagHover, viewHasTags } from './tagTarget';
+import { Docked } from '../shell/OverlayDock';
 
 type View = View2;
 /**
@@ -98,6 +110,12 @@ export function DrawingView() {
   // The dark theme: the drawing on the theme's background, its black pens in the theme's ink, as a plan (report #90).
   const onDark = drawsOnDark(useViewTheme());
   const drawing = useDrawing(id);
+  // A reference's backdrop while it is edited (forum topic 270): the level's plan as shown, or the plan view it names, faded behind.
+  const nodesAll = nodes;
+  const backId = node?.props.kind === 'drafting' && typeof node.props.underlay === 'string' && nodesAll.get(node.props.underlay)
+    ? (nodesAll.get(node.props.underlay)!.type === 'LapinView' ? node.props.underlay : underlayViewIdOf(nodesAll, node.props.underlay)) : null;
+  const backdrop = useDrawing(backId);
+  const backdropShapes = useMemo(() => (backdrop ? snapShapes(backdrop).shapes : undefined), [backdrop]);
   // What this section or elevation hides (its clicks take only its drawing's marks), for Properties' note on an element selected from a list (decision 498).
   const render = useSession((s) => s.render);
   const paneKey = useRef(`drawing:${Math.random().toString(36).slice(2)}`).current;
@@ -122,7 +140,10 @@ export function DrawingView() {
   /** What a click would select under the cursor now (lit; null while a tool or a step takes the point). */
   const [hoverId, setHoverId] = useState<string | null>(null);
   /** A press; `carry`: the selection it was pressed on (a drag moves it, or copies it with Ctrl/⌘/Alt), from `base` (the press, snapped). */
-  const drag = useRef<{ x: number; y: number; view: View; moved: boolean; carry?: string[]; copy?: boolean; base?: Vec2; pan?: boolean } | null>(null);
+  const drag = useRef<{ x: number; y: number; view: View; moved: boolean; carry?: string[]; copy?: boolean; base?: Vec2; pan?: boolean; /** Pressed on an element that is not selected, to be moved: selected when the drag starts (reports #275, #313). */ pre?: string; /** Pressed on one of an element view's part dimensions (decision 582): dragged off its place. */ partDim?: { key: string; mark: MarkDto; base: Vec2 } } | null>(null);
+  /** A part dimension being dragged: its mark and how far it has gone; or the one under the cursor, lit. */
+  const [partGhost, setPartGhost] = useState<{ mark: MarkDto; by: Vec2 } | null>(null);
+  const [partHover, setPartHover] = useState<MarkDto | null>(null);
   /** A selection box or lasso being dragged (screen px); Space turns the box into a lasso. */
   const [box, setBox] = useState<SelectDrag | null>(null);
   useLassoKey(!!box, setBox);
@@ -167,12 +188,23 @@ export function DrawingView() {
     if (!b || !size.w) return;
     go(framing(b, size, 0.85, 2, maxScale));
   }, [drawing?.bounds, size, go, maxScale]);
+  /** The model framed (a section's cut and what lies near it), a level far from it left out; ZE frames everything. */
+  const fitModel = useLeanCallback(() => {
+    const b = drawing?.fit ?? drawing?.bounds;
+    if (!b || !size.w) return;
+    go(framing(b, size, 0.85, 2, maxScale));
+  }, [drawing?.fit, drawing?.bounds, size, go, maxScale]);
   useEffect(() => { setView(recall<View>(id ?? 'drawing:none') ?? null); }, [id]);
-  useEffect(() => { if (!view && drawing?.bounds) fit(); }, [drawing, view, fit]);
+  useEffect(() => { if (!view && drawing?.bounds) fitModel(); }, [drawing, view, fitModel]);
 
   const v = view ?? { cx: 0, cy: 0, scale: 40 };
+  // The elements of links held apart: their pick marks asked near the cursor and for the selection and the tags' targets (decision 4490).
+  const linked = useLinkedPicks(id, drawing, nodes, v.scale, useMemo(() => [...selected, ...targetList], [selected, targetList]));
+  /** The drawing's marks with the linked ones near the cursor: what the plain selection and the tag tool pick from (decision 4491). */
+  const linkedMarks = useMemo(() => withLinked(drawing?.marks, linked.marks), [drawing, linked.marks]);
   const host: ZoomHost = {
     fitAll: fit,
+    fitModel,
     fitSelection: () => {
       const pts: Vec2[] = [];
       for (const m of drawing?.marks ?? []) if (markSelected(m.id, shown)) for (let k = 0; k + 1 < m.segments.length; k += 2) pts.push({ x: m.segments[k], y: m.segments[k + 1] });
@@ -184,9 +216,17 @@ export function DrawingView() {
     zoomWindow: (a, b) => go(framing([Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)], size, 0.95, 2, maxScale)),
     actual: () => go({ ...v, scale: clampScale(actualScale(drawing?.scale ?? 100)) }),
     zoomBy: (f) => go({ ...v, scale: clampScale(v.scale * f) }),
+    visible: () => (size.w > 0 && size.h > 0 ? { view: v, w: size.w, h: size.h } : null),
+    setView: (nv) => go({ ...nv, scale: clampScale(nv.scale) }),
     previous: () => { const p = popHistory<View>(key); if (!p) return false; setView(p); return true; },
   };
   useZoomHost(active, host);
+  // A navigation provider's device (useViewNavigator.ts, SDK 1.6) pans and zooms the drawing, not as steps of the zoom history.
+  useFlatNavigator(active, ref, {
+    get: () => (view && size.w > 0 && size.h > 0 ? { cx: view.cx, cy: view.cy, scale: view.scale, w: size.w, h: size.h } : null),
+    set: (nv) => { const scale = clampScale(nv.scale); setView({ cx: nv.cx, cy: nv.cy, scale }); return { cx: nv.cx, cy: nv.cy, scale }; },
+    bounds: () => drawing?.bounds ?? null,
+  });
   const middleTwice = useRef(middleDouble());
   const wheelBurst = useRef(0);
   const wheelMode = useRef(wheelGesture());
@@ -198,26 +238,48 @@ export function DrawingView() {
   const cycleKey = useRef(`drawing-cycle:${Math.random().toString(36).slice(2)}`).current;
   const rawHover = useRef<Vec2 | null>(null);
   const cycleSource = useRef<CycleSource | null>(null);
-  const pickAny = useLeanCallback((p: Vec2): string | null => {
+  /** `withLinks`: a linked element too (the plain selection's and the tag tool's: decision 4491, never another tool's). */
+  const pickAny = useLeanCallback((p: Vec2, withLinks = false): string | null => {
     const lit = cycledId(usePickCycle.getState().cycle, cycleKey, p, 3 / v.scale);
+    // The plain selection (no tool, no command) takes only what the selection filter lets it (the Select menu, forum topic 643).
+    const plain = !tool?.gesture && !useCad.getState().step, f = useSelectFilter.getState();
+    const links = withLinks && (!plain || f.linked);
+    const takes = (id: string) => !plain || takesPick(id, nodes, f);
     // In an edit scope (a wall's profile sketched, a group edited) only its own are picked; the rest stays to snap to (forum topic 392).
-    return lit && markOwner(lit, nodes) && inScope(lit, nodes) ? lit : pickDrawing(p, 6 / v.scale, drawing?.marks, nodes, (n) => inScope(n.id, nodes));
-  }, [drawing, nodes, v.scale, cycleKey]);
+    if (lit && markOwner(lit, nodes) && inScope(lit, nodes) && (links || !isLinkedKey(lit, nodes)) && takes(lit)) return lit;
+    const marks = links ? linkedMarks : drawing?.marks;
+    return pickDrawing(p, 6 / v.scale, plain ? marks?.filter((m) => takesPick(m.id, nodes, f)) : marks, nodes, (n) => inScope(n.id, nodes));
+  }, [drawing, linkedMarks, nodes, v.scale, cycleKey, tool]);
+  /** Whether what the cursor is over now may be a linked element: nothing runs, or the step running takes them (the tag tool's). */
+  const linksNow = () => { const step = useCad.getState().step; return !tool?.gesture && (!step || !!step.linked); };
 
   /** The annotations and drafted shapes a box takes, added to the selection with shift (or while a command asks for a selection). */
   const selectBox = (b: SelectDrag, e: React.PointerEvent): 'click' | 'done' => {
-    const ids = pickRegion(markIds(regionTestOf(b, toWorld), nodes, drawing?.marks).filter((x) => inScope(x, nodes)));
+    const takes = regionTestOf(b, toWorld);
+    const ids = pickRegion(markIds(takes, nodes, drawing?.marks).filter((x) => inScope(x, nodes)));
     const outcome = boxOutcome(b, ids.length);
     if (outcome === 'click') return 'click';
+    const step = useCad.getState().step;
+    const mode = step ? 'add' : regionMode(currentNavStyle(), modsOf(e));
+    // The plain selection's box takes linked elements too, asked of the engine for the box (decision 4490): added when they come.
+    if (linked.held && !step && !tool?.gesture) {
+      const [lo, hi] = regionBox(b, toWorld);
+      void linked.inBox(lo, hi).then((marks) => {
+        const more = pickRegion(markIds(takes, nodes, marks)).filter((x) => isLinkedKey(x, nodes) && inScope(x, nodes));
+        if (!more.length) return;
+        const next = regionSelection(useUi.getState().selected, more, mode === 'replace' && outcome !== 'keep' ? 'add' : mode);
+        useUi.setState({ selected: next, selection: next[next.length - 1] ?? null });
+      });
+    }
     if (outcome === 'keep') return 'done';
-    const next = regionSelection(useUi.getState().selected, ids, useCad.getState().step ? 'add' : regionMode(currentNavStyle(), modsOf(e)));
+    const next = regionSelection(useUi.getState().selected, ids, mode);
     useUi.setState({ selected: next, selection: next[next.length - 1] ?? null });
     return 'done';
   };
 
   /** Everything selectable a region takes in this view (a window or crossing polygon, a marquee). */
   const viewInRegion = (takes: RegionTest) => markIds(takes, nodes, drawing?.marks).filter((x) => inScope(x, nodes));
-  const { aim, acquire } = useCadCanvas({ viewId: id, drawing, scale: v.scale, pickAny, inRegion: viewInRegion });
+  const { aim, acquire } = useCadCanvas({ viewId: id, drawing, extra: backdropShapes, scale: v.scale, pickAny: (p, o) => pickAny(p, !!o?.linked), inRegion: viewInRegion });
 
   /** The inset view the points all fall in, with its mapping into its source (host → source: centre + (p − at) / factor); null when none. */
   const insetUnder = useLeanCallback((points: Vec2[]) => insetUnderMarks(drawing?.marks, points), [drawing]);
@@ -239,8 +301,19 @@ export function DrawingView() {
     pieceRun.current = undefined;
     // Drawn on an inset view: it goes on the source view, in its own coordinates, and shows here through the inset.
     const inset = insetUnder(points);
-    if (inset && !PLACES_INSETS.has(tool.id)) await completeTool(tool, { points: points.map(inset.map), entity, typed }, inset.source);
-    else await completeTool(tool, { points, entity, typed });
+    if (inset && !PLACES_INSETS.has(tool.id)) {
+      const source = points.map(inset.map);
+      const sourceFrame = insetFrameOf(inset, source[source.length - 1] ?? null);
+      const frame = sourceFrame ? { ...sourceFrame, ...(sourceFrame.clip ? { clip: sourceFrame.clip } : {}) } : undefined;
+      await completeTool(tool, { points: source, entity, typed, ...(frame ? { frame } : {}) }, inset.source, inset.kind === 'plan' ? inset.storeyId : undefined);
+    } else {
+      const at = points[points.length - 1] ?? null;
+      const sourceFrame = toolFrameAt(drawing, at);
+      const viewFrame = sourceFrame
+        ? { ...sourceFrame, ...(drawing?.depth != null ? { depth: drawing.depth } : {}), ...(drawing?.clip ? { clip: sourceFrame.clip ?? drawing.clip } : {}) }
+        : drawing?.frame ? { ...drawing.frame, ...(drawing.depth != null ? { depth: drawing.depth } : {}) } : undefined;
+      await completeTool(tool, { points, entity, typed, ...(viewFrame ? { frame: viewFrame } : {}) });
+    }
     if (piece) trail.current = trailPush(trail.current, { ...piece, prev: null, seq: editSequence() });
     if (tool.gesture?.kind === 'twoPoints' && tool.gesture.repeat) setPts([points[points.length - 1]]);
     else setPts([]);
@@ -431,7 +504,14 @@ export function DrawingView() {
   cycleSource.current = {
     key: cycleKey,
     at: () => rawHover.current,
-    ids: (p) => (!cycleOpen(tool?.gesture?.kind, cadStep?.want, !!(drag.current || editor.dragging), []) ? [] : withFirst(pickDrawing(p, 6 / v.scale, drawing?.marks, nodes, (n) => inScope(n.id, nodes)), pickDrawingAll(p, 6 / v.scale, drawing?.marks, nodes).filter((x) => inScope(x, nodes)))),
+    ids: (p) => {
+      if (!cycleOpen(tool?.gesture?.kind, cadStep?.want, !!(drag.current || editor.dragging), [])) return [];
+      const plain = !tool?.gesture && !useCad.getState().step, f = useSelectFilter.getState();
+      const all = linksNow() && (!plain || f.linked) ? linkedMarks : drawing?.marks;
+      // The plain selection's candidates are what the selection filter lets it take (forum topic 643).
+      const marks = plain ? all?.filter((m) => takesPick(m.id, nodes, f)) : all;
+      return withFirst(pickDrawing(p, 6 / v.scale, marks, nodes, (n) => inScope(n.id, nodes)), pickDrawingAll(p, 6 / v.scale, marks, nodes).filter((x) => inScope(x, nodes)));
+    },
     tol: () => 3 / v.scale,
     // Tab held, then let go (tabHold.ts): what is lit is taken as the click does.
     take: () => {
@@ -439,13 +519,13 @@ export function DrawingView() {
       if (!raw) return;
       const step = useCad.getState().step;
       if (step) { void feedPoint(raw); return; }
-      pickByMods(pickAny(raw), { shift: false, ctrl: false, alt: false }, currentNavStyle());
+      pickByMods(pickAny(raw, true), { shift: false, ctrl: false, alt: false }, currentNavStyle(), clickAddsNow());
     },
   };
   const cycle = usePickCycle((c) => c.cycle);
   useEffect(() => {
     if (!cycle || cycle.key !== cycleKey) return;
-    const lit = pickAny(cycle.at);
+    const lit = pickAny(cycle.at, linksNow());
     const target = lit ? pickTarget(lit) ?? lit : null;
     setHoverId((cur) => (cur === target ? cur : target));
   }, [cycle, cycleKey, pickAny]);
@@ -476,32 +556,42 @@ export function DrawingView() {
 
   return (
     <div className="view-pane">
-      <div className="view-toolbar">
-        {paperSheet ? (
-          <>
-            {/* A sheet's paper (decision 620): what is drawn here prints on the sheet; its views are arranged on the sheet itself. */}
-            <span className="view-title">{String(paperSheet.props.number ?? '')} · {paperSheet.name} · <span className="muted">drawing on the sheet</span></span>
-            <button type="button" className="icon" data-testid="paper-back" title="Back to the sheet: place, move and crop its views there"
-              onClick={() => { const to = openSheetOf(id!); if (to) useUi.setState(to); }}><FileText size={14} /><span className="small">Sheet</span></button>
-          </>
-        ) : null}
-{(drawing?.lineworkOrphans?.length ?? 0) > 0 && id && (
-          <button type="button" className="chip warn" title="The edges they were on are gone: remove them" onClick={() => void execute('view.lineworkReset', { id: id, orphans: true })}>
-            {drawing!.lineworkOrphans!.length} line edit(s) lost their edge · clean
-          </button>
-        )}
-        {!paperSheet && node?.props.kind !== 'paper' && <ScalePicker viewId={id} scale={drawing?.scale ?? Number(node?.props.scale ?? 100)} />}
-        {!paperSheet && node?.props.kind !== 'plane' && node?.props.kind !== 'paper' && <StructurePicker viewId={id} kind={typeof node?.props.kind === 'string' ? node.props.kind : null} />}
-        <ScaleChip pxPerMetre={v.scale} scale={drawing?.scale ?? 100} onActual={host.actual} />
-        {id && turnableElementView(node) && (
-          <button type="button" className={`icon${Math.abs(elementViewTurn(node)) > 1e-9 ? ' on' : ''}`} data-testid="element-view-turn"
-            title="Turn view: turn this shop drawing view on screen and on its sheet"
-            onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); openContextMenu(r.left, r.bottom + 4, turnItems(id, node)); }}><RotateCw size={14} /></button>
-        )}
-        <button type="button" className="icon" title="Fit (ZE)" onClick={fit}><Maximize size={14} /></button>
-      </div>
+      <Docked at="tb" order={1}>
+        <div className="view-toolbar">
+          {paperSheet ? (
+            <>
+              {/* A sheet's paper (decision 620): what is drawn here prints on the sheet; its views are arranged on the sheet itself. */}
+              <span className="view-title">{String(paperSheet.props.number ?? '')} · {paperSheet.name} · <span className="muted">drawing on the sheet</span></span>
+              <button type="button" className="icon" data-testid="paper-back" title="Back to the sheet: place, move and crop its views there"
+                onClick={() => { const to = openSheetOf(id!); if (to) useUi.setState(to); }}><FileText size={14} /><span className="small">Sheet</span></button>
+            </>
+          ) : null}
+  {(drawing?.lineworkOrphans?.length ?? 0) > 0 && id && (
+            <button type="button" className="chip warn" title="The edges they were on are gone: remove them" onClick={() => void execute('view.lineworkReset', { id: id, orphans: true })}>
+              {drawing!.lineworkOrphans!.length} line edit(s) lost their edge · clean
+            </button>
+          )}
+          {/* A reference's backdrop: a level's plan or another plan view, faded behind, snapped to (forum topic 270). */}
+          {id && node?.props.reference === true && <select className={`chip underlay-pick${backId ? ' on' : ''}`} data-testid="reference-backdrop" aria-label="Backdrop" title="Backdrop: a level's plan or a plan view behind the reference, faded, to place it against"
+            value={typeof node.props.underlay === 'string' ? node.props.underlay : ''}
+            onChange={(e) => { const x = e.target.value || null; void execute('view.setUnderlay', x && nodesAll.get(x)?.type === 'LapinView' ? { id, viewId: x } : { id, storeyId: x }); }}>
+            <option value="">No backdrop</option>
+            {storeysByHeight(nodesAll).map((n) => <option key={n.id} value={n.id} data-no-i18n>{n.name}</option>)}
+            {referenceViews(nodesAll, id).filter((n) => n.props.kind !== 'drafting').map((n) => <option key={n.id} value={n.id} data-no-i18n>{n.name}</option>)}
+          </select>}
+          {!paperSheet && node?.props.kind !== 'paper' && <ScalePicker viewId={id} scale={drawing?.scale ?? Number(node?.props.scale ?? 100)} />}
+          {!paperSheet && node?.props.kind !== 'plane' && node?.props.kind !== 'paper' && <StructurePicker viewId={id} kind={typeof node?.props.kind === 'string' ? node.props.kind : null} />}
+          <ScaleChip pxPerMetre={v.scale} scale={drawing?.scale ?? 100} onActual={host.actual} />
+          {id && turnableElementView(node) && (
+            <button type="button" className={`icon${Math.abs(elementViewTurn(node)) > 1e-9 ? ' on' : ''}`} data-testid="element-view-turn"
+              title="Turn view: turn this shop drawing view on screen and on its sheet" aria-label="Turn view: turn this shop drawing view on screen and on its sheet"
+              onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); openContextMenu(r.left, r.bottom + 4, turnItems(id, node)); }}><RotateCw size={14} /></button>
+          )}
+        </div>
+      </Docked>
+      <ViewZoom paper />
       {!paperSheet && node?.props.kind !== 'paper' && <KeyPlan mode="drawing" viewId={id} />}
-      <svg ref={ref} className={`plan-svg drawing-svg${tool?.gesture || cadStep?.want === 'point' ? ' plan-tool' : tool || cadStep ? ' plan-pick' : hoverId ? ' plan-pick' : ''}`} data-testid="drawing"
+      <svg ref={ref} className={`plan-svg drawing-svg${canvasCursorClass({ gesture: tool?.gesture, placed: pts.length, hasTool: !!tool, stepWant: cadStep?.want, hasStep: !!cadStep, hovering: !!hoverId })}`} data-testid="drawing"
         onWheel={(e) => {
           // A wheel, a pinch or two fingers up and down zoom; two fingers sideways or Shift pan; one or the other for a whole run.
           const mode = wheelMode.current(e);
@@ -527,16 +617,28 @@ export function DrawingView() {
           }
           if (middleTwice.current(e)) { fit(); return; }
           if (editor.onPointerDown(e)) return;
+          // Pressed on a part's dimension string on its element view (a shop drawing's): a drag moves it off its place.
+          if (e.button === 0 && id && !tool?.gesture && !useCad.getState().step && turnableElementView(node)) {
+            const { raw } = at(e);
+            const pd = partDimAt(id, raw, 6 / v.scale, drawing?.marks);
+            if (pd) {
+              drag.current = { x: e.clientX, y: e.clientY, view: v, moved: false, partDim: { ...pd, base: raw } };
+              (e.target as Element).setPointerCapture?.(e.pointerId);
+              return;
+            }
+          }
           // Pressed on what is selected, with no tool or command running: a drag carries the selection.
           let carry: string[] | undefined;
           let base: Vec2 | undefined;
+          let pre: string | undefined;
           if (e.button === 0 && !tool?.gesture && !useCad.getState().step) {
             const { raw, aimed } = at(e);
             const hit = pickAny(raw);
             const sel = useUi.getState().selected;
             if (hit && (sel.includes(hit) || sel.includes(pickTarget(hit) ?? hit) || markSelected(hit, sel))) { carry = sel; base = aimed.point; }
+            else if (hit && !tool && dragMovesNow(modsOf(e))) { pre = pickTarget(hit) ?? hit; carry = [pre]; base = aimed.point; }
           }
-          drag.current = { x: e.clientX, y: e.clientY, view: v, moved: false, carry, copy: e.altKey || e.ctrlKey || e.metaKey, base, pan: e.button === 0 || pansIn2d(currentNavStyle(), e.button, modsOf(e)) };
+          drag.current = { x: e.clientX, y: e.clientY, view: v, moved: false, carry, pre, copy: e.altKey || e.ctrlKey || e.metaKey, base, pan: e.button === 0 || pansIn2d(currentNavStyle(), e.button, modsOf(e)) };
           (e.target as Element).setPointerCapture?.(e.pointerId);
         }}
         onPointerMove={(e) => {
@@ -544,9 +646,19 @@ export function DrawingView() {
           const d = drag.current;
           if (d) {
             if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) d.moved = true;
+            if (d.partDim) {
+              if (d.moved) {
+                const r = ref.current!.getBoundingClientRect();
+                const to = toWorld(e.clientX - r.left, e.clientY - r.top);
+                setPartGhost({ mark: d.partDim.mark, by: { x: to.x - d.partDim.base.x, y: to.y - d.partDim.base.y } });
+              }
+              return;
+            }
             const step = useCad.getState().step;
             // Left drag on the selection: carried as a move grip carries it (the trace from the press, the readout, snaps from the base).
             if (d.moved && (e.buttons === 1 || autoholdOn()) && d.carry && d.base) {
+              // Pressed on what was not selected: it is selected as the drag starts, and what that takes in (its group) is what moves.
+              if (d.pre) { pickByMods(d.pre, { shift: false, ctrl: false, alt: false }, currentNavStyle(), false); d.carry = useUi.getState().selected; d.pre = undefined; }
               const { carry: ids, base, copy } = d;
               if (!carrying()) {
                 const ghost = (drawing?.marks ?? []).filter((m) => markSelected(m.id, ids)).flatMap((m) => {
@@ -574,19 +686,26 @@ export function DrawingView() {
           }
           const here = at(e);
           rawHover.current = here.raw;
+          linked.near(here.raw);
           setCycleSource(cycleSource.current);
           { const c = usePickCycle.getState().cycle; if (c && !cycledId(c, cycleKey, here.raw, 3 / v.scale)) clearCycle(); }
           holdRefresh();
           setHover(here.aimed);
           {
             const step = useCad.getState().step;
-            const idle = useHighlight.getState().preselect && !tool?.gesture && !d && !editor.dragging && (!step || (step.want === 'pick' && !step.highlight) || step.want === 'select');
-            const id = idle ? pickAny(here.raw) : null;
+            // A tool that only selects (forum topic 530) lights what its click would take, among the classes it works on.
+            const g = tool?.gesture;
+            const selecting = !!g && selectingGesture(g, pts.length);
+            const idle = useHighlight.getState().preselect && (!g || selecting) && !d && !editor.dragging && (!step || (step.want === 'pick' && !step.highlight) || step.want === 'select');
+            const id = idle ? (selecting && g && 'types' in g ? pickFor(here.raw, g.types)?.id ?? null : pickAny(here.raw, linksNow())) : null;
             setHoverId((cur) => (cur === id ? cur : id));
+            // A part dimension under the cursor, with nothing to do but select: lit, as it can be dragged.
+            const pd = !g && !step && !d && node && turnableElementView(node) ? partDimAt(node.id, here.raw, 6 / v.scale, drawing?.marks)?.mark ?? null : null;
+            setPartHover((cur) => (cur?.id === pd?.id ? cur : pd));
           }
-          trackTagHover(here.raw, { pickElement: pickAny, pickTag: (q) => { const t = pickDrawing(q, 6 / v.scale, drawing?.marks, nodes, (n) => n.props.predefinedType === 'TAG'); return t ?? null; }, anyTags, busy: !!tool?.gesture || !!d });
+          trackTagHover(here.raw, { pickElement: (q) => pickAny(q, true), pickTag: (q) => { const t = pickDrawing(q, 6 / v.scale, drawing?.marks, nodes, (n) => n.props.predefinedType === 'TAG'); return t ?? null; }, anyTags, busy: !!tool?.gesture || !!d });
         }}
-        onPointerCancel={() => { drag.current = null; setBox(null); if (carrying()) { carryEnd(); clearLiveRise(); } }}
+        onPointerCancel={() => { drag.current = null; setBox(null); setPartGhost(null); if (carrying()) { carryEnd(); clearLiveRise(); } }}
         onPointerUp={(e) => {
           if (editor.onPointerUp()) return;
           // Autohold: the button is let go, the body drag is not.
@@ -594,6 +713,15 @@ export function DrawingView() {
           spendOverride(e);
           const d = drag.current;
           drag.current = null;
+          if (d?.partDim) {
+            setPartGhost(null);
+            if (d.moved && id) {
+              const r = ref.current!.getBoundingClientRect();
+              const to = toWorld(e.clientX - r.left, e.clientY - r.top);
+              void movePartDim(id, d.partDim.key, { x: to.x - d.partDim.base.x, y: to.y - d.partDim.base.y });
+              return;
+            }
+          }
           if (box) {
             const b = box;
             setBox(null);
@@ -603,7 +731,7 @@ export function DrawingView() {
             const raw = toWorld(d.x - r.left, d.y - r.top);
             const step = useCad.getState().step;
             if (step) { void feedPoint(raw); return; }
-            pickByMods(pickAny(raw), modsOf(e), currentNavStyle());
+            pickByMods(pickAny(raw, true), modsOf(e), currentNavStyle(), clickAddsNow());
             return;
           }
           if (d?.moved && e.button === 0 && d.carry && d.base) {
@@ -627,24 +755,29 @@ export function DrawingView() {
           if (d && !d.moved && e.button === 2 && !useCad.getState().step) {
             // On a grip with a menu of its own (a curtain wall's grid line: remove it, back to its rule; forum topic 401): that menu.
             if (!tool?.gesture && editor.onContextMenu(e)) return;
-            const under = pickAny(at(e).raw);
+            const here = at(e).raw;
+            const under = pickAny(here);
             const target = under ? pickTarget(under) : null;
+            const pd = id && turnableElementView(node) ? partDimAt(id, here, 6 / v.scale, drawing?.marks) : null;
             let sel = useUi.getState().selected;
             if (under && target && isDrafted(nodes.get(under)) && !sel.includes(target)) { select(target); sel = [target]; }
-            openContextMenu(e.clientX, e.clientY, [...editor.cornerItems(e), ...drawOrderItems(sel.flatMap((id) => [id, ...membersOf(id)]), nodes), ...symbolMenuItems(sel, nodes), ...dimensionItems(), ...createSimilarItems(), ...shapeOpItems(), ...groupItems(), ...viewHideItems(id), ...viewSheetItems(sheetOfPaper(id) ?? id, nodes, sheetOfPaper(id) ? undefined : () => regionOf([toWorld(0, 0), toWorld(size.w, size.h)]))]);
+            // The Quad when it is chosen for the right click (in-app report #296, decision 4180): drafting views, sections and a sheet's paper.
+            openContextOrQuad(e.clientX, e.clientY, [...(pd && id ? partDimItems(id, pd.key, node) : []), ...editor.cornerItems(e), ...drawOrderItems(sel.flatMap((id) => [id, ...membersOf(id)]), nodes), ...symbolMenuItems(sel, nodes), ...dimensionItems(), ...createSimilarItems(), ...shapeOpItems(), ...groupItems(), ...viewHideItems(id), ...viewSheetItems(sheetOfPaper(id) ?? id, nodes, sheetOfPaper(id) ? undefined : () => regionOf([toWorld(0, 0), toWorld(size.w, size.h)]))]);
             return;
           }
           if (!d || d.moved || e.button !== 0) return;
           const { raw, aimed } = at(e);
           const step = useCad.getState().step;
           const taken = liveTaken(aimed.point);
-          const where = taken?.point ?? aimed.point;
-          if (step) { void feedPoint(step.want === 'pick' || step.want === 'select' ? raw : where, undefined, step.snap ? where : undefined); acquire(where); return; }
+          const compound = takeCompound(taken?.point ?? aimed.point);
+          if (compound.consumed) { if (compound.track) acquire(compound.track); if (compound.base) fromBase(compound.base); return; }
+          const where = compound.point;
+          if (step) { void feedPoint(clickPoint(step, raw, where), undefined, step.snap ? where : undefined); acquire(where); return; }
           if (gestureClick(where, raw, taken?.typed)) return;
           // A plain click on a side of what is already selected: its edge palette (forum topic 375), not the pick again.
-          const hitId = pickAny(raw);
+          const hitId = pickAny(raw, true);
           if (hitId && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && useUi.getState().selected.includes(hitId) && editor.paletteAt(raw)) return;
-          pickByMods(hitId, modsOf(e), currentNavStyle());
+          pickByMods(hitId, modsOf(e), currentNavStyle(), clickAddsNow());
         }}
         onPointerLeave={() => { setCycleSource(null, cycleKey); setHover(null); setHoverId(null); trackTagHover(null, { pickElement: () => null, pickTag: () => null, anyTags, busy: true }); editor.onPointerLeave(); }}
         onContextMenu={(e) => e.preventDefault()}
@@ -658,15 +791,22 @@ export function DrawingView() {
           doubleClickEdit(pickAny(w) ?? null, 'drawing', w);
         }}>
         <rect width="100%" height="100%" className="paper" />
+        {backdrop && <g className="plan-underlay reference-backdrop" aria-label="Backdrop" style={{ opacity: 0.35, filter: 'grayscale(1)' }} pointerEvents="none"><DrawingLayer drawing={backdrop} toScreen={toScreen} pxPerMetre={v.scale} onDark={onDark} screen={size} /></g>}
         {drawing && <DrawingLayer drawing={drawing} toScreen={toScreen} pxPerMetre={v.scale} onDark={onDark} screen={size} />}
-        {markPaths((drawing?.marks ?? []).filter((m) => targets.size > 0 && markSelected(m.id, targetList) && !markSelected(m.id, shown)), 'tag', toScreen).map((p) => (
+        {markPaths((linkedMarks ?? []).filter((m) => targets.size > 0 && markSelected(m.id, targetList) && !markSelected(m.id, shown)), 'tag', toScreen).map((p) => (
           <path key={p.key} className="plan-mark tag-target" d={p.d} />
         ))}
-        {hoverId && !markSelected(hoverId, shown) && markPaths((drawing?.marks ?? []).filter((m) => m.id === hoverId || markSelected(m.id, [hoverId])), 'hover', toScreen).map((p) => (
+        {hoverId && !markSelected(hoverId, shown) && markPaths((linkedMarks ?? []).filter((m) => m.id === hoverId || markSelected(m.id, [hoverId])), 'hover', toScreen).map((p) => (
           <path key={p.key} className="plan-mark plan-hover-mark" aria-hidden="true" d={p.d} />
         ))}
-        {markPaths((drawing?.marks ?? []).filter((m) => markSelected(m.id, shown)), 'sel', toScreen).map((p) => (
+        {markPaths((linkedMarks ?? []).filter((m) => markSelected(m.id, shown)), 'sel', toScreen).map((p) => (
           <path key={p.key} className="plan-mark selected" d={p.d} />
+        ))}
+        {partHover && !partGhost && markPaths([partHover], 'partdim-hover', toScreen).map((p) => (
+          <path key={p.key} className="plan-mark plan-hover-mark" aria-hidden="true" data-testid="part-dim-hover" d={p.d} />
+        ))}
+        {partGhost && markPaths([{ id: partGhost.mark.id, segments: partGhost.mark.segments.map((c, i) => c + (i % 2 ? partGhost.by.y : partGhost.by.x)) }], 'partdim-ghost', toScreen).map((p) => (
+          <path key={p.key} className="plan-preview" data-testid="part-dim-ghost" d={p.d} fill="none" stroke="currentColor" strokeDasharray="5 4" opacity={0.7} />
         ))}
         {datum && <DatumMark at={toScreen(datum)} to={pts.length === 0 && hover ? toScreen(hover.point) : null} />}
         {pts.length > 0 && (() => {
@@ -698,7 +838,7 @@ export function DrawingView() {
         {editor.render}
         <Crosshair at={hover ? toScreen(hover.point) : null} width={size.w} height={size.h} />
         <DrawingOverlays toScreen={toScreen} toWorld={toWorld} scale={v.scale} view={{ id: id ?? null }}
-          drawing={drawing ? { kind: drawing.kind, frame: drawing.frame, developed: (drawing.frames?.length ?? 0) > 0, marks: drawing.marks } : null} />
+          drawing={drawing ? { kind: drawing.kind, frame: drawing.frame, depth: drawing.depth, clip: drawing.clip, frames: drawing.frames, developed: (drawing.frames?.length ?? 0) > 0, marks: drawing.marks } : null} />
         {(cadStep || editor.dragging || dragTrace || (tool?.gesture && hover)) && <CadOverlay aimed={hover} toScreen={toScreen} />}
         <MarqueeShape viewId={id} toScreen={toScreen} toWorld={toWorld} inRegion={viewInRegion} />
       </svg>

@@ -44,10 +44,16 @@ public sealed record MeshExportOptions(string Format = "glb", string? ViewId = n
     /// </summary>
     public RealisticLook.Frame? Realistic { get; init; }
 
-    /// <summary>Whether the format carries the realistic plants (instanced nodes): glTF's.</summary>
-    public bool CarriesPlants => Format is "glb" or "gltf";
+    /// <summary>
+    /// Whether elements of the same shape share one mesh, each a node moved to its place (glTF, USD, COLLADA; docs/plan-instancing.md,
+    /// <see cref="MeshInstancing"/>). Off by default: every element its own mesh, as before.
+    /// </summary>
+    public bool Instances { get; init; }
 
-    public static readonly string[] Formats = ["glb", "gltf", "usdz", "usda", "dae", "obj", "frag", "bos"];
+    /// <summary>Whether the format carries the realistic plants (instanced: glTF's nodes, USD's PointInstancers).</summary>
+    public bool CarriesPlants => Format is "glb" or "gltf" or "usdz" or "usda";
+
+    public static readonly string[] Formats = ["glb", "gltf", "usdz", "usda", "dae", "obj", "stl", "3mf", "frag", "bos"];
     public static readonly string[] Origins = ["base", "internal", "survey"];
 
     /// <summary>The options a call asks for; <paramref name="services"/>, the product's, to take a format a module registered (<see cref="MeshExportHooks"/>).</summary>
@@ -69,7 +75,11 @@ public sealed record MeshExportOptions(string Format = "glb", string? ViewId = n
             (p["ids"] as JsonArray)?.Select(x => x is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : null).OfType<string>().Distinct().ToList(),
             // The lights and the saved views' cameras go unless asked not to; the sun only when asked (R1).
             Flag(p, "lights", true), Flag(p, "cameras", true), Flag(p, "sun", false),
-            (string?)p["sunDate"] is { Length: > 0 } sd ? sd : null, Json.Number(p["sunHour"]) is { } sh && double.IsFinite(sh) ? sh : null);
+            (string?)p["sunDate"] is { Length: > 0 } sd ? sd : null, Json.Number(p["sunHour"]) is { } sh && double.IsFinite(sh) ? sh : null)
+        {
+            // Repeated shapes as one mesh with a node each (glTF, USD, COLLADA): only when asked, the files as before otherwise.
+            Instances = Flag(p, "instances", false),
+        };
     }
 
     static bool Flag(JsonObject p, string key, bool fallback) => p[key] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : fallback;
@@ -181,6 +191,9 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
     /// <summary>The point clouds taken along when the export asks (decision 396): a sample of each, in the export's coordinates.</summary>
     public List<MeshCloud> Clouds { get; init; } = [];
 
+    /// <summary>Whether the writers share one mesh among elements of the same shape (<see cref="MeshExportOptions.Instances"/>).</summary>
+    public bool Instanced { get; init; }
+
     /// <summary>The elements with a body (an assembly counts its parts, not itself).</summary>
     public int ElementCount => Groups.Sum(g => g.Elements.SelectMany(e => e.Flatten()).Count(e => e.Parts.Count > 0 || e.Plants is { Count: > 0 }));
     public int TriangleCount => Groups.Sum(g => g.Elements.SelectMany(e => e.Flatten()).Sum(e => e.Parts.Sum(p => p.Indices.Length / 3)
@@ -228,6 +241,7 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
         if (o.Hidden != null) hidden.UnionWith(o.Hidden);
         var planes = MeshClip.Unit(o.Planes ?? []);
         var filters = q.Services.All<IViewElementFilter>();
+        var options = DesignOptions.Any(m);
         var reader = q;
         IReadOnlyList<IViewPartFilter> partFilters = view == null ? [] : q.Services.All<IViewPartFilter>();
         // The layers a 3D view shows (its style's, or its own), the parts it leaves out left out here too.
@@ -298,6 +312,8 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
             if (Links.Of(m, e) is { } link && !Links.Visible(link)) continue;
             // Rooms are volumes of air: a model without a view's graphics leaves them out, as the 3D view does.
             if (view == null && e.Class == IfcClass.Space) continue;
+            // The whole model is the design as it stands: of each set of design options, the primary (docs/plan-design-options.md).
+            if (view == null && options && !DesignOptions.InPrimary(m, e)) continue;
             if (view != null)
             {
                 if (vg!.Hides(e)) continue;
@@ -316,7 +332,7 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
             // Cut as the view cuts it: each part's cap (in its material) closes what the planes open.
             var caps = planes.Length > 0 && o.Caps ? SectionCaps.Make(parts.Select(p => p.Solid).ToList(), planes) : null;
 
-            var byMaterial = new Dictionary<int, List<TriMesh>>();
+            var byMaterial = new Dictionary<int, List<(TriMesh Mesh, float[]? Uv)>>();
             var edges = new List<float>();
             for (var i = 0; i < parts.Count; i++)
             {
@@ -325,20 +341,27 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
                 if (caps?[i] is { Indices.Length: > 0 } cap) mesh = TriMesh.Merge([mesh, cap]);
                 if (mesh.Indices.Length == 0) continue;
                 var k = MaterialOf(p);
-                (byMaterial.TryGetValue(k, out var meshes) ? meshes : byMaterial[k] = []).Add(mesh);
                 if (o.Edges) edges.AddRange(mesh.Edges);
+                // A material's image is laid on in the model's own metres, before the origin moves, by the one function the 3D view's
+                // mapped parts come from (TextureProjection, decision 3935): the box, or the material's, element's or layer's own.
+                float[]? uv = null;
+                if (materials[k].Maps().Any(x => x.Texture != null))
+                {
+                    if (TextureMaps.Map(m, e, p.Material, p.Key, mesh) is { } mapped) { mesh = mesh with { Positions = mapped.Positions, Normals = mapped.Normals, Indices = mapped.Indices }; uv = mapped.Uv; }
+                    else uv = TextureProjection.Box(mesh.Positions, mesh.Normals, materials[k].Pbr.TextureRotation);
+                }
+                (byMaterial.TryGetValue(k, out var meshes) ? meshes : byMaterial[k] = []).Add((mesh, uv));
             }
             if (byMaterial.Count == 0 && grown == null) continue;
             var meshParts = byMaterial.OrderBy(kv => kv.Key).Select(kv =>
             {
-                var merged = TriMesh.Merge(kv.Value);
-                // A material's image is laid on in the model's own metres, before the origin moves (as the 3D view lays it).
+                var merged = TriMesh.Merge(kv.Value.Select(x => x.Mesh));
                 var mm = materials[kv.Key];
-                var uvs = mm.Maps().Select(x => x.Texture).FirstOrDefault() is { } t ? BoxUv(merged.Positions, merged.Normals, t.Width, t.Height, mm.Pbr.TextureRotation) : null;
+                var uvs = mm.Maps().Select(x => x.Texture).FirstOrDefault() is { } t ? Scaled(kv.Value.SelectMany(x => x.Uv ?? []).ToArray(), t.Width, t.Height) : null;
                 return new MeshPart(kv.Key, Shift(merged.Positions, ox, oy, oz), merged.Normals, merged.Indices, uvs);
             }).ToList();
             var type = m.RelatingOf(e.Id, IfcClass.RelDefinesByType)?.Name;
-            var element = new MeshElement(e.Id, e.Name, ExportClass(e), type, meshParts, Shift([.. edges], ox, oy, oz)) { Plants = grown != null ? plantings.Of(grown, realistic!, ox, oy, oz) : null };
+            var element = new MeshElement(e.Id, e.Name, ExportClass(m, e), type, meshParts, Shift([.. edges], ox, oy, oz)) { Plants = grown != null ? plantings.Of(grown, realistic!, ox, oy, oz) : null };
             var storey = Spatial.StoreyOf(m, e, followHost: true);
             var group = storey != null && groups.TryGetValue(storey.Id, out var gr) ? gr : siteGroup;
             group.Elements.Add(element);
@@ -352,7 +375,7 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
         if (plantings.Simple > 0)
             notes.Add(o.CarriesPlants
                 ? $"{plantings.Simple} planting{(plantings.Simple == 1 ? "" : "s")} went as {(plantings.Simple == 1 ? "its simple body" : "their simple bodies")}: the realistic plants were grown for an earlier state of {(plantings.Simple == 1 ? "it" : "them")} (Write now, or the next save, takes them)."
-                : $"{o.Format.ToUpperInvariant()} carries the plantings as their simple bodies: the realistic plants go out in GLB and glTF.");
+                : $"{o.Format.ToUpperInvariant()} carries the plantings as their simple bodies: the realistic plants go out in GLB, glTF and USD.");
         if (layers != "all") notes.Add(layers == "core" ? "The layered elements with their cores only, as the 3D view shows them." : "The layered elements without their finishes, as the 3D view shows them.");
         if (planes.Length > 0) notes.Add($"Cut as the 3D view cuts it ({planes.Length} plane{(planes.Length == 1 ? "" : "s")}){(o.Caps ? ", the cuts closed in their materials" : "")}.");
         var list = groups.Values.Where(g => g.Elements.Count > 0).ToList();
@@ -430,6 +453,9 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
     /// The realistic plants of a scene (R5): the prototypes used, each once, and the plants' materials, few so a renderer swaps them
     /// by name: the leaves by look and colour ("Leaves (Lime)": the foliage atlas cut out at 0.45, both sides; "Grass (…)": their colours
     /// alone), the bark by colour ("Bark (broadleaf)"). Their keys (plant:…) keep their names in a render link as any material's.
+    /// A plant provider's prototype (docs/plan-plant-providers.md S6) has materials of its own, its pictures on them, named by its species
+    /// and its number among that species' own prototypes ("Leaves (Lime, 2)", "Bark (Lime, 2)"); its plants are not tinted when it
+    /// keeps its own colours.
     /// </summary>
     sealed class Plantings(List<MeshMaterial> materials, Dictionary<string, int> materialIndex, RealisticLook.Frame? frame)
     {
@@ -446,6 +472,24 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
             return materialIndex[key] = materials.Count - 1;
         }
 
+        /// <summary>The number of each species' own prototypes, as they are met (1, 2…), for their materials' names.</summary>
+        readonly Dictionary<(string Species, string Prototype), int> _ownNumber = new();
+
+        /// <summary>A provider's prototype's material for a part: white (its pictures carry the colour), its albedo, normal and ORM maps, never metal.</summary>
+        int OwnMaterial(MeshPlantPrototype proto, string species, bool wood)
+        {
+            var key = $"plant:own:{proto.Key}:{(wood ? "bark" : "leaves")}";
+            if (materialIndex.TryGetValue(key, out var i)) return i;
+            if (!_ownNumber.TryGetValue((species, proto.Key), out var n)) _ownNumber[(species, proto.Key)] = n = _ownNumber.Keys.Count(k => k.Species == species) + 1;
+            var skin = wood ? proto.WoodSkin : proto.LeafSkin;
+            materials.Add(new MeshMaterial($"{(wood ? "Bark" : "Leaves")} ({species}, {n})", 1, 1, 1, 1, null, skin?.Albedo, MaterialLook.Plain with { Roughness = 1, Metalness = 0 })
+            {
+                Key = key, NormalMap = skin?.Normal, RoughnessMap = skin?.Orm, OcclusionMap = skin?.Orm,
+                AlphaCutoff = wood ? null : skin?.Albedo != null ? skin.Cutoff ?? 0.5f : null,
+            });
+            return materialIndex[key] = materials.Count - 1;
+        }
+
         public List<MeshPlant> Of(RealisticLook.Planting p, RealisticLook.Frame f, double ox, double oy, double oz)
         {
             var look = frame!.Look;
@@ -455,9 +499,17 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
                 Prototypes.Add(f.Prototype(k));
                 return _prototypeIndex[k] = Prototypes.Count - 1;
             }).ToList();
-            var leaves = p.Species.Select(s => s.Look == "plain"
-                ? Material($"plant:plain:{s.Leaf}", $"Grass ({s.Name})", s.Leaf, null, null, 0.85)
-                : Material($"plant:foliage:{s.Leaf}", $"Leaves ({s.Name})", s.Leaf, look.Foliage, 0.45f, 0.92)).ToList();
+            // The leaves' materials only where a species has a plant of Lapin's (a provider's have their own), so none goes out unused.
+            var leaves = new int[p.Species.Count];
+            int LeavesOf(int sp)
+            {
+                if (leaves[sp] > 0) return leaves[sp] - 1;
+                var s = p.Species[sp];
+                var m = s.Look == "plain"
+                    ? Material($"plant:plain:{s.Leaf}", $"Grass ({s.Name})", s.Leaf, null, null, 0.85)
+                    : Material($"plant:foliage:{s.Leaf}", $"Leaves ({s.Name})", s.Leaf, look.Foliage, 0.45f, 0.92);
+                return (leaves[sp] = m + 1) - 1;
+            }
             // The bark only where a plant has wood (grass has none), so no material goes out unused.
             var bark = new int[p.Species.Count];
             int BarkOf(int sp) => bark[sp] > 0 ? bark[sp] - 1 : (bark[sp] = Material($"plant:bark:{p.Species[sp].Bark}", $"Bark ({p.Species[sp].Kind})", p.Species[sp].Bark, look.Bark, null, 0.95) + 1) - 1;
@@ -470,8 +522,17 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
                 if (proto < 0 || proto >= protos.Count || sp < 0 || sp >= p.Species.Count) continue;
                 count[sp] = count.GetValueOrDefault(sp) + 1;
                 var species = p.Species[sp];
+                var pr = Prototypes[protos[proto]];
+                if (pr.Look == "own")
+                {
+                    // A provider's: its own materials, and no tint when its pictures carry its colours.
+                    float[] tint = pr.OwnColour ? [1, 1, 1] : [(float)v[7], (float)v[8], (float)v[9]];
+                    o.Add(new MeshPlant($"{species.Name} {count[sp]}", protos[proto], v[2] - ox, v[3] - oy, v[4] - oz, v[5], v[6], tint,
+                        OwnMaterial(pr, species.Name, false), pr.Wood != null ? OwnMaterial(pr, species.Name, true) : -1, species.Name, (int)v[10]));
+                    continue;
+                }
                 o.Add(new MeshPlant($"{species.Name} {count[sp]}", protos[proto], v[2] - ox, v[3] - oy, v[4] - oz, v[5], v[6], [(float)v[7], (float)v[8], (float)v[9]],
-                    leaves[sp], Prototypes[protos[proto]].Wood != null ? BarkOf(sp) : -1, species.Name, (int)v[10]));
+                    LeavesOf(sp), pr.Wood != null ? BarkOf(sp) : -1, species.Name, (int)v[10]));
             }
             return o;
         }
@@ -480,24 +541,17 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
     /// <summary>
     /// Texture coordinates by box projection, as the 3D view lays a texture: the
     /// face's dominant axis drops out (Z up: on a wall u runs along it and v up),
-    /// metres over the image's width and height. v grows upwards.
+    /// metres over the image's width and height. v grows upwards (<see cref="TextureProjection.Box"/>).
     /// </summary>
-    public static float[] BoxUv(float[] positions, float[] normals, double width, double height, double rotation = 0)
+    public static float[] BoxUv(float[] positions, float[] normals, double width, double height, double rotation = 0) =>
+        Scaled(TextureProjection.Box(positions, normals, rotation), width, height);
+
+    /// <summary>Coordinates in metres over a texture's width and height.</summary>
+    static float[] Scaled(float[] uv, double width, double height)
     {
-        var n = positions.Length / 3;
-        var uv = new float[n * 2];
-        // The texture turned on the face by its rotation (degrees, counter-clockwise), as the 3D view turns it.
-        var (c, s) = (Math.Cos(rotation * Math.PI / 180), Math.Sin(rotation * Math.PI / 180));
-        for (var i = 0; i < n; i++)
-        {
-            double x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
-            double ax = Math.Abs(normals[i * 3]), ay = Math.Abs(normals[i * 3 + 1]), az = Math.Abs(normals[i * 3 + 2]);
-            var (u0, v0) = az >= ax && az >= ay ? (x, y) : ax >= ay ? (y, z) : (x, z);
-            var (u, v) = rotation == 0 ? (u0, v0) : (u0 * c + v0 * s, -u0 * s + v0 * c);
-            uv[i * 2] = (float)(u / width);
-            uv[i * 2 + 1] = (float)(v / height);
-        }
-        return uv;
+        var o = new float[uv.Length];
+        for (var i = 0; i + 1 < uv.Length; i += 2) { o[i] = (float)(uv[i] / width); o[i + 1] = (float)(uv[i + 1] / height); }
+        return o;
     }
 
     static float[] Shift(float[] xyz, double ox, double oy, double oz)
@@ -513,9 +567,11 @@ public sealed record MeshScene(string Project, string Building, List<MeshGroup> 
         return o;
     }
 
-    /// <summary>The class an element is exported as: a Studio solid classed by <c>exportAs</c> is written as that class, as the IFC export writes it.</summary>
-    public static string ExportClass(Entity e) =>
-        e.Str("exportAs") is { Length: > 3 } x && x.StartsWith("Ifc", StringComparison.Ordinal) ? x : e.Class;
+    /// <summary>
+    /// The class an element is exported as, as the IFC export writes it (<see cref="IfcReclass.WrittenClass"/>): the class chosen for it
+    /// or its type (an MEP box written as an outlet), else a Studio solid's <c>exportAs</c>, else its own.
+    /// </summary>
+    public static string ExportClass(IModelView m, Entity e) => IfcReclass.WrittenClass(m, e);
 
     /// <summary>
     /// Assemblies without a body of their own (a Studio box with its bottom and top, an assembly read from IFC): each becomes an

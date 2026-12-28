@@ -21,4 +21,27 @@ public static class ProjectRevs
 {
     public const string CurtainKeysKey = "curtainKeysRev";
     public const int CurtainKeys = 1;
+
+    /// <summary>
+    /// A project made by a build whose room dimensions leave out duplicates by default (forum topic 415): a project without
+    /// the mark (made before) keeps making every string until its rules say otherwise.
+    /// </summary>
+    public const string DimRulesKey = "dimRulesRev";
+    public const int DimRules = 1;
+
+    /// <summary>
+    /// A project made by a build whose placed parts are cut by the cut order only when asked (the Sagrada Família example's findings
+    /// 1 and 12, decision 4334): an older one's upgrade (Lapin.Studio's <c>PartCutsUpgrade</c>) turns the project's "placed parts
+    /// are cut" on when it has parts, so they stay cut as it drew them.
+    /// </summary>
+    public const string PartCutsKey = "partCutsRev";
+    public const int PartCuts = 1;
+
+    /// <summary>
+    /// A project made by a build whose lofts left to their default match corner to corner when every profile has as many corners
+    /// (decision 4354): an older one's upgrade (Lapin.Studio's <c>LoftMatchUpgrade</c>) writes <c>match: "length"</c> on its lofts
+    /// without one, so they keep the shapes they had.
+    /// </summary>
+    public const string LoftMatchKey = "loftMatchRev";
+    public const int LoftMatch = 1;
 }

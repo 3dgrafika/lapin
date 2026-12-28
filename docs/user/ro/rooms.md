@@ -10,6 +10,8 @@ Alege **Arhitectură → Încăpere** (<kbd>RM</kbd>) și dă clic într-un spa�
 
 Încăperea se ține după pereți. Muți un perete și încăperea crește sau scade odată cu el. Dacă un perete e șters și încăperea nu mai e închisă de nimic, păstrează conturul pe care îl avea, iar eticheta ei se face roșie. **Arhitectură → Actualizează încăperile** salvează conturul pe care îl găsesc încăperile acum.
 
+Pe un plan cu [regiuni de plan](views.md#regiuni-de-plan), bara uneltei Încăpere arată **În regiune**: alege o regiune (cea selectată vine prima) și un clic pune încăperea doar în interiorul conturului ei, pe ce desenează regiunea: pe celălalt nivel pe care îl arată regiunea sau între pereții pe care îi taie secționarea ei proprie (încăperea unui mezanin peste încăperea de dedesubt). **Umple regiunea** pune o încăpere în fiecare spațiu închis de pereți din regiune care nu are încă una, într-un singur pas de anulare. O încăpere care ar ieși din contur e refuzată, nu tăiată.
+
 Pentru un spațiu care nu e închis de pereți peste tot, cum e o terasă sau un capăt al unui spațiu deschis, folosește **Încăpere după contur** și dă clic în colțurile lui. Încăperea aceasta păstrează conturul pe care îl desenezi.
 
 ![Un plan cu două încăperi colorate după funcțiune și legenda culorilor](shots/rooms-plan.webp)
@@ -26,7 +28,9 @@ O bucătărie deschisă spre living, cele două capete ale unui hol, palierul un
 
 ![O bucătărie deschisă spre living, despărțite de o linie de separare, fiecare încăpere cu aria ei](shots/room-dividers.webp)
 
-Încăperile din jur își găsesc imediat conturul din nou, fără **Actualizează încăperile**: o încăpere de 6 × 4 m tăiată de o linie pe mijloc devine două încăperi de 3 × 4 m, fiecare cu aria, eticheta și finisajul ei; pune o încăpere de cealaltă parte cu **Încăpere**. Muți linia (o desenezi din nou) sau o ștergi și încăperile urmează: ștearsă, încăperea e din nou întreagă. Încăperile de o parte și de alta se întâlnesc exact pe linie, așa că ariile lor se adună la încăperea întreagă. O linie care se oprește în mijlocul unei încăperi nu mărginește nimic și nu schimbă nimic.
+Încăperile din jur își găsesc imediat conturul din nou, fără **Actualizează încăperile**: o încăpere de 6 × 4 m tăiată de o linie pe mijloc devine două încăperi de 3 × 4 m, fiecare cu aria, eticheta și finisajul ei; pune o încăpere de cealaltă parte cu **Încăpere**. Selectezi linia și îi tragi de mânere (capetele unei linii, colțurile și laturile unei polilinii, centrul și raza unui cerc, capetele și mijlocul unui arc) sau o ștergi, și încăperile urmează: ștearsă, încăperea e din nou întreagă. Încăperile de o parte și de alta se întâlnesc exact pe linie, așa că ariile lor se adună la încăperea întreagă. O linie care se oprește în mijlocul unei încăperi nu mărginește nimic și nu schimbă nimic.
+
+![Linia de separare selectată, capătul ei de est tras un metru spre sud: bucătăria și livingul urmează](shots/room-divider-grips.webp)
 
 O linie de separare mărginește pardoseala, dar nu este un perete: **finisajul pereților** unei încăperi și **plinta** ei se opresc acolo unde o întâlnesc și merg doar de-a lungul pereților, iar cantitățile finisajului (tencuială, faianță, vopsea) nu includ lungimea liniei. Finisajul pardoselii acoperă în continuare toată încăperea, până la linie.
 
@@ -53,11 +57,25 @@ Poți alege ușile și ferestrele unei încăperi chiar din încăpere. Bifează
 
 Fiecare rând face o ușă sau o fereastră obișnuită în peretele de pe acea latură: se selectează, se întoarce, intră în extrase și se exportă ca oricare alta, iar așezarea ușilor pe pereți merge ca înainte. Ușa se deschide spre încăpere. Dacă debifezi opțiunea, încăperea își scoate ușile și ferestrele și păstrează lista; dacă o bifezi din nou, revin. Deocamdată merg doar pe pereți drepți.
 
+O [compartimentare](python.md#celule-de-compartimentare) completează aceste liste după funcțiunea fiecărei încăperi și după regulile ei: le schimbi aici ca la orice încăpere; când casa se reface, o ușă mutată sau întoarsă rămâne unde ai pus-o, iar un rând adăugat rămâne.
+
 Într-un [tip de apartament](groups.md), aceste uși și ferestre merg cu camera: fiecare instanță le are pe ale ei în peretele de pe latura aceea, fie că peretele ține de apartament, fie de clădire. Unde niciun perete nu poate primi una, rândul ei îți spune.
 
 ![Ușile și ferestrele unei încăperi, după tip și latură](shots/room-openings.webp)
 
 ![Ușa și fereastra în plan: ușa se deschide spre încăpere](shots/room-openings-plan.webp)
+
+## Spații exterioare
+
+O terasă, logie, balcon sau pridvor făcut de o [compartimentare](python.md#celule-de-compartimentare) e un **spațiu exterior**: o încăpere exterioară în IFC, numărată separat de aria utilă. Proprietățile lui îi țin setările proprii, iar schimbarea uneia reface ce are, într-un singur pas de anulare:
+
+- **Spațiu exterior**: terasă, logie, balcon sau pridvor.
+- **Acoperit**: sub placa etajului de deasupra (o logie) sau deschis spre cer.
+- **Placa de sub el**: tipul de placă al clădirii (*a clădirii*, o logie), o placă proprie (*proprie*: gresie pe șapă în pantă peste beton, un pridvor sau un balcon), o terasă peste o încăpere (*acoperiș*: cu hidroizolație și termoizolație) sau *niciuna*.
+- **Pantă spre sifon (%)**: șapa are pantă spre un sifon lângă latura liberă.
+- **Laturile libere**: o *balustradă* sau un *parapet* pe laturile spre exterior (nu pe cele lipite de casă), sau *niciuna*, la **Înălțimea parapetului sau a balustradei**.
+
+Straturile și înălțimile sunt orientative: verifică-le după normativul tău. Când casa se reface, păstrează ce ai setat aici, dacă regulile compartimentării nu spun altceva.
 
 ## Eticheta încăperii
 
@@ -164,15 +182,32 @@ Formulele pot folosi `counted`, `exempt`, `excluded`, `total`, `areas` (câte su
 
 ![O arie ajustată de mână: o ghenă scoasă, eticheta o spune](shots/area-adjusted.webp)
 
+## Compartimentare: încăperi pe axe
+
+**Arhitectură → Compartimentare** (SY) schițează încăperile unei case înainte să existe vreun perete, apoi le construiește; [Compartimentare](space-layout.md) o arată pas cu pas, cu imagini. Planul se estompează, compartimentarea se desenează peste el, iar comenzile ei iau locul Proprietăților; **Done** (sau Esc) o închide. **Compartimentare nouă** pornește de la trei travei pe două (axele A–D, 1–3) cu programul unei case mici și parterul ca o singură încăpere de tăiat. Compartimentarea se păstrează în proiect ca un text scurt (același text ca într-o celulă de compartimentare a unui notebook, vezi Python): fiecare gest e un pas pe care **Anulare** îl ia înapoi.
+
+- **Aranjează**: tragi o linie dintre două încăperi ca s-o muți (una crește, cealaltă scade; se oprește unde începe o a treia); tragi o încăpere peste alta de mărime apropiată ca să le schimbi; clic pe o încăpere o selectează.
+- **Taie**: desenezi o linie peste o încăpere. Se prinde de cea mai apropiată axă (un perete structural) sau de modulul de 10 cm și împarte încăperea; partea mai mică devine încăperea aleasă din program (alegi *Kitchen*, apoi o tai din living) sau o încăpere nouă.
+- **Pictează** și **Șterge**: pătrate (de la 0,30 la 1,20 m) adăugate încăperii selectate sau scoase din orice încăpere, pentru forme în L și T.
+- **Linii**: clic pe o linie ca să-i dai un rol (perete de anvelopă, structural, compartimentare, deschis, vitrat, balustradă); cu Shift, toată limita dintre cele două încăperi; *Din cod* o readuce la rolul dat de compartimentare (conturul perete de anvelopă, o linie pe axă structural, celelalte compartimentări).
+- **Programul**: fiecare încăpere cu aria ei între linii față de țintă (roșie când diferă cu peste 15 %). Butonul pătrat îi **plasează** blocul: dimensionat după aria țintă, se așază pe celulele libere unde dai clic (o terasă lângă casă). Lacătul **blochează** o încăpere: niciun gest n-o mută, nici Ajustează (cuvântul `locked` pe rândul ei din text).
+- **Etaje**: o filă pe etaj; **+ Etaj** adaugă unul deasupra, cu scara unde este și restul o încăpere de tăiat. Etajul de dedesubt apare ca o fantomă punctată, ca să suprapui băile și pereții. Scara e un singur bloc pe toate etajele: mutată pe unul, se mută pe toate.
+
+Sub program: ariile încăperilor și ale spațiilor exterioare ale etajului, silueta (conturul clădirii), terasele lăsate de etajul de deasupra și consolele peste etajul de dedesubt, avertismentele compartimentării. **Construiește** face pereții, planșeele, încăperile și spațiile exterioare, scara, ușile și ferestrele și acoperișul ales alături (*Fără acoperiș* dacă nu alegi unul); reconstruite după o schimbare, își păstrează ID-urile. **Ajustează** propune liniile mutate spre aria țintă a fiecărei încăperi, păstrând cine cu cine se învecinează: propunerea e desenată punctat până o **Accepți** sau **Renunți** la ea.
+
+Într-un notebook, o celulă de compartimentare arată același desen și aceleași unelte: fiecare gest rescrie textul celulei, **Anulare** de sub ea dă înapoi, **Text** deschide textul.
+
 ## Cotele încăperilor
 
 **Annotate → Room dimensions** (<kbd>ID</kbd>) cotează dintr-o dată interiorul încăperilor de pe un plan. Fiecare latură a unei încăperi primește un lanț de cote aliniat, chiar în interiorul ei. Lanțul are câte un punct la fiecare colț al laturii și la golurile fiecărei uși și ferestre din ea.
 
-- Cu încăperi selectate, se cotează doar acelea. Fără selecție, se cotează toate încăperile nivelului planului.
+- Cu încăperi selectate, se cotează doar acelea. Cu o [regiune de plan](views.md#regiuni-de-plan) selectată, se cotează încăperile din ea, iar cotele celorlalte rămân cum sunt. Fără selecție, se cotează toate încăperile nivelului planului.
 - Cerută pe o planimetrie, care vede tot modelul de sus și nu taie niciun perete, cotarea se face pe planul nivelului. Înălțimea textului unei cote se poate da separat în Proprietăți (**Text height**, mm pe hârtie; gol: cea a stilului de cotare). Înălțimile textelor sunt pe hârtie, deci pe o planimetrie la 1:500 același text e de cinci ori mai mare în model decât pe un plan la 1:100.
 - Punctele se țin de pereți, ca la orice cotă. Muți un perete și lanțurile îl urmează.
 - Rulează din nou comanda pe o încăpere ca să-i refaci lanțurile, de exemplu după ce ai adăugat o ușă. Lanțurile vechi sunt înlocuite, nu dublate.
 - Laturile foarte scurte, sub 30 cm, sunt lăsate deoparte. Orice lanț se editează sau se șterge ca unul desenat de mână.
+- Camerele în șir pot avea un singur lanț peste pereții dintre ele, continuat prin pereții exteriori la capete, iar o lungime spusă de două ori (peste un perete comun sau pe latura opusă a unei încăperi) e lăsată deoparte: **Lanț peste camerele în șir**, **Grosimea peretelui la capete** și **Fără șiruri duble** în regulile de cotare (ultima pornită în proiectele noi).
+- O încăpere finisată se poate cota la finisaje în locul pereților: **Măsoară până la → Fețele finisate** în tabul Cotele încăperilor al regulilor de cotare. Fiecare latură se citește atunci ca aria încăperii, cu finisajul pereților de la nivelul pardoselii scăzut (o cameră de 4 × 5 m placată cu 1,5 cm: 3,97 × 4,97); o încăpere fără finisaj rămâne cotată la fețele pereților.
 - Ce lanțuri se fac, ordinea, distanța, spațierea și stilul lor se setează în **Annotate → Dimension rules…**; vezi [Cote exterioare și reguli de cotare](drafting.md#cote-exterioare-și-reguli-de-cotare). Exteriorul clădirii are propria unealtă, **Exterior dimensions**.
 
 ![Două încăperi cotate în interior: lanțul fiecărei laturi, cu ușa și ferestrele pe el](shots/room-dimensions.webp)
@@ -215,7 +250,9 @@ Un finisaj îmbracă ce au deja pereții încăperii: dacă tipurile de pereți 
 
 Finisajele încăperilor îmbracă încăperi întregi. **Pictorul de finisaje** pictează fețe: laturile unui perete, înăuntru și **afară** (termosistemul unei fațade, un soclu de piatră), fața de sus a unei plăci și cea de dedesubt (un tavan), muchiile unei plăci, laturile unui stâlp, fiecare întreagă sau pe părțile în care o împarți. **Interior → Pictorul de finisaje** (<kbd>FP</kbd>), sau **Pictorul de finisaje…** din **Finisajele încăperilor**, îl deschide ca mod de editare: pereții, plăcile, stâlpii, grinzile și ce e pictat rămân, restul se estompează, iar **Gata** (<kbd>Esc</kbd>) iese din el. Panoul lui are uneltele și **paleta**:
 
-- **Finisaje de suprafață**: ale proiectului, fiecare cu straturile de la față spre exterior. **Biblioteca** (Bibliotecă) aduce unele gata făcute (alcătuiri orientative): ETICS EPS 100 (adeziv, 10 cm EPS, tencuială), ETICS vată minerală 100, Tencuială de var 25, Faianță, Placare cu piatră 30, Vopsea, Gresie, Tavan din gips-carton.
+- **Finisaje de suprafață**: ale proiectului, fiecare cu straturile de la față spre exterior. **Biblioteca** (Bibliotecă) aduce unele gata făcute (alcătuiri orientative): ETICS EPS 100 (adeziv, 10 cm EPS, tencuială), ETICS vată minerală 100, Tencuială de var 25, Faianță, Placare cu piatră 30, Vopsea, Gresie, Tavan din gips-carton. **+** de lângă filtrul paletei (**Finisaj de suprafață nou…**) face unul al tău: numele, la ce e (pereți, pardoseli, tavane sau orice față, ceea ce doar ordonează paleta) și straturile, câte unul pe rând de la față spre exterior, un material și grosimea lui în milimetri (*Polistiren expandat 100*). Creionul de lângă un finisaj al proiectului îl schimbă la fel, iar fiecare față pictată cu el îl urmează. Fiecare e un pas de anulare.
+
+  ![Finisaj de suprafață nou…: numele, la ce e și straturile, câte unul pe rând](shots/surface-finish-new.webp)
 - **Finisajele încăperilor**: fiecare finisaj de încăpere al proiectului, împărțit în pereți, pardoseală și tavan (straturile pardoselii întoarse, de la placă în sus). Schimbi finisajul încăperii și fețele pictate cu el urmează. Bucățile pe înălțime (faianța până la 2100) nu se folosesc pe o față: împarte fața în locul lor.
 - **Finisaje pereți**: finisajul fiecărui tip de perete din afara miezului (**exterior**) și dinăuntrul lui (**interior**), de la miez spre exterior, citit din tip de fiecare dată: muchia unei plăci sau un parapet primesc tencuielile fațadei și urmează tipul de perete când se schimbă. Laturile și intradosul unei plăci se finisează deodată cu **Finisează laturile…** (vezi [Un finisaj pe muchia unei plăci](floors-roofs.md#un-finisaj-pe-muchia-plăcii)).
 - **Un material**: un material și o grosime în milimetri, **Pictează cu el**.

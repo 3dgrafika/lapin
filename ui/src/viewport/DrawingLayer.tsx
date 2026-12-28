@@ -4,10 +4,10 @@
  * 1:100 zoomed to paper size looks as it prints.
  */
 
-import { memo, useId, useMemo } from 'react';
+import { memo, useId, useMemo, type CSSProperties } from 'react';
 import { useSession } from '../engine/session';
-import { screenWidth, useDisplay } from '../app/display';
-import { screenFill, screenInk, splitAlpha, type DrawingDto, type PenDto } from './drawing';
+import { penWidth, useDisplay, type PenWidths } from '../app/display';
+import { screenFill, screenInk, splitAlpha, wipeoutScreenFill, type DrawingDto, type PenDto } from './drawing';
 import { imageUrl, visibleCrop } from './imageCrop';
 import { uprightText } from './orientation';
 import { drawingFontFamily, fontSizeOf, middleDrop } from './drawingText';
@@ -19,11 +19,12 @@ type ToScreen = (p: { x: number; y: number }) => { x: number; y: number };
  * `onDark`: drawn straight on a dark background (a plan in the graphite theme), so black pens show in the theme's ink.
  * `minText`: texts smaller on screen (px) are left out; a sheet or schedule keeps its tables' words down to a pixel, so a
  * table seen whole still shows it is filled (report #75: a takeoff on an A1 sheet looked empty at fit).
+ * `widths`: how pens are drawn (display.ts penWidth): a sheet keeps its pens on screen, a print exactly (issue #281).
  */
-export const DrawingLayer = memo(function DrawingLayer({ drawing, toScreen, pxPerMetre, onDark = false, minText = 3, screen, turnDeg = 0 }: { drawing: DrawingDto; toScreen: ToScreen; pxPerMetre: number; onDark?: boolean; minText?: number; screen?: { w: number; h: number }; turnDeg?: number }) {
+export const DrawingLayer = memo(function DrawingLayer({ drawing, toScreen, pxPerMetre, onDark = false, minText = 3, screen, turnDeg = 0, widths = 'screen' }: { drawing: DrawingDto; toScreen: ToScreen; pxPerMetre: number; onDark?: boolean; minText?: number; screen?: { w: number; h: number }; turnDeg?: number; widths?: PenWidths }) {
   // Pixels per paper millimetre: a paper mm is scale/1000 m of the model.
   const pxPerMm = pxPerMetre * (drawing.scale ?? 100) / 1000;
-  // Thin lines (TL): every pen one pixel on screen, sheets and PDFs keeping theirs.
+  // Thin lines (TL): every pen one pixel on a plan or section on screen; sheets, prints and PDFs keep theirs.
   const thin = useDisplay((s) => s.thinLines);
   const cap = drawing.lineCap === 'square' ? 'square' : 'round';
   const paths = useMemo(() => drawing.pens.map((p, i) => {
@@ -32,6 +33,8 @@ export const DrawingLayer = memo(function DrawingLayer({ drawing, toScreen, pxPe
     // A pen's stroke carries its opacity the same way (a material's hatch opacity, decision 678): its colour alone and strokeOpacity.
     const line = splitAlpha(p.stroke);
     const stroke = screenInk(line.color, onDark), fill = screenFill(seen.color, onDark);
+    // A wipeout's fill is the view's own background (in-app report #310): the dark theme's, as a CSS colour.
+    const wipe = wipeoutScreenFill(p.layer, onDark);
     let d = '';
     const fmt = (q: { x: number; y: number }) => `${q.x.toFixed(1)} ${q.y.toFixed(1)}`;
     // On a view that says its screen, only what it shows (screenClip.ts, forum topic 162): zoomed far in, every line
@@ -54,7 +57,7 @@ export const DrawingLayer = memo(function DrawingLayer({ drawing, toScreen, pxPe
       d += a === b ? `M${a}h0.8` : `M${a}L${b}`;
     }
     // True to paper, within what a screen shows well when zoomed far in or out.
-    const width = p.stroke ? screenWidth(p.width, pxPerMm, thin) : 0;
+    const width = p.stroke ? penWidth(p.width, pxPerMm, thin, widths) : 0;
     if (p.images?.length) return <PenImages key={i} pen={p} toScreen={toScreen} screen={screen} />;
     if (p.texts?.length) {
       return (
@@ -80,11 +83,11 @@ export const DrawingLayer = memo(function DrawingLayer({ drawing, toScreen, pxPe
       );
     }
     return (
-      <path key={i} d={d} className={`pen pen-${p.layer.toLowerCase()}`} fill={fill ?? 'none'} fillOpacity={seen.opacity < 1 ? seen.opacity : undefined} fillRule="evenodd"
+      <path key={i} d={d} className={`pen pen-${p.layer.toLowerCase()}`} fill={wipe ? undefined : fill ?? 'none'} style={wipe ? { fill: wipe } : undefined} fillOpacity={seen.opacity < 1 ? seen.opacity : undefined} fillRule="evenodd"
         stroke={stroke ?? 'none'} strokeOpacity={line.opacity < 1 ? line.opacity : undefined} strokeWidth={width} strokeLinecap={cap} strokeLinejoin={cap === 'square' ? 'miter' : 'round'}
         strokeDasharray={dashes ? dashes.join(' ') : undefined} />
     );
-  }), [drawing, cap, toScreen, pxPerMm, onDark, minText, screen, turnDeg, thin]);
+  }), [drawing, cap, toScreen, pxPerMm, onDark, minText, screen, turnDeg, thin, widths]);
   return <g className="drawing-layer">{paths}</g>;
 });
 
@@ -115,7 +118,7 @@ function PenImages({ pen, toScreen, screen }: { pen: PenDto; toScreen: ToScreen;
         if (!crop) return null;
         const matrix = `matrix(${tr.x - tl.x} ${tr.y - tl.y} ${bl.x - tl.x} ${bl.y - tl.y} ${tl.x} ${tl.y})`;
         const href = imageUrl(img.id, data, mime);
-        const picture = <image href={href} x={0} y={0} width={1} height={1} preserveAspectRatio="none" opacity={img.opacity === 1 ? undefined : img.opacity} className="plan-orthophoto" style={img.data ? { imageRendering: 'pixelated' } : undefined} />;
+        const picture = <image href={href} x={0} y={0} width={1} height={1} preserveAspectRatio="none" opacity={img.opacity === 1 ? undefined : img.opacity} className="plan-orthophoto" style={pictureStyle(img)} />;
         if (crop === 'all') return <g key={k} transform={matrix}>{picture}</g>;
         // Only what the screen sees: a viewport over the part, in the picture's own square.
         const { u0, v0, u1, v1 } = crop;
@@ -127,4 +130,15 @@ function PenImages({ pen, toScreen, screen }: { pen: PenDto; toScreen: ToScreen;
       })}
     </g>
   );
+}
+
+/**
+ * How a picture draws: a point cloud's slice, which carries its own pixels, pixel for pixel; a picture greyed for a sheet's print
+ * colours (forum topic 611, its id marked `#print:`) smooth as the model's own, a JPEG among them greyed as it is drawn.
+ */
+export function pictureStyle(img: { id: string; data?: string; grey?: boolean }): CSSProperties | undefined {
+  const greyed = img.id.includes('#print:');
+  if (!img.data) return undefined;
+  if (!greyed) return { imageRendering: 'pixelated' };
+  return img.grey ? { filter: 'grayscale(1)' } : undefined;
 }

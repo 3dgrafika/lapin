@@ -5,7 +5,7 @@
  * precision (Project settings → Project), linked from here. Both change what the screen draws, never the model.
  */
 
-import { backdropClose } from '../../shell/Dialog';
+import { backdropClose, DialogFooter } from '../../shell/Dialog';
 import { X } from 'lucide-react';
 import { useUi } from '../../app/store';
 import { execute, useSession } from '../../engine/session';
@@ -15,6 +15,7 @@ import { SkyFields } from './SkyFields';
 import { setCameraLook, setLiveLight, setRenderProfile, useCameraLook, useLiveLight, useRenderProfile, type Bounce, type RenderProfile } from '../../viewport/render3d';
 import { exportPerfLog } from '../../viewport/perfExport';
 import { setPerfStatus, usePerfStatus } from '../../viewport/perfStats';
+import { setGraphicsMemoryMode, useGraphicsMemory, type GraphicsMemoryMode } from '../../viewport/graphicsMemory';
 import { setDynResMode, setMovingFxMode, useDynRes, useMovingFx, type DynResMode, type MovingFxMode } from '../../viewport/dynamicResolution';
 import type { SunShadows } from '../../viewport/sunCascades';
 
@@ -58,8 +59,13 @@ const MOVING: { id: DynResMode; label: string; note: string }[] = [
 ];
 
 const EFFECTS: { id: MovingFxMode; label: string; note: string }[] = [
-  { id: 'auto', label: 'Automatic', note: 'While the camera moves and a large model’s frames take long to make, the shade in corners is left out first, then the glow and, far away, small elements as at Fast; all of it again as soon as the camera stops.' },
+  { id: 'auto', label: 'Automatic', note: 'While the camera moves, the shade in corners and the glow are left out and, when a large model’s frames take long to make, far small elements are drawn as at Fast; all of it again as soon as the camera stops.' },
   { id: 'off', label: 'Off', note: 'Every effect drawn while the camera moves too.' },
+];
+
+const MEMORY: { id: GraphicsMemoryMode; label: string; note: string }[] = [
+  { id: 'auto', label: 'Automatic', note: 'On a very large window the view is drawn at a little less than the screen’s density, so that its graphics memory stays about 1 GB; on a window of up to 2000 × 1200 it is drawn at the full density.' },
+  { id: 'full', label: 'Full density', note: 'Always the screen’s full density, whatever the window’s size and the memory it takes.' },
 ];
 
 export function DisplayQualityDialog() {
@@ -70,13 +76,14 @@ export function DisplayQualityDialog() {
   const variant = useDiagram((st) => st.variant);
   const moving = useDynRes((st) => st.mode);
   const effects = useMovingFx((st) => st.mode);
+  const memory = useGraphicsMemory((st) => st.mode);
   const perfOn = usePerfStatus((st) => st.on);
   const version = useSession((st) => st.info?.engineVersion) ?? '';
   const close = () => useUi.setState({ dialog: null });
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog quality-dialog" role="dialog" aria-label="Display quality" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">Display quality</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">Display quality</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body">
           <h4 className="eyebrow">Rendering</h4>
           {RENDERING.map((c) => (
@@ -164,6 +171,16 @@ export function DisplayQualityDialog() {
             ))}
           </div>
           <p className="muted small">Kept on this computer. A still view is always drawn with every effect: the same picture either way.</p>
+          <h4 className="eyebrow" style={{ marginTop: 12 }}>Memory on large windows</h4>
+          <div role="radiogroup" aria-label="Memory on large windows" data-testid="graphics-memory">
+            {MEMORY.map((c) => (
+              <label key={c.id} className="quality-choice">
+                <input type="radio" name="graphics-memory" checked={memory === c.id} onChange={() => setGraphicsMemoryMode(c.id)} />
+                <span><strong>{c.label}</strong><span className="muted small">{c.note}</span></span>
+              </label>
+            ))}
+          </div>
+          <p className="muted small">Kept on this computer. Sheets, renders and exports are never drawn at a lower density.</p>
           <h4 className="eyebrow" style={{ marginTop: 12 }}>Performance status</h4>
           <label className="quality-choice">
             <input type="checkbox" checked={perfOn} onChange={(e) => setPerfStatus(e.target.checked)} data-testid="perf-status-toggle" />
@@ -172,10 +189,7 @@ export function DisplayQualityDialog() {
           <p className="muted small">Kept on this computer. Frames are measured only while it is on, so it costs nothing when it is off. The log holds the graphics, the display settings, counts and frame times: nothing of you or your project.</p>
           <button type="button" className="btn small" onClick={() => void exportPerfLog(version)}>Export performance log</button>
         </div>
-        <footer className="dialog-foot">
-          <span className="grow" />
-          <button type="button" className="btn primary" onClick={close}>Close</button>
-        </footer>
+        <DialogFooter mode="live" onClose={close} />
       </div>
     </div>
   );
@@ -192,7 +206,7 @@ export function DisplayPrecisionDialog() {
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog quality-dialog" role="dialog" aria-label="Display precision" data-testid="display-precision" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">Display precision</span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">Display precision</span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body">
           <p className="muted small">How the 3D view draws parts of many triangles (an imported plant, furniture, pipes) when they are far away. The model, its drawings, exports and quantities keep their full precision.</p>
           {CHOICES.map((c) => (
@@ -203,11 +217,11 @@ export function DisplayPrecisionDialog() {
           ))}
           <p className="muted small" data-testid="merged-lod-note">Fast and Balanced also leave out, far away, the edges of small elements (windows, doors, furniture) and what is only a few pixels big; Precise draws everything.</p>
         </div>
-        <footer className="dialog-foot">
+        <DialogFooter>
           <button type="button" className="btn" onClick={() => useUi.setState({ dialog: 'displayQuality' })}>Display quality…</button>
           <span className="grow" />
           <button type="button" className="btn primary" onClick={close}>Close</button>
-        </footer>
+        </DialogFooter>
       </div>
     </div>
   );

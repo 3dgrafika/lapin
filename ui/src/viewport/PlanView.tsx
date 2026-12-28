@@ -8,11 +8,11 @@
 import { membersOf, pickTarget, shownSelection, useExpansion } from '../platform/groups';
 import { drillInside, pickByMods, pickClick, pickRegion, useDrill, wholeOf } from '../platform/assemblies';
 import { modsOf, pansIn2d, regionMode, regionSelection, wheelFactor, type Mods } from '../app/navStyle';
-import { currentNavStyle } from '../app/navStyleStore';
+import { clickAddsNow, currentNavStyle, dragMovesNow } from '../app/navStyleStore';
 import { orthophotos } from './textures';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLeanCallback } from '../app/leanCallback';
-import { Compass, FileDown, Footprints, Layers, Maximize, MousePointer2, PenLine, RotateCw } from 'lucide-react';
+import { ArrowUpDown, Compass, FileDown, Footprints, Layers, MousePointer2, PenLine, RotateCw } from 'lucide-react';
 import { openContextMenu } from '../shell/ContextMenu';
 import { currentDxfProfile, dxfProfiles, profileArg, profileItems } from './dxfProfiles';
 import { selectionItems } from '../shell/selectionMenu';
@@ -20,18 +20,21 @@ import { openContextOrQuad } from '../shell/quad';
 import { viewHideItems } from '../shell/viewHideMenu';
 import { regionOf, viewSheetItems } from '../shell/browserFind';
 import { dimensionItems } from '../modules/drafting/dimensionMenu';
+import { lockedLayerNames, onLockedLayer } from './cad/lockedLayers';
+import { useLayers } from './cad/layers';
 import { noteAxisClick } from '../modules/drafting/gridDims';
 import { symbolMenuItems } from '../modules/core/symbols/symbolTools';
 import { drawOrderItems, isDrafted } from './drawOrder';
 import { num } from '../engine/model';
 import { useWalk, walkInto } from './walk';
 import { notify, select, setTool, useUi } from '../app/store';
+import { takesNode, takesPick, useSelectFilter } from '../app/selectFilter';
 import { useViewTheme } from '../app/viewTheme';
 import { usePaneActive, usePaneField } from '../app/pane';
 import { activeStorey, editSequence, execute, onUndone, query, undo, useSession } from '../engine/session';
 import { ownPlanOf, underlayViewIdOf } from './storeyPlan';
 import { useLevelXrefs, XrefCanvas } from './XrefCanvas';
-import { xrefBounds, xrefShapesNear } from './xrefs';
+import { xrefAt, xrefBounds, xrefShapesNear } from './xrefs';
 import type { NodeDto, RenderItem } from '../engine/protocol';
 import type { FaceHit, Vec2 } from '../platform/module';
 import { askPlacement, findTool, useToolTick } from '../platform/modules';
@@ -44,7 +47,7 @@ import { LiveBar, LiveBox } from './LiveBox';
 import { InPlaceText } from './inPlaceText/InPlaceText';
 import { liveBegin, liveCommit, liveCursor, liveEnd, livePoint, liveTaken, parseLength, useLive } from './liveInput';
 import { useHighlight } from '../app/highlight';
-import { isPickArea, markSelected, nearestOf, pickAllAt, pickAt, regionIds } from './planPick';
+import { isPickArea, markIds, markSelected, nearestOf, pickAllAt, pickAt, regionIds } from './planPick';
 import { dismissHeldMeasure, useMeasureHeld } from '../modules/core/measure';
 import { MeasureMarks } from '../modules/core/MeasureMarks';
 import { baseMoved, clearRefDirection, pickRefEdge, REF_COMMANDS, shapeSegments, takesRefDirection, useRefDirection } from './refDirection';
@@ -53,7 +56,7 @@ import { markPaths } from './markPaths';
 import { holdRefresh } from './tabHold';
 import { autoholdOn, clickEnds, onAutoholdCancel, releaseEnds } from '../app/autohold';
 import { markOwner } from './planPick';
-import { boxOutcome, dragTo, regionTestOf, SelectRegion, useLassoKey, type SelectDrag } from './selectDrag';
+import { boxOutcome, dragTo, regionBox, regionTestOf, SelectRegion, useLassoKey, type SelectDrag } from './selectDrag';
 import { MarqueeShape } from './MarqueeOverlay';
 import type { RegionTest } from './selectBox';
 import { fadesDrawing, inScope, pickable, pickableMarks, useScope } from '../platform/scope';
@@ -65,19 +68,21 @@ import { DrawingLayer } from './DrawingLayer';
 import { PlanOverlays } from './PlanOverlays';
 import { useShallow } from 'zustand/react/shallow';
 import { useDisplay } from '../app/display';
-import { gridSnapStep, gridStepAt, useGridScale, usePrefs } from '../app/prefs';
+import { gridSnapStep, gridStepAt, setPrefs, useGridScale, usePrefs } from '../app/prefs';
 import { exportFile, planFileName } from '../engine/files';
 import { planViewAttr } from './planMapping';
 import { basePoint, surveyPoint, fromFrame, isIdentity, setTrueNorth, toFrame, trueNorthTurn, turn, ucsOf, useLocation, useTrueNorth, viewTrueNorth } from '../app/location';
 import { UcsIcon } from './UcsIcon';
 import { drawnFrom, drawsOnDark, useDrawing } from './drawing';
 import { VIEW_KEPT } from '../shell/settingsScope';
+import { isReferenceView, shownReferenceViews, useDrawings, referenceUseIn } from './references';
+import { isViewReference, nextTraceReference, referenceViews, storeysByHeight, toggleTrace, useTraceRef } from './traceReference';
 import { setUnderlay, setViewUnderlayStyle, tintMatrix, useUnderlay, useUnderlayStyle, viewUnderlayStyle, type UnderlayStyle } from './underlay';
 import { doubleClickEdit } from './doubleClickEdit';
 import { CadOverlay } from './cad/canvas';
 import { Crosshair } from './Crosshair';
 import { placeAlong, placeAlongStepped, useStepAlong } from '../platform/anchor';
-import { setDatum, useDatum } from './datum';
+import { fromBase, setDatum, useDatum } from './datum';
 import { DatumMark } from './DatumMark';
 import { snapShapes, useCadCanvas, type Aimed, type OwnGuide } from './cad/aim';
 import { WALL_CLASSES, elementCenters, elementCurves, gridAxisShapes, wallAxes, wallAxisPoints } from './cad/elementSnaps';
@@ -88,14 +93,18 @@ import './cad/ucs';
 import './cad/plan';
 import { FOLLOW_UCS, normalizeDeg, orientationOf, screenAxes, screenCorners, setOrientation, turnOf } from './orientation';
 import { ask, numberField } from '../shell/AskBox';
-import { doubleClickStep, feedPoint, finishStep, startCommand, useCad } from './cad/session';
+import { clickPoint, doubleClickStep, feedPoint, finishStep, startCommand, useCad } from './cad/session';
 import { toolMenuItems } from './cad/toolMenu';
 import { overridePress, spendOverride } from './cad/snapOverride';
+import { canvasCursorClass, selectingGesture } from './toolCursor';
+import { takeCompound } from './cad/snapCompound';
 import { tagTargets, trackTagHover, useTagHover, viewHasTags } from './tagTarget';
 import { carryBegin, carryBy, carryEnd, carrying, useTrace } from './moveTrace';
 import type { Shape } from './cad/shapes';
-import { actualScale, clampPlanScale, planMaxScale, boundsOf, coreBounds, cropCorners, framing, middleDouble, popHistory, pushHistory, recall, remember, useZoomHost, wheelGesture, wheelZoom, type Bounds, type View2, type ZoomHost } from './zoom';
+import { actualScale, clampPlanScale, planMaxScale, boundsOf, coreBounds, cropCorners, framing, middleDouble, popHistory, pushHistory, recall, remember, lockedView, noteLockSource, subscribeLockSource, useZoomHost, wheelGesture, wheelZoom, type Bounds, type View2, type ZoomHost } from './zoom';
+import { useFlatNavigator } from './useViewNavigator';
 import { ScaleChip, ScalePicker, StructurePicker } from './ScaleChip';
+import { ViewZoom } from './ViewZoom';
 import { DASHES, onPaper, planDetail, shownAt } from './planDetail';
 import { useLineTypes } from '../modules/core/lineTypes/lineTypes';
 import { arcFromCenterStartEnd, arcLength, arcOf, arcShape, arcTangentFrom, axisLine, circleFromTwoTangentsAndPoint, isArc, middle, riseThrough, tanTanThrough, tangentAt } from './arc';
@@ -116,6 +125,9 @@ import { KeyPlan } from './KeyPlan';
 import { chainClick, chainCloseStep, closeTarget, isChain, setChainClosable, useChainClose, type ChainRun } from './chainClose';
 import { endDirection, isArcChain, isMixedChain, keepsDot, pieceTail, pointsBack, runBefore } from './chainArcs';
 import { chainBackAction, setChainBackAvailable, trailPush, trailUndone, useChainBack, type TrailEntry } from './chainTrail';
+import { isLinkedKey, useLinkedPicks, withLinked } from './linkedPicks';
+import { FirstSteps } from '../shell/FirstSteps';
+import { Docked } from '../shell/OverlayDock';
 
 type View = View2; // scale = px per metre
 /** Pixels per metre: from a site of kilometres (a railway, a road) to a detail. */
@@ -145,6 +157,8 @@ export function PlanView() {
   // Shared with sections and set by F6 as well (viewport/datum.ts, forum topic 226).
   const refPt = useDatum((d) => d.pt);
   const refMode = useDatum((d) => d.mode);
+  // A command asking for a point: From's base is marked for it as for a tool (forum topic 538).
+  const cadAsks = useCad((s) => s.step?.want === 'point');
   const setRefPt = (p: Vec2 | null) => setDatum(p, 'polar');
   const [pickRef, setPickRef] = useState(false);
   // A shaped outline's edges as drawn (forum topic 97): edge i's rise, from pts[i] to pts[i + 1].
@@ -168,7 +182,7 @@ export function PlanView() {
   const lang = useLang((s) => s.lang); // its reason, written by the cursor, in the language the interface speaks
   const [ortho, setOrtho] = useState(false);
   /** A press: where, the view then, whether it moved; `carry`: the selection it was pressed on (a drag moves it, or copies it with Ctrl), from `base` (the press, snapped). */
-  const drag = useRef<{ x: number; y: number; view: View; moved: boolean; carry?: string[]; copy?: boolean; base?: Vec2; pan?: boolean } | null>(null);
+  const drag = useRef<{ x: number; y: number; view: View; moved: boolean; carry?: string[]; copy?: boolean; base?: Vec2; pan?: boolean; /** Pressed on an element that is not selected, to be moved: selected when the drag starts (reports #275, #313). */ pre?: string } | null>(null);
   /** A selection box or lasso being dragged (screen px): left to right a window, right to left crossing; Space turns the box into a lasso. */
   const [box, setBox] = useState<SelectDrag | null>(null);
   useLassoKey(!!box, setBox);
@@ -202,14 +216,35 @@ export function PlanView() {
   // A site plan or a location plan (docs/site-plans.md): the whole model from above, so no reference level or view range of its own.
   const siteView = ownPlan && typeof nodes.get(ownPlan)?.props.site === 'string' ? nodes.get(ownPlan)! : null;
   // The level's linked DXFs (File → Link DXF…, decision 2400): drawn from their tiles under the drawing, snapped to near the cursor.
-  const xrefs = useLevelXrefs(storey && !siteView ? storey.id : null);
+  const levelXrefs = useLevelXrefs(storey && !siteView ? storey.id : null);
+  // A plan's own row for a linked DXF (forum topic 270): hidden here, its opacity, over the drawing.
+  const xrefUse = (id: string) => { const l = nodes.get(id); return l ? referenceUseIn(ownPlan ? nodes.get(ownPlan) : undefined, l) : null; };
+  // Only the plan's rows change what is shown: an edit elsewhere leaves the linked drawing as it was (it is never redrawn by one).
+  const planRefsKey = JSON.stringify((ownPlan ? nodes.get(ownPlan)?.props.references : null) ?? null);
+  const { xrefs, underXrefs, overXrefs, xrefOpacity } = useMemo(() => {
+    const shown = levelXrefs.filter((x) => xrefUse(x.id)?.visible !== false);
+    const op: Record<string, number> = {};
+    for (const x of shown) op[x.id] = xrefUse(x.id)?.opacity ?? 1;
+    return { xrefs: shown, underXrefs: shown.filter((x) => !xrefUse(x.id)?.over), overXrefs: shown.filter((x) => xrefUse(x.id)?.over), xrefOpacity: op };
+  }, [levelXrefs, planRefsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const xrefOpacityOf = useMemo(() => (id: string) => xrefOpacity[id] ?? 1, [xrefOpacity]);
   // Another storey beneath this one, faded: seen and snapped to, never picked.
   // The reference level: the plan's own view's (kept with the project), else the one remembered in this browser for the level.
   const remembered = useUnderlay((u) => (storey ? u.of[storey.id] : undefined));
   const ownUnder = ownPlan ? nodes.get(ownPlan)?.props.underlay : undefined;
   const underId = typeof ownUnder === 'string' ? ownUnder : ownPlan ? undefined : remembered;
-  const under = underId && underId !== storey?.id && nodes.get(underId) && !(ownPlan && typeof nodes.get(ownPlan)?.props.site === 'string') ? underId : null;
-  const underDrawing = useDrawing(under ? underlayViewIdOf(nodes, under) : null);
+  const under = underId && underId !== storey?.id && underId !== ownPlan && nodes.get(underId) && !(ownPlan && typeof nodes.get(ownPlan)?.props.site === 'string') ? underId : null;
+  // Trace (forum topics 436, 270): the reference hidden or shown again for the session, one key or the bar's button; nothing kept.
+  const traceKey = ownPlan ?? (storey ? `plan:${storey.id}` : 'plan:none');
+  const traceOff = useTraceRef((t) => !!t.off[traceKey]);
+  // The reference is a level (its plan as shown) or, since stage 4, any other plan view or a reference. A plan's model only,
+  // none of its annotations (forum topic 421, §5c: no second grid); a reference (a drafting view) is drawn whole by the engine.
+  const underDrawing = useDrawing(under && !traceOff ? (isViewReference(nodes, under) ? under : underlayViewIdOf(nodes, under)) : null, true, true);
+  // The references this plan shows (forum topic 270): their own drawings, under or over this one, with their opacity.
+  const planNode = ownPlan ? nodes.get(ownPlan) : undefined;
+  const refViewsKey = useMemo(() => { const o: string[] = []; for (const n of nodes.values()) if (isReferenceView(n)) o.push(n.id); return o.join('|'); }, [nodes]);
+  const refUses = useMemo(() => shownReferenceViews(nodes, planNode), [planRefsKey, refViewsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const refDrawings = useDrawings(refUses.map((r) => r.id));
   // Its look (a tint colour, its opacity; forum topic 436), kept with the plan's view (decision 2591); a plan whose view keeps none
   // shows what this browser remembered for it before (by its view's id, else its level's), adopted into the view at its first change.
   const legacyStyle = useUnderlayStyle((u) => u.of[ownPlan ?? (storey ? storey.id : 'none')]);
@@ -223,6 +258,19 @@ export function PlanView() {
     // The draft stays drawn until the view's new look comes back (or the change is refused), so it does not flash back.
     void setViewUnderlayStyle(ownPlan ?? `plan:${storey.id}`, keptStyle, patch, ownPlan ? null : remembered).catch(() => null).finally(() => setDraftStyle(null));
   };
+  /** The Trace reference stepped: the level below, the level above, none (kept with the plan as the Underlay list keeps it). */
+  const cycleTrace = () => {
+    if (!storey) return;
+    const next = nextTraceReference(storeysByHeight(nodes), storey.id, under);
+    if (ownPlan) void execute('view.setUnderlay', { id: ownPlan, storeyId: next });
+    else setUnderlay(storey.id, next);
+    if (traceOff) toggleTrace(traceKey);
+  };
+  // The keys (app.trace, app.traceCycle) act on the plan in front.
+  const traceToggleN = useTraceRef((t) => t.toggleN);
+  const traceCycleN = useTraceRef((t) => t.cycleN);
+  useEffect(() => { if (traceToggleN > 0 && active) { if (under) toggleTrace(traceKey); else cycleTrace(); } }, [traceToggleN]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (traceCycleN > 0 && active) cycleTrace(); }, [traceCycleN]); // eslint-disable-line react-hooks/exhaustive-deps
   // The view (centre, zoom) is remembered per plan for the session, so the tab comes back as it was left.
   const key = ownPlan ?? (storey ? `plan:${storey.id}` : 'plan:none');
   const [view, setView] = useState<View>(() => recall<View>(key) ?? { cx: 4, cy: 2, scale: 60 });
@@ -231,7 +279,17 @@ export function PlanView() {
   // The view held is the key's only once it was recalled or framed for it: another plan's framing (a new plan view
   // opened from one zoomed in, 318 %) is never remembered as this one's (decision 399).
   const viewKey = useRef<string | null>(recall<View>(key) ? key : null);
-  useEffect(() => { if (viewKey.current === key) remember(key, view); }, [key, view]);
+  useEffect(() => { if (viewKey.current === key) { remember(key, view); noteLockSource(key, view, usePrefs.getState().lockPlanOptOut); } }, [key, view]);
+  // Live sync in Split View (forum topic 561): when Lock view between plans is on and another plan pans/zooms, follow it.
+  useEffect(() => subscribeLockSource((src) => {
+    const prefs = usePrefs.getState();
+    if (!prefs.lockPlanViews || prefs.lockPlanOptOut.includes(key) || src.key === key) return;
+    setView((cur) => (
+      Math.abs(cur.cx - src.view.cx) < 1e-6 &&
+      Math.abs(cur.cy - src.view.cy) < 1e-6 &&
+      Math.abs(cur.scale - src.view.scale) < 1e-6
+    ) ? cur : { ...src.view });
+  }), [key]);
   /** A zoom the user can come back from (ZP). */
   const go = useLeanCallback((v: View) => { setView((old) => { pushHistory(key, old); return v; }); }, [key]);
 
@@ -339,6 +397,8 @@ export function PlanView() {
     // A device's reach (a hydrant's 26 m) does not widen the frame.
     for (const r of items) if (!only || only.has(r.nodeId)) for (const it of r.plan) if (it.kind !== 'reach') for (let i = 0; i + 1 < it.points.length; i += 2) pts.push({ x: it.points[i], y: it.points[i + 1] });
     for (const m of drawing?.marks ?? []) if (!only || only.has(m.id)) for (let k = 0; k + 1 < m.segments.length; k += 2) pts.push({ x: m.segments[k], y: m.segments[k + 1] });
+    // The links held apart, by their boxes (their elements' marks are not in the drawing: decision 4490).
+    for (const l of drawing?.links ?? []) if (!only || only.has(l.id)) pts.push({ x: l.box[0], y: l.box[1] }, { x: l.box[2], y: l.box[3] });
     // A point cloud's slice (decision 396) is what the plan shows of it.
     if (!only && clouds) for (const p of drawing?.pens ?? []) for (const img of p.images ?? []) if (img.id.startsWith('pointcloud:')) for (let k = 0; k + 1 < img.corners.length; k += 2) pts.push({ x: img.corners[k], y: img.corners[k + 1] });
     // A linked DXF's extent, as a cloud's slice: framed with everything, alone on a plan with nothing else.
@@ -358,6 +418,7 @@ export function PlanView() {
     const add = (pts: ArrayLike<number>) => { const b = boundsOf(pairs(pts)); if (b) out.push(b); };
     for (const r of items) { const pts: number[] = []; for (const it of r.plan) if (it.kind !== 'reach') for (let i = 0; i < it.points.length; i++) pts.push(it.points[i]); if (pts.length >= 2) add(pts); }
     for (const m of drawing?.marks ?? []) if (m.segments.length >= 2) add(m.segments);
+    for (const l of drawing?.links ?? []) add(l.box);
     if (clouds) for (const p of drawing?.pens ?? []) for (const img of p.images ?? []) if (img.id.startsWith('pointcloud:')) add(img.corners);
     const xb = clouds ? xrefBounds(xrefs) : null;
     if (xb) out.push(xb);
@@ -397,6 +458,9 @@ export function PlanView() {
     if (!measured) return;
     const r = recall<View>(key);
     viewKey.current = key;
+    // Lock view between plans: the last plan's centre and zoom, over a remembered view (decision 3869).
+    const locked = lockedView(usePrefs.getState().lockPlanViews, key, usePrefs.getState().lockPlanOptOut);
+    if (locked) { autoFit.current = null; setView(locked); return; }
     if (r) { autoFit.current = null; setView(r); return; }
     const v = frameRef.current();
     autoFit.current = { key, view: v, drawn: !!drawingRef.current };
@@ -423,9 +487,33 @@ export function PlanView() {
     zoomWindow: (a, b) => go(frameOn([a, b], 0.95, 0.02, planMaxScale(shownScale))),
     actual: () => go({ ...view, scale: clampScale(actualScale(drawing?.scale ?? 100)) }),
     zoomBy: (f) => go({ ...view, scale: clampScale(view.scale * f) }),
+    // A turned plan has its box on the screen's axes, not the plan's: Left, Right and Dynamic wait for it.
+    visible: () => (rot === 0 && size.w > 0 && size.h > 0 ? { view, w: size.w, h: size.h } : null),
+    setView: (v) => go({ ...v, scale: clampScale(v.scale) }),
     previous: () => { const p = popHistory<View>(key); if (!p) return false; setView(p); return true; },
   };
   useZoomHost(active, host);
+  // A navigation provider's device (useViewNavigator.ts, SDK 1.6) pans and zooms the plan as the screen shows it (turned to
+  // true north or its orientation), not as steps of the zoom history.
+  useFlatNavigator(active, svgRef, {
+    get: () => {
+      if (!(size.w > 0 && size.h > 0)) return null;
+      const c = turn({ x: view.cx, y: view.cy }, rot);
+      return { cx: c.x, cy: c.y, scale: view.scale, w: size.w, h: size.h };
+    },
+    set: (v) => {
+      const scale = clampScale(v.scale);
+      const c = turn({ x: v.cx, y: v.cy }, -rot);
+      setView((old) => ({ ...old, cx: c.x, cy: c.y, scale }));
+      return { cx: v.cx, cy: v.cy, scale };
+    },
+    bounds: () => {
+      const b = extent();
+      if (!b) return null;
+      const q = corners(b).map((p) => turn(p, rot));
+      return [Math.min(...q.map((p) => p.x)), Math.min(...q.map((p) => p.y)), Math.max(...q.map((p) => p.x)), Math.max(...q.map((p) => p.y))];
+    },
+  });
   const middleTwice = useRef(middleDouble());
   const wheelBurst = useRef(0);
   const wheelMode = useRef(wheelGesture());
@@ -437,6 +525,8 @@ export function PlanView() {
   // What the selection draws highlighted: a group's members with it.
   const expansion = useExpansion((s) => s.version);
   // eslint-disable-next-line react-hooks/exhaustive-deps
+  // A drafted item on a locked layer is selected but dimmed and dashed (forum topic 540): it cannot be edited.
+  const lockedLayers = lockedLayerNames(useLayers());
   const shown = useMemo(() => shownSelection(selected, nodes, relations), [selected, nodes, relations, expansion]);
   const shownList = useMemo(() => [...shown], [shown]);
   // What the selected or hovered tags tag, and what the TAG command hovers (report #130).
@@ -444,11 +534,22 @@ export function PlanView() {
   const targets = useMemo(() => tagTargets(selected, nodes, tagHover), [selected, nodes, tagHover]);
   const targetList = useMemo(() => [...targets], [targets]);
   const anyTags = useMemo(() => viewHasTags(nodes, ownPlan ?? (storey ? `plan:${storey.id}` : null)), [nodes, ownPlan, storey]);
+  // The elements of links held apart: their pick marks asked near the cursor and for the selection and the tags' targets (decision 4490).
+  const linked = useLinkedPicks(ownPlan ?? (storey ? `plan:${storey.id}` : null), drawing, nodes, view.scale, useMemo(() => [...selected, ...targetList], [selected, targetList]));
+  /** The drawing's marks with the linked ones near the cursor: what the plain selection and the tag tool pick from (decision 4491). */
+  const linkedMarks = useMemo(() => withLinked(drawing?.marks, linked.marks), [drawing, linked.marks]);
   // Drilled into a whole (platform/assemblies.ts): what is outside it dimmed, as an edit scope's is (more lightly).
   const drillPath = useDrill((st) => st.path);
   const drillOn = useDisplay((st) => st.drillSelect);
   const inside = useMemo(() => (drillOn && !scope ? drillInside(drillPath, selected, nodes, relations) : null), [drillOn, scope, drillPath, selected, nodes, relations]);
   const pickItems = useMemo(() => (scope ? snapItems.filter((r) => pickable(nodes.get(r.nodeId))) : snapItems), [scope, snapItems, nodes]);
+  // The selection filter (the Select menu in the status bar, forum topic 643): what the plain selection's click, hover and Tab may take.
+  const selectFilter = useSelectFilter();
+  const plainItems = useMemo(() => pickItems.filter((r) => { const n = nodes.get(r.nodeId); return !n || takesNode(n, selectFilter); }), [pickItems, nodes, selectFilter]);
+  const plainMarks = useMemo(() => {
+    const keep = (list: typeof linkedMarks) => list?.filter((m) => takesPick(m.id, nodes, selectFilter));
+    return { own: keep(drawing?.marks), linked: selectFilter.linked ? keep(linkedMarks) : keep(drawing?.marks) };
+  }, [drawing, linkedMarks, nodes, selectFilter]);
   // What this plan hides, for Properties' note on an element selected from a list (decision 498).
   const paneKey = useRef(`plan:${Math.random().toString(36).slice(2)}`).current;
   useEffect(() => {
@@ -458,15 +559,24 @@ export function PlanView() {
   useEffect(() => () => clearShown(paneKey), [paneKey]);
   // Tab over several elements lights the next one, and a click takes it (forum topic 105: pickCycle.ts).
   const cycleKey = useRef(`plan-cycle:${Math.random().toString(36).slice(2)}`).current;
-  const pick = useLeanCallback((p: Vec2, types?: string[]): NodeDto | null => {
+  /** What a click at `p` takes; `withLinks`: a linked element too (the plain selection's and the tag tool's: decision 4491, never a tool's). */
+  const pick = useLeanCallback((p: Vec2, types?: string[], withLinks = false): NodeDto | null => {
     {
       const id = cycledId(usePickCycle.getState().cycle, cycleKey, p, 3 / view.scale);
-      const hit = id && inScope(id, nodes) ? markOwner(id, nodes) : null;
+      const hit = id && inScope(id, nodes) && (withLinks || !isLinkedKey(id, nodes)) ? markOwner(id, nodes) : null;
       if (hit && (!types || types.includes('*') || types.includes(hit.owner.type))) return hit.pick === hit.owner.id ? hit.owner : { ...hit.owner, id: hit.pick, name: `Axis ${hit.pick.slice(hit.pick.indexOf('#') + 1)}` };
     }
-    // In an edit scope, only its own marks (a sketch board's lines, forum topic 430); the rest stays to snap to.
-    return pickAt(p, 6 / view.scale, pickItems, nodes, pickableMarks(drawing?.marks, nodes), types, ceilingPlan);
-  }, [pickItems, nodes, view.scale, drawing, scope, cycleKey, ceilingPlan]);
+    // In an edit scope, only its own marks (a sketch board's lines, forum topic 430); the rest stays to snap to. The plain
+    // selection (no tool, no command) takes only what the selection filter lets it (forum topic 643): what it leaves out is passed over.
+    const plain = !types && !tool?.gesture && !useCad.getState().step;
+    const hit = plain
+      ? pickAt(p, 6 / view.scale, plainItems, nodes, pickableMarks(withLinks ? plainMarks.linked : plainMarks.own, nodes), undefined, ceilingPlan)
+      : pickAt(p, 6 / view.scale, pickItems, nodes, pickableMarks(withLinks && !types ? linkedMarks : drawing?.marks, nodes), types, ceilingPlan);
+    if (hit || scope || !xrefs.length || (types && !types.includes('*') && !types.includes('LapinLink'))) return hit;
+    // Nothing of the model there: a linked DXF's line picks the link, one object (in-app report #274).
+    const x = xrefAt(xrefs, p, 4 / view.scale);
+    return x && !(plain && !takesPick(x, nodes, selectFilter)) ? nodes.get(x) ?? null : null;
+  }, [selectFilter, pickItems, plainItems, plainMarks, nodes, view.scale, drawing, linkedMarks, scope, cycleKey, ceilingPlan, xrefs, tool]);
 
   // ─── Gestures ────────────────────────────────────────────────────────────
 
@@ -490,8 +600,9 @@ export function PlanView() {
     // A chain's or an outline's first point, to come back to and close it (forum topic 360).
     if (chainStart) o.push({ type: 'line', a: chainStart, b: chainStart });
     if (underDrawing) o.push(...snapShapes(underDrawing).shapes);
+    for (const d of Object.values(refDrawings)) o.push(...snapShapes(d).shapes);
     return o;
-  }, [snapItems, snapPoints, markSnaps, toolSnaps, underDrawing, chainStart]);
+  }, [snapItems, snapPoints, markSnaps, toolSnaps, underDrawing, chainStart, refDrawings]);
   const planViewOf = storey ? ownPlan ?? `plan:${storey.id}` : null;
   // The plan's scale: its view's (shown with modelling lines too, when no drawing is asked for), else its drawing's.
   const shownScale = Number((ownPlan ? nodes.get(ownPlan)?.props.scale : undefined) ?? drawing?.scale ?? 100);
@@ -510,7 +621,7 @@ export function PlanView() {
   /** Everything selectable a region takes in this plan (a window or crossing polygon, a marquee). */
   const planInRegion = (takes: RegionTest) => regionIds(takes, pickItems, nodes, pickableMarks(drawing?.marks, nodes));
   const { aim, acquire } = useCadCanvas({
-    viewId: planViewOf, drawing, extra, scale: view.scale, pickAny: (p) => pick(p)?.id ?? null, pickModel: (p) => pick(p, ['*'])?.id ?? null, outlines,
+    viewId: planViewOf, drawing, extra, scale: view.scale, pickAny: (p, o) => pick(p, undefined, !!o?.linked)?.id ?? null, pickModel: (p) => pick(p, ['*'])?.id ?? null, outlines,
     inRegion: planInRegion, axes, turn: rot,
     wallAxes: snapWallAxes, gridAxes: snapGridAxes, curves: snapCurves,
     near: xrefs.length ? (p, tol) => xrefShapesNear(xrefs, p, tol) : undefined,
@@ -755,7 +866,10 @@ export function PlanView() {
   const click = useLeanCallback((p0: Vec2, raw: Vec2, add: boolean, typed0?: number, leaf = false, mods?: Mods) => {
     // A typed length, angle, width or height holds: the click gives the direction only, as the preview showed.
     const taken = liveTaken(p0);
-    const p = taken?.point ?? p0;
+    // The override menu's compound snaps (temporary track point, From, Mid between 2 points, .X/.Y): a click they take places nothing.
+    const compound = takeCompound(taken?.point ?? p0);
+    if (compound.consumed) { if (compound.track) acquire(compound.track); if (compound.base) fromBase(compound.base); return; }
+    const p = compound.point;
     const typed = typed0 ?? taken?.typed;
     // Parallel or Perpendicular armed (forum topic 358): this click picks the reference edge, it places no point.
     if (useRefDirection.getState().arming && refServed) {
@@ -765,15 +879,15 @@ export function PlanView() {
     }
     // A drafting command takes the click: a snapped point, or what lies under the cursor.
     const step = useCad.getState().step;
-    if (step) { void feedPoint(step.want === 'pick' || step.want === 'select' ? raw : p, undefined, step.snap ? p : undefined); acquire(p); return; }
+    if (step) { void feedPoint(clickPoint(step, raw, p), undefined, step.snap ? p : undefined); acquire(p); return; }
     if (tool?.gesture) acquire(p);
     if (!tool?.gesture) {
       // A member of a group picks the group (docs/groups.md); drilling, a part its wholes first (platform/assemblies.ts).
-      const hitId = pick(raw)?.id;
+      const hitId = pick(raw, undefined, true)?.id;
       // A plain click on a side of what is already selected: its edge palette (forum topic 375), not the pick again.
       if (hitId && !add && !leaf && !(mods && (mods.shift || mods.ctrl || mods.alt)) && useUi.getState().selected.includes(hitId) && edgeAlong.current?.(raw)) return;
       noteAxisClick(hitId, raw);
-      if (mods) pickByMods(hitId, mods, currentNavStyle()); else pickClick(hitId, { add, leaf });
+      if (mods) pickByMods(hitId, mods, currentNavStyle(), clickAddsNow()); else pickClick(hitId, { add, leaf });
       return;
     }
     const g = tool.gesture;
@@ -1010,7 +1124,12 @@ export function PlanView() {
     ids: (at) => {
       if (!cycleOpen(tool?.gesture?.kind, cadStep?.want, !!(drag.current || editor.dragging))) return [];
       const types = tool?.gesture && 'types' in tool.gesture ? tool.gesture.types : undefined;
-      const all = withFirst(pickAt(at, 6 / view.scale, pickItems, nodes, scope ? undefined : drawing?.marks, types, ceilingPlan)?.id, pickAllAt(at, 6 / view.scale, pickItems, nodes, scope ? undefined : drawing?.marks, ceilingPlan));
+      // The linked elements only for the plain selection and the tag tool (decision 4491).
+      const step = useCad.getState().step;
+      const marks = scope ? undefined : !tool?.gesture && (!step || step.linked) ? linkedMarks : drawing?.marks;
+      const plain = !tool?.gesture && !step;
+      const items = plain ? plainItems : pickItems, near = plain && marks ? (marks === linkedMarks ? plainMarks.linked : plainMarks.own) : marks;
+      const all = withFirst(pickAt(at, 6 / view.scale, items, nodes, near, types, ceilingPlan)?.id, pickAllAt(at, 6 / view.scale, items, nodes, near, ceilingPlan));
       return types && !types.includes('*') ? all.filter((id) => { const n = nodes.get(id.includes('#') ? id.slice(0, id.indexOf('#')) : id); return !!n && types.includes(n.type); }) : all;
     },
     tol: () => 3 / view.scale,
@@ -1026,10 +1145,11 @@ export function PlanView() {
   useEffect(() => {
     // Tab lit another candidate: it takes the pre-highlight (the next move of the pointer gives it back to what is under it).
     if (!cycle || cycle.key !== cycleKey) return;
-    const hit = pick(cycle.at);
+    const step = useCad.getState().step;
+    const hit = pick(cycle.at, undefined, !tool?.gesture && (!step || !!step.linked));
     const id = hit ? pickTarget(hit.id) ?? hit.id : null;
     setHoverId((cur) => (cur === id ? cur : id));
-  }, [cycle, cycleKey, pick]);
+  }, [cycle, cycleKey, pick, tool]);
   useEffect(() => () => setCycleSource(null, cycleKey), [cycleKey]);
 
   /** A body drag held by autohold (issue 86) ends at a left click: where the pointer is, its snap, or the typed values. */
@@ -1051,16 +1171,19 @@ export function PlanView() {
     if (editor.onPointerDown(e)) return;
     // Pressed on what is selected, with no tool or command running: a drag carries the selection.
     let carry: string[] | undefined;
+    let pre: string | undefined;
     if (e.button === 0 && !tool?.gesture && !useCad.getState().step) {
       const rect = svgRef.current!.getBoundingClientRect();
+      // A linked element is never carried (decision 4491): it moves only with its link.
       const hit = pick(toWorld(e.clientX - rect.left, e.clientY - rect.top));
-      const sel = useUi.getState().selected;
+      const sel = useUi.getState().selected.filter((id) => !isLinkedKey(id, nodes));
       if (hit && sel.includes(hit.id)) carry = sel;
+      else if (hit && !tool && dragMovesNow(modsOf(e))) { pre = pickTarget(hit.id) ?? hit.id; carry = [pre]; }
     }
     const base = carry ? snapAt(e.clientX, e.clientY).point : undefined;
     // A drag tool (a contour dragged): the press is its first point, whatever follows.
     if (e.button === 0 && tool?.gesture?.kind === 'twoPoints' && tool.gesture.drag && !useCad.getState().step) setPts([snapAt(e.clientX, e.clientY).point]);
-    drag.current = { x: e.clientX, y: e.clientY, view, moved: false, carry, copy: e.altKey || e.ctrlKey || e.metaKey, base, pan: pansIn2d(currentNavStyle(), e.button, modsOf(e)) };
+    drag.current = { x: e.clientX, y: e.clientY, view, moved: false, carry, pre, copy: e.altKey || e.ctrlKey || e.metaKey, base, pan: pansIn2d(currentNavStyle(), e.button, modsOf(e)) };
   };
   const onPointerMove = (e: React.PointerEvent) => {
     if (peers.length) { const rect = svgRef.current!.getBoundingClientRect(); const w = toWorld(e.clientX - rect.left, e.clientY - rect.top); reportPresence({ cursor: [w.x, w.y] }); }
@@ -1080,6 +1203,8 @@ export function PlanView() {
       }
       // Left drag on the selection: carried as a move grip carries it (the trace from the press, the readout, snaps from the base).
       if (d.moved && (e.buttons === 1 || autoholdOn()) && d.carry && d.base) {
+        // Pressed on what was not selected: it is selected as the drag starts, and what that takes in (its group) is what moves.
+        if (d.pre) { pickByMods(d.pre, { shift: false, ctrl: false, alt: false }, currentNavStyle(), false); d.carry = useUi.getState().selected; d.pre = undefined; }
         if (!carrying()) {
           const host = useCad.getState().host;
           const { carry: ids, base, copy } = d;
@@ -1098,6 +1223,7 @@ export function PlanView() {
     }
     setHover(constrained(snapAt(e.clientX, e.clientY, pts[pts.length - 1] ?? useCad.getState().step?.base ?? undefined)));
     { const r = svgRef.current!.getBoundingClientRect(); rawHover.current = toWorld(e.clientX - r.left, e.clientY - r.top); }
+    linked.near(rawHover.current);
     setCycleSource(cycleSource.current);
     { const c = usePickCycle.getState().cycle; if (c && !cycledId(c, cycleKey, rawHover.current!, 3 / view.scale)) clearCycle(); }
     holdRefresh();
@@ -1112,8 +1238,11 @@ export function PlanView() {
     {
       // Idle, or a step asking for a pick or a selection: what a click would take is lit (the same pick the click uses: decision 498).
       const step = useCad.getState().step;
-      const idle = useHighlight.getState().preselect && !tool?.gesture && !d && !editor.dragging && (!step || (step.want === 'pick' && !step.highlight) || step.want === 'select');
-      const hit = idle ? pick(rawHover.current) : null;
+      // A tool that only selects (forum topic 530) lights what its click would take, among the classes it works on; a face tool lights its own face.
+      const g = tool?.gesture;
+      const selecting = !!g && g.kind !== 'face' && selectingGesture(g, pts.length);
+      const idle = useHighlight.getState().preselect && (!g || selecting) && !d && !editor.dragging && (!step || (step.want === 'pick' && !step.highlight) || step.want === 'select');
+      const hit = idle ? pick(rawHover.current, selecting && g && 'types' in g ? g.types : undefined, !g && (!step || !!step.linked)) : null;
       const id = hit ? pickTarget(hit.id) ?? hit.id : null;
       setHoverId((cur) => (cur === id ? cur : id));
     }
@@ -1134,7 +1263,7 @@ export function PlanView() {
           });
       }
     }
-    trackTagHover(rawHover.current, { pickElement: (q) => pick(q)?.id ?? null, pickTag: (q) => pick(q, ['IfcAnnotation'])?.id ?? null, anyTags, busy: !!tool?.gesture || !!d });
+    trackTagHover(rawHover.current, { pickElement: (q) => pick(q, undefined, true)?.id ?? null, pickTag: (q) => pick(q, ['IfcAnnotation'])?.id ?? null, anyTags, busy: !!tool?.gesture || !!d });
   };
   const onPointerUp = (e: React.PointerEvent) => {
     if (editor.onPointerUp()) return;
@@ -1236,12 +1365,26 @@ export function PlanView() {
   };
   /** What a selection box or lasso takes: inside it wholly (a window, dragged to the right) or touching it (crossing, to the left). */
   const selectBox = (b: SelectDrag, e: React.PointerEvent): 'click' | 'done' => {
-    const ids = pickRegion(regionIds(regionTestOf(b, toWorld), pickItems, nodes, pickableMarks(drawing?.marks, nodes)));
+    const takes = regionTestOf(b, toWorld);
+    const ids = pickRegion(regionIds(takes, pickItems, nodes, pickableMarks(drawing?.marks, nodes)));
     const outcome = boxOutcome(b, ids.length);
     if (outcome === 'click') return 'click';
-    if (outcome === 'keep') return 'done';
     // How it joins the selection is the navigation style's (Shift adds in Lapin's; Ctrl adds and Shift removes in Revit's); a command asking for a selection collects.
-    const next = regionSelection(useUi.getState().selected, ids, useCad.getState().step ? 'add' : regionMode(currentNavStyle(), modsOf(e)));
+    const step = useCad.getState().step;
+    const mode = step ? 'add' : regionMode(currentNavStyle(), modsOf(e));
+    // The plain selection's box takes linked elements too, asked of the engine for the box (decision 4490): added when they come.
+    if (linked.held && !step && !tool?.gesture && !scope) {
+      const [lo, hi] = regionBox(b, toWorld);
+      void linked.inBox(lo, hi).then((marks) => {
+        const more = pickRegion(markIds(takes, nodes, marks)).filter((id) => isLinkedKey(id, nodes));
+        if (!more.length) return;
+        // Added to what the box took of the project's own (a box with none of them replaces the selection with the linked ones).
+        const next = regionSelection(useUi.getState().selected, more, mode === 'replace' && outcome !== 'keep' ? 'add' : mode);
+        useUi.setState({ selected: next, selection: next[next.length - 1] ?? null });
+      });
+    }
+    if (outcome === 'keep') return 'done';
+    const next = regionSelection(useUi.getState().selected, ids, mode);
     useUi.setState({ selected: next, selection: next[next.length - 1] ?? null });
     return 'done';
   };
@@ -1296,8 +1439,11 @@ export function PlanView() {
     if ((max.x - min.x) / step > 2000 || (max.y - min.y) / step > 2000) return lines;
     const seg = (a: Vec2, b: Vec2) => { const p = toScreen(W(a)), q = toScreen(W(b)); return `M${p.x.toFixed(1)},${p.y.toFixed(1)}L${q.x.toFixed(1)},${q.y.toFixed(1)}`; };
     const isMajor = (v: number) => every > 1 || Math.round(v / step) % major === 0;
-    for (let x = Math.floor(min.x / step) * step; x <= max.x; x += step) lines.push({ d: seg({ x, y: min.y }, { x, y: max.y }), major: isMajor(x) });
-    for (let y = Math.floor(min.y / step) * step; y <= max.y; y += step) lines.push({ d: seg({ x: min.x, y }, { x: max.x, y }), major: isMajor(y) });
+    // By index, not by adding the step: far from the origin (a wall thousands of km long, report #316) x + step can round
+    // back to x, and the loop would never end.
+    const x0 = Math.floor(min.x / step), y0 = Math.floor(min.y / step);
+    for (let i = 0; i <= 2001 && (x0 + i) * step <= max.x; i++) { const x = (x0 + i) * step; lines.push({ d: seg({ x, y: min.y }, { x, y: max.y }), major: isMajor(x) }); }
+    for (let i = 0; i <= 2001 && (y0 + i) * step <= max.y; i++) { const y = (y0 + i) * step; lines.push({ d: seg({ x: min.x, y }, { x: max.x, y }), major: isMajor(y) }); }
     return lines;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, size, measured, toScreen, toWorld, gridPrefs, ucsKey, axes]);
@@ -1577,11 +1723,18 @@ export function PlanView() {
   }, [tool, pts, drawnTo?.x, drawnTo?.y, storey?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => setDrawnPath(null), []);
 
-  const marker = hover && (tool?.gesture || editor.dragging || cadStep?.want === 'point' || cadStep?.snap || dragTrace) ? toScreen(hover.point) : null;
+  const marker = hover && (tool?.gesture || editor.dragging || cadStep?.want === 'point' || cadStep?.snap || cadStep?.highlight || dragTrace) ? toScreen(hover.point) : null;
   const obOpen = useOnboarding((s) => s.open && s.sandbox);
   const workspace = useInterface((s) => s.workspace);
   const ghostTargets = obOpen ? missionTargets(workspace) : [];
   const precisionTools = usePrefs((p) => p.precisionTools);
+  const lockOn = usePrefs((p) => p.lockPlanViews);
+  const lockOptOut = usePrefs((p) => p.lockPlanOptOut.includes(key));
+  const setLockOptOut = (out: boolean) => {
+    const cur = usePrefs.getState().lockPlanOptOut.filter((k) => k !== key);
+    setPrefs({ lockPlanOptOut: out ? [...cur, key] : cur });
+    if (!out) noteLockSource(key, view, usePrefs.getState().lockPlanOptOut);
+  };
   const showArcCenters = usePrefs((p) => p.showArcCenters);
   const magnets = useMemo(() => {
     if (!precisionTools || !hover || !tool?.gesture || !storey) return [];
@@ -1591,87 +1744,112 @@ export function PlanView() {
 
   return (
     <div className="view-pane">
-      <div className="view-toolbar">
-{(drawing?.lineworkOrphans?.length ?? 0) > 0 && ownPlan && (
-          <button type="button" className="chip warn" title="The edges they were on are gone: remove them" onClick={() => void execute('view.lineworkReset', { id: ownPlan, orphans: true })}>
-            {drawing!.lineworkOrphans!.length} line edit(s) lost their edge · clean
-          </button>
-        )}
-                {(drawing?.problems?.length ?? 0) > 0 && (
-          <button type="button" className="chip warn" title="The view range is out of order" onClick={() => useUi.setState({ dialog: 'viewRange' })}>view range: {drawing!.problems!.length} problem(s)</button>
-        )}
-        {storey && !siteView && <select className={`chip underlay-pick${under ? ' on' : ''}`} title="Underlay: another level's plan beneath this one, faded, to snap to" aria-label="Underlay"
-          value={under ?? ''} onChange={(e) => { if (ownPlan) void execute('view.setUnderlay', { id: ownPlan, storeyId: e.target.value || null }); else setUnderlay(storey.id, e.target.value || null); }}>
-          <option value="">No underlay</option>
-          {[...nodes.values()].filter((n) => n.type === 'IfcBuildingStorey' && n.id !== storey.id)
-            .sort((a, b) => Number(a.props.elevation ?? 0) - Number(b.props.elevation ?? 0))
-            .map((n) => <option key={n.id} value={n.id}>{`Underlay: ${n.name}`}</option>)}
-        </select>}
-        {under && !siteView && <>
-          <CommitInput type="color" className="underlay-color" title={VIEW_KEPT.underlayColour} aria-label="Underlay colour" value={underStyle.color ?? '#808080'}
-            onDraft={(v) => setDraftStyle({ key: ownPlan ?? storey?.id ?? '', style: { ...underStyle, color: v } })} onCommit={(v) => keepUnderStyle({ color: v })} />
-          {underStyle.color && <button type="button" className="icon" title="Underlay in grey (no tint)" aria-label="Underlay in grey (no tint)"
-            onClick={() => keepUnderStyle({ color: null })}>×</button>}
-          <CommitInput type="range" className="underlay-opacity" min={5} max={100} step={5} title={VIEW_KEPT.underlayOpacity} aria-label="Underlay opacity" value={String(Math.round(underStyle.opacity * 100))}
-            onDraft={(v) => setDraftStyle({ key: ownPlan ?? storey?.id ?? '', style: { ...underStyle, opacity: Number(v) / 100 } })} onCommit={(v) => keepUnderStyle({ opacity: Number(v) / 100 })} />
-        </>}
-        {!siteView && <button type="button" className="icon" title="View range" onClick={() => useUi.setState({ dialog: 'viewRange' })}><Layers size={14} /></button>}
-        <button type="button" className={`icon${planDrawing ? ' on' : ''}`} title={planDrawing ? 'Drawing: hatches and pens (click for modelling lines)' : 'Modelling lines (click for the drawing)'}
-          onClick={() => useUi.setState({ planDrawing: !planDrawing })}><PenLine size={14} /></button>
-        <ScalePicker viewId={planViewOf} scale={shownScale} />
-        <StructurePicker viewId={planViewOf} kind="plan" />
-        <ScaleChip pxPerMetre={view.scale} scale={shownScale} onActual={host.actual} />
-        {planViewOf && (
-          <button type="button" className={`icon${oriented ? ' on' : ''}`} data-testid="plan-orientation"
-            title={oriented ? 'Rotated view: change its orientation or set north up again' : 'Rotate view: turn the plan on screen and on its sheets'}
-            onClick={(e) => {
+      <FirstSteps />
+      <Docked at="tb" order={1}>
+        <div className="view-toolbar">
+  {(drawing?.lineworkOrphans?.length ?? 0) > 0 && ownPlan && (
+            <button type="button" className="chip warn" title="The edges they were on are gone: remove them" onClick={() => void execute('view.lineworkReset', { id: ownPlan, orphans: true })}>
+              {drawing!.lineworkOrphans!.length} line edit(s) lost their edge · clean
+            </button>
+          )}
+                  {(drawing?.problems?.length ?? 0) > 0 && (
+            <button type="button" className="chip warn" title="The view range is out of order" onClick={() => useUi.setState({ dialog: 'viewRange' })}>view range: {drawing!.problems!.length} problem(s)</button>
+          )}
+          {storey && !siteView && <select className={`chip underlay-pick${under ? ' on' : ''}`} title="Underlay: another level's plan, another plan view or a reference beneath this one, faded, to snap to" aria-label="Underlay"
+            value={under ?? ''} onChange={(e) => {
+              const v = e.target.value || null;
+              if (v && isViewReference(nodes, v)) void execute('view.setUnderlay', { id: ownPlan ?? `plan:${storey.id}`, viewId: v });
+              else if (ownPlan) void execute('view.setUnderlay', { id: ownPlan, storeyId: v });
+              else setUnderlay(storey.id, v);
+              if (traceOff) toggleTrace(traceKey);
+            }}>
+            <option value="">No underlay</option>
+            {[...nodes.values()].filter((n) => n.type === 'IfcBuildingStorey' && n.id !== storey.id)
+              .sort((a, b) => Number(a.props.elevation ?? 0) - Number(b.props.elevation ?? 0))
+              .map((n) => <option key={n.id} value={n.id}>{`Underlay: ${n.name}`}</option>)}
+            {/* Any other plan view, or a reference (stage 4 of docs/plan-trace-reference.md). */}
+            {referenceViews(nodes, ownPlan).length > 0 && <optgroup label="Views and references">
+              {referenceViews(nodes, ownPlan).map((n) => <option key={n.id} value={n.id} data-no-i18n>{n.name}</option>)}
+            </optgroup>}
+          </select>}
+          {storey && !siteView && <button type="button" className={`chip trace-toggle${under && !traceOff ? ' on' : ''}`} data-testid="plan-trace" disabled={!under}
+            title="Trace: show or hide the underlay (Alt+T); Alt+Shift+T steps it to the level below, above, none" aria-pressed={!!under && !traceOff} onClick={() => toggleTrace(traceKey)}>Trace</button>}
+          {lockOn && <button type="button" className="chip" data-testid="plan-lock-optout" title="Lock view between plans is on: this plan keeps its own zoom and position (a detail plan)" aria-pressed={lockOptOut} onClick={() => setLockOptOut(!lockOptOut)}>{lockOptOut ? 'Own view' : 'Locked'}</button>}
+          {storey && !siteView && <button type="button" className="icon" data-testid="plan-trace-cycle" title="Trace reference: the level below, the level above, none (Alt+Shift+T)" aria-label="Trace reference: next" onClick={() => cycleTrace()}><ArrowUpDown size={14} /></button>}
+          {under && !traceOff && !siteView && <>
+            <CommitInput type="color" className="underlay-color" title={VIEW_KEPT.underlayColour} aria-label="Underlay colour" value={underStyle.color ?? '#808080'}
+              onDraft={(v) => setDraftStyle({ key: ownPlan ?? storey?.id ?? '', style: { ...underStyle, color: v } })} onCommit={(v) => keepUnderStyle({ color: v })} />
+            {underStyle.color && <button type="button" className="icon" title="Underlay in grey (no tint)" aria-label="Underlay in grey (no tint)"
+              onClick={() => keepUnderStyle({ color: null })}>×</button>}
+            <CommitInput type="range" className="underlay-opacity" min={5} max={100} step={5} title={VIEW_KEPT.underlayOpacity} aria-label="Underlay opacity" value={String(Math.round(underStyle.opacity * 100))}
+              onDraft={(v) => setDraftStyle({ key: ownPlan ?? storey?.id ?? '', style: { ...underStyle, opacity: Number(v) / 100 } })} onCommit={(v) => keepUnderStyle({ opacity: Number(v) / 100 })} />
+          </>}
+          {!siteView && <button type="button" className="icon" title="View range" aria-label="View range" onClick={() => useUi.setState({ dialog: 'viewRange' })}><Layers size={14} /></button>}
+          <button type="button" className={`icon${planDrawing ? ' on' : ''}`} title={planDrawing ? 'Drawing: hatches and pens (click for modelling lines)' : 'Modelling lines (click for the drawing)'} aria-label={planDrawing ? 'Drawing: hatches and pens (click for modelling lines)' : 'Modelling lines (click for the drawing)'}
+            onClick={() => useUi.setState({ planDrawing: !planDrawing })}><PenLine size={14} /></button>
+          <ScalePicker viewId={planViewOf} scale={shownScale} />
+          <StructurePicker viewId={planViewOf} kind="plan" />
+          <ScaleChip pxPerMetre={view.scale} scale={shownScale} onActual={host.actual} />
+          {planViewOf && (
+            <button type="button" className={`icon${oriented ? ' on' : ''}`} data-testid="plan-orientation"
+              title={oriented ? 'Rotated view: change its orientation or set north up again' : 'Rotate view: turn the plan on screen and on its sheets'} aria-label={oriented ? 'Rotated view: change its orientation or set north up again' : 'Rotate view: turn the plan on screen and on its sheets'}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                const id = planViewOf;
+                const following = orientationValue === FOLLOW_UCS;
+                const levelLabels = ownPlan ? nodes.get(ownPlan)?.props.levelLabels === true : false;
+                // Levelled labels that overlap nudged apart (decision 4830): on with Adjust annotations unless switched off.
+                const nudgeLabels = levelLabels && nodes.get(ownPlan!)?.props.nudgeLabels !== false;
+                openContextMenu(r.left, r.bottom + 4, [
+                  { label: 'North up (not rotated)', checked: !oriented && !following, onSelect: () => void setOrientation(id, null) },
+                  { label: 'Rotate view…', checked: oriented && !following, onSelect: async () => {
+                    const v = await ask('Rotate view', [numberField('angle', 'Direction shown horizontal (° from X)', Math.round(orientation * 1e6) / 1e6)]);
+                    if (v && Number.isFinite(Number(v.angle))) void setOrientation(id, Number(v.angle));
+                  } },
+                  { label: 'Rotate view to align with an edge', onSelect: () => void startCommand('ALIGNVIEW') },
+                  { label: 'Follow the UCS', checked: following, disabled: ucsAngle == null, onSelect: () => void setOrientation(id, FOLLOW_UCS) },
+                  ...(Math.abs(northAngle) > 1e-9 ? [{ label: 'True north up', checked: oriented && !following && Math.abs(normalizeDeg(orientation - northAngle)) < 1e-6, onSelect: () => void setOrientation(id, northAngle) }] : []),
+                  // Forum topic 641 (contributed by Antonio J. Estepa Giraldez): a saved plan's ordinary labels kept level on its screen.
+                  { label: 'Adjust annotations', hint: 'Ordinary texts, tags and room stamps stay level on screen and on sheets', checked: levelLabels, disabled: !ownPlan,
+                    onSelect: () => void execute('view.setOrientation', { id, levelLabels: !levelLabels }) },
+                  { label: 'Move overlapping labels apart', hint: 'Levelled labels nobody placed by hand are nudged clear of each other', checked: nudgeLabels, disabled: !ownPlan || !levelLabels,
+                    onSelect: () => void execute('view.setOrientation', { id, nudgeLabels: !nudgeLabels }) },
+                ]);
+              }}><RotateCw size={14} /></button>
+          )}
+          {Math.abs(northAngle) > 1e-9 && !oriented && (
+            <button type="button" className={`icon${trueNorth ? ' on' : ''}`} data-testid="plan-true-north"
+              title={trueNorth ? VIEW_KEPT.trueNorthOn : VIEW_KEPT.trueNorthOff} aria-label={trueNorth ? VIEW_KEPT.trueNorthOn : VIEW_KEPT.trueNorthOff}
+              onClick={() => { if (storey) void setTrueNorth(ownPlan ?? `plan:${storey.id}`, !trueNorth, ownPlan ? null : remembered); }}><Compass size={14} /></button>
+          )}
+          {storey && <button type="button" className="icon" data-testid="plan-export-dxf" title="Export the plan as DXF: in the plan's, the base point's or the map's coordinates"
+            onClick={async (e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              const id = planViewOf;
-              const following = orientationValue === FOLLOW_UCS;
-              openContextMenu(r.left, r.bottom + 4, [
-                { label: 'North up (not rotated)', checked: !oriented && !following, onSelect: () => void setOrientation(id, null) },
-                { label: 'Rotate view…', checked: oriented && !following, onSelect: async () => {
-                  const v = await ask('Rotate view', [numberField('angle', 'Direction shown horizontal (° from X)', Math.round(orientation * 1e6) / 1e6)]);
-                  if (v && Number.isFinite(Number(v.angle))) void setOrientation(id, Number(v.angle));
-                } },
-                { label: 'Rotate view to align with an edge', onSelect: () => void startCommand('ALIGNVIEW') },
-                { label: 'Follow the UCS', checked: following, disabled: ucsAngle == null, onSelect: () => void setOrientation(id, FOLLOW_UCS) },
-                ...(Math.abs(northAngle) > 1e-9 ? [{ label: 'True north up', checked: oriented && !following && Math.abs(normalizeDeg(orientation - northAngle)) < 1e-6, onSelect: () => void setOrientation(id, northAngle) }] : []),
-              ]);
-            }}><RotateCw size={14} /></button>
-        )}
-        {Math.abs(northAngle) > 1e-9 && !oriented && (
-          <button type="button" className={`icon${trueNorth ? ' on' : ''}`} data-testid="plan-true-north"
-            title={trueNorth ? VIEW_KEPT.trueNorthOn : VIEW_KEPT.trueNorthOff}
-            onClick={() => { if (storey) void setTrueNorth(ownPlan ?? `plan:${storey.id}`, !trueNorth, ownPlan ? null : remembered); }}><Compass size={14} /></button>
-        )}
-        <button type="button" className="icon" title="Fit the model (ZE: everything)" onClick={fitModel}><Maximize size={14} /></button>
-        {storey && <button type="button" className="icon" data-testid="plan-export-dxf" title="Export the plan as DXF: in the plan's, the base point's or the map's coordinates"
-          onClick={async (e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            const id = ownPlan ?? `plan:${storey.id}`;
-            // The view's own name (a named plan, a site plan); the storey's for the storey's plan (filming, decision 1154).
-            const name = planFileName(ownPlan ? nodes.get(ownPlan)?.name : null, storey.name, 'dxf');
-            // The export profile last chosen (forum topic 361, decision 1512): its layers, colours, hatches and metadata.
-            const profiles = await dxfProfiles();
-            const loc = useLocation.getState().loc;
-            // Choosing a profile in its submenu keeps it and opens the menu again, to choose the coordinates.
-            const show = (profile: string) => {
-              const run = (coords: 'internal' | 'project' | 'map') => void exportFile('export.dxf', { id, coords, ...profileArg(profile) }, name, 'dxf');
-              const chosen = profiles.find((p) => p.id === profile);
-              openContextMenu(r.left, r.bottom + 4, [
-                { label: oriented ? 'In the plan’s coordinates, turned as it shows (mm)' : 'In the plan’s coordinates (mm)', onSelect: () => run('internal') },
-                { label: 'From the project base point (mm)', onSelect: () => run('project') },
-                { label: 'In map coordinates (E, N in metres)', disabled: !surveyPoint(loc), onSelect: () => run('map') },
-                ...(profiles.length ? [{ label: 'DXF profile', hint: chosen && !chosen.builtIn ? undefined : chosen?.name, onSelect: () => {},
-                  submenu: profileItems(profiles, profile, show, false) }] : []),
-              ]);
-            };
-            show(currentDxfProfile(profiles));
-          }}><FileDown size={14} /><span className="small">DXF</span></button>}
-      </div>
+              const id = ownPlan ?? `plan:${storey.id}`;
+              // The view's own name (a named plan, a site plan); the storey's for the storey's plan (filming, decision 1154).
+              const name = planFileName(ownPlan ? nodes.get(ownPlan)?.name : null, storey.name, 'dxf');
+              // The export profile last chosen (forum topic 361, decision 1512): its layers, colours, hatches and metadata.
+              const profiles = await dxfProfiles();
+              const loc = useLocation.getState().loc;
+              // Choosing a profile in its submenu keeps it and opens the menu again, to choose the coordinates.
+              const show = (profile: string) => {
+                const run = (coords: 'internal' | 'project' | 'map') => void exportFile('export.dxf', { id, coords, ...profileArg(profile) }, name, 'dxf');
+                const chosen = profiles.find((p) => p.id === profile);
+                openContextMenu(r.left, r.bottom + 4, [
+                  { label: oriented ? 'In the plan’s coordinates, turned as it shows (mm)' : 'In the plan’s coordinates (mm)', onSelect: () => run('internal') },
+                  { label: 'From the project base point (mm)', onSelect: () => run('project') },
+                  { label: 'In map coordinates (E, N in metres)', disabled: !surveyPoint(loc), onSelect: () => run('map') },
+                  ...(profiles.length ? [{ label: 'DXF profile', hint: chosen && !chosen.builtIn ? undefined : chosen?.name, onSelect: () => {},
+                    submenu: profileItems(profiles, profile, show, false) }] : []),
+                ]);
+              };
+              show(currentDxfProfile(profiles));
+            }}><FileDown size={14} /><span className="small">DXF</span></button>}
+        </div>
+      </Docked>
+      <ViewZoom paper />
       <KeyPlan mode="plan" frame={measured ? screenCorners(toWorld, size.w, size.h) : null} onLookAt={(p) => go({ ...view, cx: p.x, cy: p.y })} />
-      <svg ref={svgRef} className={`plan-svg${tool?.gesture || cadStep?.want === 'point' ? ' plan-tool' : tool || cadStep ? ' plan-pick' : hoverId ? ' plan-pick' : ''}`} data-testid="plan" data-view={planViewAttr({ cx: view.cx, cy: view.cy, scale: view.scale, turn: rot })}
+      <svg ref={svgRef} className={`plan-svg${canvasCursorClass({ gesture: tool?.gesture, placed: pts.length, hasTool: !!tool, stepWant: cadStep?.want, hasStep: !!cadStep, hovering: !!hoverId })}`} data-testid="plan" data-view={planViewAttr({ cx: view.cx, cy: view.cy, scale: view.scale, turn: rot })}
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { drag.current = null; setBox(null); if (carrying()) carryEnd(); }}
         onPointerLeave={() => { setCycleSource(null, cycleKey); setHover(null); setHoverId(null); trackTagHover(null, { pickElement: () => null, pickTag: () => null, anyTags, busy: true }); editor.onPointerLeave(); }} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()}
         onDoubleClick={(e) => {
@@ -1693,16 +1871,30 @@ export function PlanView() {
           return <image key={`ortho:${o.id}`} href={o.image.url} x={0} y={0} width={1} height={1} preserveAspectRatio="none" opacity={o.opacity} className="plan-orthophoto"
             transform={`matrix(${tr.x - tl.x} ${tr.y - tl.y} ${bl.x - tl.x} ${bl.y - tl.y} ${tl.x} ${tl.y})`} />;
         })}
-        <XrefCanvas links={xrefs} view={view} size={size} rot={rot} onDark={onDark} />
+        <XrefCanvas links={underXrefs} view={view} size={size} rot={rot} onDark={onDark} opacityOf={xrefOpacityOf} />
+        {refUses.filter((r) => !r.use.over && refDrawings[r.id]).map((r) => (
+          <g key={`ref-${r.id}`} className="plan-reference" data-reference={r.id} style={{ opacity: r.use.opacity }} pointerEvents="none"><DrawingLayer drawing={refDrawings[r.id]} toScreen={toScreen} pxPerMetre={view.scale} onDark={onDark} screen={size} turnDeg={(rot * 180) / Math.PI} /></g>
+        ))}
+        {/* A linked DXF selected (in-app report #274): its extent framed, dashed, as one object. */}
+        {xrefs.filter((x) => x.bounds && selected.includes(x.id)).map((x) => {
+          const [x0, y0, x1, y1] = x.bounds!;
+          const pts = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }].map(toScreen);
+          return <polygon key={`xref-sel-${x.id}`} className="plan-xref-selected" data-xref-selected={x.id} points={pts.map((q) => `${q.x},${q.y}`).join(' ')} fill="none" stroke="var(--accent)" strokeWidth={1.5} strokeDasharray="6 4" pointerEvents="none" />;
+        })}
         {underDrawing && <g className="plan-underlay" aria-label="Underlay" style={{ opacity: underStyle.opacity, filter: underStyle.color ? 'url(#plan-underlay-tint)' : 'grayscale(1)' }}>
           {underStyle.color && <defs><filter id="plan-underlay-tint" colorInterpolationFilters="sRGB"><feColorMatrix type="matrix" values={tintMatrix(underStyle.color)} /></filter></defs>}<DrawingLayer drawing={underDrawing} toScreen={toScreen} pxPerMetre={view.scale} onDark={onDark} screen={size} turnDeg={(rot * 180) / Math.PI} /></g>}
         {drawing && (planDrawing || siteView) && <g className={fadesDrawing(scope, ownPlan) ? 'scoped-out' : inside ? 'drill-out' : undefined}><DrawingLayer drawing={drawing} toScreen={toScreen} pxPerMetre={view.scale} onDark={onDark} screen={size} turnDeg={(rot * 180) / Math.PI} /></g>}
+        {/* References over the plan (U/O: O), never picked. */}
+        {refUses.filter((r) => r.use.over && refDrawings[r.id]).map((r) => (
+          <g key={`ref-over-${r.id}`} className="plan-reference over" data-reference={r.id} style={{ opacity: r.use.opacity }} pointerEvents="none"><DrawingLayer drawing={refDrawings[r.id]} toScreen={toScreen} pxPerMetre={view.scale} onDark={onDark} screen={size} turnDeg={(rot * 180) / Math.PI} /></g>
+        ))}
+        {overXrefs.length > 0 && <XrefCanvas links={overXrefs} view={view} size={size} rot={rot} onDark={onDark} opacityOf={xrefOpacityOf} />}
         <g className={`plan-items${drawing && (planDrawing || siteView) ? ' ghost' : ''}${scope ? ' scoped' : ''}${inside ? ' drilled' : ''}`}>
           {drawn.map(({ key, r, kind, d, closed, text, at, pattern }) => isPickArea(kind) && !shown.has(r.nodeId) ? null : kind === 'label' ? (
             <text key={key} x={at.x} y={at.y} className="plan-label">{text}</text>
           ) : (
             <path key={key} d={d} strokeDasharray={pattern && DASHES[pattern] ? DASHES[pattern].map((mm) => mm * (drawing?.scale ?? 100) / 1000 * view.scale).join(' ') : undefined}
-              className={`plan-item ${kind}${closed ? ' closed' : ''}${r.editable ? '' : ' foreign'}${shown.has(r.nodeId) ? ' selected' : targets.has(r.nodeId) ? ' tag-target' : ''}${scope && pickable(nodes.get(r.nodeId)) ? ' in-scope' : ''}${inside?.has(r.nodeId) ? ' in-drill' : ''}`} />
+              className={`plan-item ${kind}${closed ? ' closed' : ''}${r.editable ? '' : ' foreign'}${shown.has(r.nodeId) ? (onLockedLayer(nodes.get(r.nodeId), lockedLayers) ? ' selected locked-layer' : ' selected') : targets.has(r.nodeId) ? ' tag-target' : ''}${scope && pickable(nodes.get(r.nodeId)) ? ' in-scope' : ''}${inside?.has(r.nodeId) ? ' in-drill' : ''}`} />
           ))}
         </g>
         {hoverId && !shown.has(hoverId) && (
@@ -1727,13 +1919,13 @@ export function PlanView() {
             </g>
           );
         })}
-        {markPaths((drawing?.marks ?? []).filter((m) => targets.size > 0 && markSelected(m.id, targetList) && !markSelected(m.id, shownList)), 'tag', toScreen).map((p) => (
+        {markPaths((linkedMarks ?? []).filter((m) => targets.size > 0 && markSelected(m.id, targetList) && !markSelected(m.id, shownList)), 'tag', toScreen).map((p) => (
           <path key={p.key} className="plan-mark tag-target" d={p.d} />
         ))}
-        {hoverId && !markSelected(hoverId, shownList) && markPaths((drawing?.marks ?? []).filter((m) => m.id === hoverId || markSelected(m.id, [hoverId])), 'hover', toScreen).map((p) => (
+        {hoverId && !markSelected(hoverId, shownList) && markPaths((linkedMarks ?? []).filter((m) => m.id === hoverId || markSelected(m.id, [hoverId])), 'hover', toScreen).map((p) => (
           <path key={p.key} className="plan-mark plan-hover-mark" aria-hidden="true" d={p.d} />
         ))}
-        {markPaths((drawing?.marks ?? []).filter((m) => markSelected(m.id, shownList)), 'sel', toScreen).map((p) => (
+        {markPaths((linkedMarks ?? []).filter((m) => markSelected(m.id, shownList)), 'sel', toScreen).map((p) => (
           <path key={p.key} className="plan-mark selected" d={p.d} />
         ))}
         {pts.map((p, i) => { const s = toScreen(p); return <circle key={i} cx={s.x} cy={s.y} r={3} className="plan-vertex" />; })}
@@ -1801,7 +1993,7 @@ export function PlanView() {
           );
         })()}
         {refArming && refServed && hover && <text className="plan-ref-hint" x={toScreen(hover.point).x + 14} y={toScreen(hover.point).y - 14} data-testid="ref-arming">{refArming === 'parallel' ? '∥ ?' : '⊥ ?'}</text>}
-        {refPt && pts.length > 0 && <DatumMark at={toScreen(refPt)} />}
+        {refPt && (pts.length > 0 || cadAsks) && <DatumMark at={toScreen(refPt)} />}
         <Crosshair at={marker ?? (hover ? toScreen(hover.point) : null)} width={size.w} height={size.h} />
         {marker && hover && !hover.mode && (hover.kind === 'point' && !hover.guides.length
           ? <rect x={marker.x - 5} y={marker.y - 5} width={10} height={10} className="plan-snap point" />

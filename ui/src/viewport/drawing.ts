@@ -1,8 +1,9 @@
 /** A view's 2D drawing from the engine (`view.drawing`): pens in the view's coordinates (metres), widths and dashes in paper mm. */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { query, useSession } from '../engine/session';
-import { tempArgs, useViewTemporary } from './viewTemporary';
+import { tempArgs, useViewTemporary, withScopeHidden } from './viewTemporary';
+import { useScopeHidden } from '../platform/scopeHidden';
 
 export interface PenDto {
   layer: string;
@@ -18,7 +19,7 @@ export interface PenDto {
   loops?: number[][];
   texts?: { x: number; y: number; text: string; height: number; angle: number; anchor: string; baseline: string; bold: boolean; font: string; italic?: boolean }[];
   /** Pictures (an orthophoto): a LapinImage's id, its corners (top left, top right, bottom right, bottom left: x y …), its opacity; a point cloud's slice carries its own bytes (data, base64). */
-  images?: { id: string; corners: number[]; opacity: number; data?: string; mime?: string }[];
+  images?: { id: string; corners: number[]; opacity: number; data?: string; mime?: string; /** A JPEG on a sheet printing grey (forum topic 611), greyed as it is drawn. */ grey?: boolean }[];
   /** On a sheet: the viewport the pen draws for, so the view's pens move alone while it is dragged. */
   viewport?: string;
   /** The box the pen is clipped to: x0 y0 x1 y1 (a sheet's viewport). */
@@ -65,6 +66,17 @@ export function screenFill(color: string | null | undefined, onDark: boolean): s
   return 0.2126 * lin(0) + 0.7152 * lin(2) + 0.0722 * lin(4) > 0.9 ? DARK_PAPER : screenInk(color, onDark);
 }
 
+/** The layer the engine draws a wipeout's fill on (in-app report #310). */
+export const WIPEOUT_LAYER = 'WIPEOUT';
+
+/**
+ * A wipeout's fill on screen (in-app report #310): the background the drawing lies on, so it masks with the view's own colour. On a
+ * dark plan that is the theme's background (CSS, `var(--bg)`, as the drawing's paper is filled); elsewhere null: its paper white.
+ */
+export function wipeoutScreenFill(layer: string | null | undefined, onDark: boolean): string | null {
+  return layer === WIPEOUT_LAYER && onDark ? 'var(--bg)' : null;
+}
+
 /**
  * A colour's opacity as drawings carry it (forum #79: a room colour's, #rrggbbaa, as the engine's HexColor writes it):
  * the colour alone and its opacity 0–1 (1 for any other colour).
@@ -93,7 +105,11 @@ export interface DrawingDto {
   units?: string;
   pens: PenDto[];
   bounds?: [number, number, number, number];
+  /** What a section or an elevation is framed on when opened or fitted: the model and the annotations near it (a level far under a track's section left out); none: `bounds`. */
+  fit?: [number, number, number, number];
   problem?: string;
+  /** The links held apart the view shows, by their boxes: framed with the rest, their elements' pick marks asked near the cursor (decision 4490). */
+  links?: { id: string; box: [number, number, number, number] }[];
   /** Annotations a click selects: their entity, segments and snap points. */
   marks?: { id: string; segments: number[]; snaps?: number[]; data?: Record<string, unknown>; hit?: { solid: boolean; loops: number[][] } }[];
   problems?: string[];
@@ -108,8 +124,10 @@ export interface DrawingDto {
   frame?: { origin: number[]; right: number[]; up: number[]; dir: number[] };
   /** A section's depth past its line (none: unlimited). */
   depth?: number;
+  /** The visible interval along frame.dir from frame.origin (sections and elevations; from the cut, to null when the far end is open; omitted: no clip). */
+  clip?: { from: number; to: number | null };
   /** A developed section (jogged, curved, along an element): each piece's frame and the stretch of x (its stations) it covers; a point (x, y) lies on the piece whose stretch holds x, at x − x0. */
-  frames?: { origin: number[]; right: number[]; up: number[]; dir: number[]; x0: number; x1: number }[];
+  frames?: { origin: number[]; right: number[]; up: number[]; dir: number[]; x0: number; x1: number; clip?: { from: number; to: number | null } | null }[];
 }
 
 /**
@@ -119,18 +137,25 @@ export interface DrawingDto {
 export const drawnFrom = new WeakMap<DrawingDto, ReadonlyMap<string, unknown>>();
 
 /** The drawing of a view, fetched again (debounced) after every edit, with the view's temporary hide, isolate and Reveal hidden (viewTemporary.ts). */
-export function useDrawing(viewId: string | null, enabled = true): DrawingDto | null {
+/**
+ * With `underlay`, the drawing as another plan's reference level (forum topic 421, §5c): a plan's model only, none of its
+ * annotations (grids, levels, dimensions, tags, texts), so a grid shared by both storeys is drawn once.
+ */
+export function useDrawing(viewId: string | null, enabled = true, underlay = false): DrawingDto | null {
   const nodes = useSession((s) => s.nodes);
-  const temp = useViewTemporary((s) => (viewId ? s.byView[viewId] : undefined));
+  const own = useViewTemporary((s) => (viewId ? s.byView[viewId] : undefined));
+  // What an edit scope hides (the shell's built model) is added to the hide, apart from the user's own.
+  const scopeHidden = useScopeHidden((s) => s.ids);
+  const temp = useMemo(() => withScopeHidden(own, scopeHidden), [own, scopeHidden]);
   const [drawing, setDrawing] = useState<{ id: string; d: DrawingDto } | null>(null);
   useEffect(() => {
     if (!viewId || !enabled) { setDrawing(null); return; }
     let live = true;
     const t = setTimeout(() => {
-      void query<DrawingDto>('view.drawing', { id: viewId, ...(temp ? tempArgs(temp) : {}) }).then((d) => { if (live && d) { drawnFrom.set(d, nodes); setDrawing({ id: viewId, d }); } });
+      void query<DrawingDto>('view.drawing', { id: viewId, ...(temp ? tempArgs(temp) : {}), ...(underlay ? { underlay: true } : {}) }).then((d) => { if (!live) return; if (d) { drawnFrom.set(d, nodes); setDrawing({ id: viewId, d }); } else setDrawing(null); });
     }, 120);
     return () => { live = false; clearTimeout(t); };
-  }, [viewId, nodes, enabled, temp]);
+  }, [viewId, nodes, enabled, temp, underlay]);
   // Another view's drawing is not this one's, even while this one is on its way.
   return drawing && drawing.id === viewId ? drawing.d : null;
 }

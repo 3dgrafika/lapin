@@ -73,10 +73,17 @@ public static class SolidBuilder
     /// Build a solid from a vertex pool and face loops. Faces that collapse after
     /// welding are dropped silently (zero-length segments are expected input).
     /// Welding renumbers vertices: ids mean something only inside the result.
+    /// <paramref name="weld"/> false keeps every vertex as given (a boolean's result whose corners at one place are apart by
+    /// its topology, bodies touching along an edge or at a corner): only the ones no face uses are dropped.
     /// </summary>
-    public static Solid Make(IReadOnlyList<Vec3> vertices, IEnumerable<FaceInput> faces, string? tag = null, double tol = Tolerance.Distance)
+    /// <param name="minArea">
+    /// The smallest face kept (m²): <see cref="Tolerance.Area"/>, below which a loop is taken for degenerate and dropped. A closed
+    /// mesh read back gives a smaller one (<see cref="SolidFromMesh"/>): every triangle there closes the body.
+    /// </param>
+    public static Solid Make(IReadOnlyList<Vec3> vertices, IEnumerable<FaceInput> faces, string? tag = null, double tol = Tolerance.Distance, bool weld = true,
+        double minArea = Tolerance.Area)
     {
-        var (pool, remap) = Weld(vertices, tol);
+        var (pool, remap) = weld ? Weld(vertices, tol) : ([.. vertices], Enumerable.Range(0, vertices.Count).ToArray());
         var outFaces = new List<Face>();
         // Plain loops, not LINQ: the browser's AOT build runs these through its interpreter otherwise.
         foreach (var f in faces)
@@ -87,7 +94,7 @@ public static class SolidBuilder
             for (int i = 0; i < outer.Length; i++) ring[i] = pool[outer[i]];
             var raw = VecMath.NewellNormal(ring);
             var area = raw.Length;
-            if (area < Tolerance.Area) continue;
+            if (area < minArea) continue;
             var normal = raw * (1 / area);
             var holes = new List<int[]>();
             if (f.Holes != null)
@@ -139,6 +146,29 @@ public static class SolidBuilder
     }
 
     public static Solid Translate(Solid s, Vec3 d) => s with { Vertices = s.Vertices.Select(p => p + d).ToArray() };
+
+    /// <summary>
+    /// <paramref name="s"/> turned and moved rigidly: each vertex to <c>t + x·p.X + y·p.Y + z·p.Z</c> (x, y, z orthonormal and
+    /// right-handed), its faces' normals turned with it, their corner lists shared. Kept as such (<see cref="TurnedFrom"/>), so
+    /// what draws it may turn the render of <paramref name="s"/> rather than make one of its own (decision 3404: a free bar
+    /// set whose copies turn along its path).
+    /// </summary>
+    public static Solid Turned(Solid s, Vec3 x, Vec3 y, Vec3 z, Vec3 t)
+    {
+        var verts = new Vec3[s.Vertices.Length];
+        for (var i = 0; i < verts.Length; i++) { var p = s.Vertices[i]; verts[i] = t + x * p.X + y * p.Y + z * p.Z; }
+        var faces = new Face[s.Faces.Length];
+        for (var i = 0; i < faces.Length; i++) { var n = s.Faces[i].Normal; faces[i] = s.Faces[i] with { Normal = x * n.X + y * n.Y + z * n.Z }; }
+        var o = s with { Vertices = verts, Faces = faces };
+        TurnedBodies.AddOrUpdate(faces, new TurnOf(s, [x.X, x.Y, x.Z, y.X, y.Y, y.Z, z.X, z.Y, z.Z, t.X, t.Y, t.Z]));
+        return o;
+    }
+
+    /// <summary>The body <paramref name="s"/> was turned from by <see cref="Turned"/> and its 12 numbers (the images of x, y, z, then the move); null otherwise.</summary>
+    public static (Solid Of, double[] Xf)? TurnedFrom(Solid s) => TurnedBodies.TryGetValue(s.Faces, out var t) ? (t.Of, t.Xf) : null;
+
+    sealed record TurnOf(Solid Of, double[] Xf);
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Face[], TurnOf> TurnedBodies = new();
 
     /// <summary>Map every vertex and re-derive normals; a mirroring map is repaired by flipping.</summary>
     public static Solid Transform(Solid s, Func<Vec3, Vec3> fn)

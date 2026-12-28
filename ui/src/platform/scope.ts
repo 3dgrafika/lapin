@@ -8,7 +8,8 @@
 
 import type { ComponentType } from 'react';
 import { create } from 'zustand';
-import type { NodeDto } from '../engine/protocol';
+import type { NodeDto, RelationDto } from '../engine/protocol';
+import type { RibbonTabDef } from './module';
 import { useUi } from '../app/store';
 
 export interface Scope {
@@ -20,6 +21,12 @@ export interface Scope {
   kind?: string;
   /** Whether an element belongs to the scope (read again as the model changes). */
   includes: (node: NodeDto) => boolean;
+  /**
+   * The ids the scope hides while it is on, in plans, sections, elevations and 3D (decision 3815: the model a shell built, to show
+   * its schema alone); read again as the model changes and when the module calls `refreshScopeHidden`. Not saved, not undone,
+   * apart from the user's own temporary hide (scopeHidden.ts).
+   */
+  hides?: (nodes: ReadonlyMap<string, NodeDto>, relations: ReadonlyMap<string, RelationDto>) => string[];
   /** True while the module takes Esc itself (a sketch edited inside the scope): the shell's Esc does not leave the scope then. */
   holdsEsc?: () => boolean;
   /** The module's own part of the scope's bar, before Done (an MEP system's open ends). */
@@ -34,10 +41,21 @@ export interface Scope {
   /** Called on Done, before the scope closes. */
   onDone?: () => void | Promise<void>;
   /**
+   * Undo and Redo while the scope is on (decision 3844: the shell's edit mode steps through its draft): true when the scope took
+   * the key, false to let the project's own undo or redo go on.
+   */
+  undo?: () => boolean;
+  redo?: () => boolean;
+  /**
    * The view whose drawing the engine already draws for the scope (a sketch board's: the rest halftone, the board's own lines at
    * full ink, `Halftones.MarkSketchBoard`). Shown there, the plan does not fade its drawing again (forum topic 430).
    */
   ownView?: string;
+  /**
+   * The scope's contextual ribbon tab (decision 3676, as Revit's *Modify | …* tabs): shown after the others only while the scope
+   * is on, and made the current tab when it opens; the tab that was current comes back when it closes.
+   */
+  tab?: RibbonTabDef;
 }
 
 /** Whether a view's drawing is faded for the scope: always, but on the scope's own view, which the engine draws faded itself. */
@@ -56,8 +74,16 @@ export function pickableMarks<M extends { id: string }>(marks: M[] | undefined, 
 
 export const useScope = create<{ scope: Scope | null }>(() => ({ scope: null }));
 
+/** The tab that was current before a scope's contextual tab took its place. */
+let tabBefore: string | null | undefined;
+
 export function enterScope(scope: Scope): void {
+  const was = useScope.getState().scope;
   useScope.setState({ scope });
+  if (scope.tab) {
+    if (!was?.tab) tabBefore = useUi.getState().tab;
+    useUi.setState({ tab: scope.tab.id });
+  } else if (was?.tab) restoreTab(was.tab.id);
   // What was selected outside the scope is let go.
   const { selected } = useUi.getState();
   if (selected.length) useUi.setState({ selected: [], selection: null });
@@ -68,6 +94,12 @@ export async function exitScope(finish = true): Promise<void> {
   if (!s) return;
   if (finish) await s.onDone?.();
   useScope.setState({ scope: null });
+  if (s.tab) restoreTab(s.tab.id);
+}
+
+function restoreTab(id: string): void {
+  if (useUi.getState().tab === id) useUi.setState({ tab: tabBefore ?? null });
+  tabBefore = undefined;
 }
 
 /** Whether a node may be picked now: every node outside a scope, only the scope's inside one. */
@@ -95,5 +127,5 @@ export type DoubleClickView = 'plan' | 'drawing' | '3d';
  */
 export const doubleClickHandlers = new Set<(id: string | null, view: DoubleClickView) => boolean>();
 
-/** A plain click on the 3D view, before it picks: a handler returns true when it took the click (an edit mode that owns the picking, as the SubD cage's). */
-export const pickHandlers = new Set<(nodeId: string | null) => boolean>();
+/** A plain click on the 3D view, before it picks (`part`: the key of the element's mesh part under the cursor, when it has one): a handler returns true when it took the click (an edit mode that owns the picking, as the SubD cage's). */
+export const pickHandlers = new Set<(nodeId: string | null, part?: string) => boolean>();

@@ -25,9 +25,13 @@ public sealed record StructuralActionData(string Id, string Name, string CaseId,
     /// false when per area of the face itself (wind's pressure); null for one drawn on a plan (a horizontal face).
     /// </summary>
     public bool? Projected { get; init; }
+    /// <summary>A point action marked moving: tried at each of <see cref="Positions"/> instead of its own <see cref="Points"/>.</summary>
+    public bool Moving { get; init; }
+    /// <summary>The world positions a moving point action is tried at (empty when it is not moving).</summary>
+    public IReadOnlyList<Vec3> Positions { get; init; } = [];
 }
 
-/// <summary>A combination of load cases (EN 1990): its stable key (uls/&lt;caseId&gt;, slsq…), its kind (uls, sls-characteristic, sls-frequent, sls-quasi), its name written from its factors, and the factors.</summary>
+/// <summary>A combination of load cases (EN 1990): its stable key (uls/&lt;caseId&gt;, slsq…), its kind (uls, sls-characteristic, sls-frequent, sls-quasi, equ), its name written from its factors, and the factors.</summary>
 public sealed record StructuralCombinationData(string Key, string Kind, string Name, IReadOnlyList<(string CaseId, double Factor)> Factors);
 
 /// <summary>What the analysis module gives the IFC export: the cases, the actions each holds (the user's and the derived), the combinations.</summary>

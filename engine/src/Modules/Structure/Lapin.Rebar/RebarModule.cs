@@ -26,6 +26,9 @@ public sealed record RebarSettings(bool ColorByDiameter = true, double TextHeigh
 
     public IReadOnlyDictionary<string, JsonObject> Labels { get; init; } = Labels ?? new Dictionary<string, JsonObject>();
 
+    /// <summary>Which bars a distribution, a rebar set and a free bar set show by default (decision 3480, <see cref="RebarDisplay.Kinds"/>): a display by kind.</summary>
+    public IReadOnlyDictionary<string, JsonObject> Display { get; init; } = new Dictionary<string, JsonObject>();
+
     /// <summary>How the project writes the diameter, the step, the length and the schedule's headings (decision 864; kept in the project's <c>notations</c>, not here).</summary>
     public Notation Notation { get; init; } = RebarNotation.Default;
 
@@ -35,8 +38,11 @@ public sealed record RebarSettings(bool ColorByDiameter = true, double TextHeigh
     /// <summary>A steel's own symbol, when the rules give it one.</summary>
     public string? SymbolOf(string? steel) => steel != null && SteelSymbols.TryGetValue(steel, out var s) ? s : null;
 
-    /// <summary>The lap (m) for a bar of this diameter: the project's, or 50Ø.</summary>
-    public double LapOf(double diameter) => LapLength ?? LapDiameters * diameter;
+    /// <summary>The lap in diameters the project names (decision 3407: 40 for 40Ø), used when it names no lap length; null: 50Ø.</summary>
+    public double? LapFactor { get; init; }
+
+    /// <summary>The lap (m) for a bar of this diameter: the project's length, else its diameters (40Ø), else 50Ø.</summary>
+    public double LapOf(double diameter) => LapLength ?? (LapFactor ?? LapDiameters) * diameter;
 
     public static RebarSettings Of(IModelView m)
     {
@@ -47,6 +53,9 @@ public sealed record RebarSettings(bool ColorByDiameter = true, double TextHeigh
         var labels = new Dictionary<string, JsonObject>();
         if (o["labels"] is JsonObject lo)
             foreach (var (k, v) in lo) if (v is JsonObject so && LabelStyle.Kinds.Contains(k)) labels[k] = so;
+        var display = new Dictionary<string, JsonObject>();
+        if (o["display"] is JsonObject dob)
+            foreach (var (k, v) in dob) if (RebarDisplay.Kinds.Contains(k) && BarDisplay.From(v) is { } dv) display[k] = dv.ToJson();
         var prefixes = new Dictionary<string, string>();
         if (o["marks"]?["prefixes"] is JsonObject po)
             foreach (var (k, v) in po) if (RebarMarks.Groups.Contains(k) && ((string?)v)?.Trim() is { Length: > 0 } pv) prefixes[k] = pv;
@@ -55,14 +64,23 @@ public sealed record RebarSettings(bool ColorByDiameter = true, double TextHeigh
             Json.Number(o["textHeight"]) ?? 2.5, Json.Number(o["balloon"]) ?? 7.5, (string?)o["steel"] ?? RebarShapes.DefaultSteel,
             o["segmentLengths"] is JsonValue sv && sv.TryGetValue<bool>(out var sl) && sl, Json.Number(o["cover"]) ?? 0.025, labels,
             Json.Number(o["stockLength"]) is { } stock && stock > 0 ? stock : DefaultStock, Json.Number(o["lapLength"]) is { } lap && lap > 0 ? lap : null,
-            ((string?)o["marks"]?["pattern"])?.Trim() is { Length: > 0 } pattern ? pattern : RebarMarks.DefaultPattern, prefixes) { Notation = notation, SteelSymbols = symbols };
+            ((string?)o["marks"]?["pattern"])?.Trim() is { Length: > 0 } pattern ? pattern : RebarMarks.DefaultPattern, prefixes)
+        { Notation = notation, SteelSymbols = symbols, LapFactor = Json.Number(o["lapDiameters"]) is { } ld && ld > 0 ? ld : null, Display = display };
     }
 
-    public JsonObject ToJson() => new()
+    public JsonObject ToJson()
+    {
+        var o = Fields();
+        // Kept only when the project sets one (decision 3480), so the settings of a project that never did are as they were.
+        if (Display.Count > 0) o["display"] = new JsonObject(Display.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value.DeepClone())));
+        return o;
+    }
+
+    JsonObject Fields() => new()
     {
         ["colorByDiameter"] = ColorByDiameter, ["textHeight"] = TextHeight, ["balloon"] = Balloon, ["steel"] = Steel, ["segmentLengths"] = SegmentLengths, ["cover"] = Cover,
         ["labels"] = new JsonObject(Labels.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value.DeepClone()))),
-        ["stockLength"] = StockLength, ["lapLength"] = LapLength,
+        ["stockLength"] = StockLength, ["lapLength"] = LapLength, ["lapDiameters"] = LapFactor,
         ["marks"] = new JsonObject { ["pattern"] = MarkPattern, ["prefixes"] = new JsonObject(MarkPrefixes.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))) },
     };
 
@@ -71,6 +89,7 @@ public sealed record RebarSettings(bool ColorByDiameter = true, double TextHeigh
     {
         var o = ToJson();
         o["labels"] = new JsonObject(LabelStyle.Kinds.Select(k => KeyValuePair.Create(k, (JsonNode?)LabelStyle.Resolve(k, this).ToJson())));
+        o["display"] = new JsonObject(RebarDisplay.Kinds.Select(k => KeyValuePair.Create(k, (JsonNode?)(Display.TryGetValue(k, out var d) ? BarDisplay.From(d)! : RebarDisplay.Default(k)).ToJson())));
         return o;
     }
 }
@@ -129,7 +148,33 @@ public static class Rebars
         return (nx, Json.Number(o["dx"]) ?? 0, ny, Json.Number(o["dy"]) ?? 0);
     }
 
-    public static int Pieces(Entity e) { var (nx, _, ny, _) = Array(e); return (int)Math.Min(int.MaxValue, (long)Count(e) * nx * ny * (Rebar3D.Across.Of(e)?.Count ?? 1)); }
+    /// <summary>How many bars a bar drawn stands for: its count, its array, across the drawing and along its spread line, as last worked out.</summary>
+    public static int Pieces(Entity e, int? across = null, int? spread = null)
+    {
+        var (nx, _, ny, _) = Array(e);
+        return (int)Math.Min(int.MaxValue, (long)Count(e) * nx * ny * (across ?? Rebar3D.Across.Of(e)?.Count ?? 1) * (spread ?? Rebar3D.SpreadLine.Of(e)?.Count ?? 1));
+    }
+
+    /// <summary>How many bars a bar drawn stands for, worked out from its host and its spread line now (GitHub #335, #341).</summary>
+    public static int PiecesIn(IModelView m, IServices? services, Func<string, ElementGeometry?>? geometry, Entity e, RebarSettings st) =>
+        Pieces(e, Rebar3D.AcrossCount(m, services, geometry, e, st), Rebar3D.SpreadOffsets(m, e, st).Count);
+
+    /// <summary>
+    /// The counts a fill across the drawing and a spread line come to, kept on the bar when a command changes it, so what cannot
+    /// measure its host (an old reader, a view gone) still counts what was laid.
+    /// </summary>
+    public static void Settle(ICommandContext ctx, JsonObject attrs)
+    {
+        var e = new Entity("", Class, "", attrs);
+        var st = RebarSettings.Of(ctx.Model);
+        // A step by the cover (GitHub #335): the count worked out from the host, so the bar needs one to measure.
+        if (Rebar3D.Across.Of(e) is { Mode: "fill" } && e.Str("host") == null)
+            throw new CommandException("A step by the cover is measured in the bar's host: draw the bar in an element, or give the count.");
+        if (Rebar3D.Across.Of(e) is { Mode: "fill" } && attrs["across"] is JsonObject ao)
+            ao["count"] = Rebar3D.AcrossCount(ctx.Model, ctx.Services, id => ctx.Query.Geometry(id), e, st);
+        if (Rebar3D.SpreadLine.Of(e) is { Mode: not "step" } && attrs[Rebar3D.SpreadLine.Key] is JsonObject so)
+            so["count"] = Rebar3D.SpreadOffsets(ctx.Model, e, st).Count;
+    }
 
     public static IEnumerable<Entity> On(IModelView m, string viewId, string cls) => m.OfClass(cls).Where(e => e.Str("viewId") == viewId);
 
@@ -195,6 +240,10 @@ public sealed class RebarSchedule : IScheduleSource
     {
         /// <summary>The mark as written (decision 729: R12, U3); "" when only its number is known (written as the number).</summary>
         public string MarkText { get; init; } = "";
+        /// <summary>The bars' own mass per metre (kg/m: a strand's by its area, decision 3405); null: the diameter's.</summary>
+        public double? OwnMassPerMetre { get; init; }
+        /// <summary>The mass per metre the schedule counts them at.</summary>
+        public double MassPerMetre => OwnMassPerMetre ?? RebarShapes.MassPerMetre(Diameter);
         /// <summary>What the schedule writes and groups by.</summary>
         public string Written => MarkText.Length > 0 ? MarkText : Mark.ToString(CultureInfo.InvariantCulture);
         /// <summary>What the schedule's note says of these bars when nothing conflicts (a free bar's developed length, decision 928); "" none.</summary>
@@ -217,7 +266,7 @@ public sealed class RebarSchedule : IScheduleSource
         {
             if (!Drawn(e)) continue;
             var s = Rebars.SpecOf(e);
-            o.Add((e, new Entry(Rebars.Mark(e), s.Diameter, RebarShapes.Def(s.Shape).Label, Rebars.Pieces(e), RebarShapes.Length(s), Partition: Rebars.Partition(e)) { MarkText = RebarMarks.TextOf(st, e) }));
+            o.Add((e, new Entry(Rebars.Mark(e), s.Diameter, RebarShapes.Def(s.Shape).Label, Rebars.PiecesIn(m, null, geometry, e, st), RebarShapes.Length(s), Partition: Rebars.Partition(e)) { MarkText = RebarMarks.TextOf(st, e) }));
         }
         foreach (var e in m.OfClass(Rebars.RunClass))
         {
@@ -234,7 +283,7 @@ public sealed class RebarSchedule : IScheduleSource
             try { shape = FreeBars.ShapeOf(m, e); } catch (CommandException) { continue; }
             var (count, length, developed, _) = FreeBars.Totals(m, e, shape);
             o.Add((e, new Entry(Rebars.Mark(e), e.NumOrNull("diameter") ?? 0.012, FreeBars.LabelOf(shape.Code), count, length, Partition: Rebars.Partition(e))
-                { MarkText = RebarMarks.TextOf(st, e), Note = FreeBars.NoteOf(shape, developed, RebarSettings.Of(m).Notation) }));
+                { MarkText = RebarMarks.TextOf(st, e), Note = FreeBars.NoteOf(shape, developed, RebarSettings.Of(m).Notation), OwnMassPerMetre = FreeBars.OwnMassPerMetre(e) }));
         }
         // The sets (decision 730): one entry per length their bars come in, under the set's mark.
         o.AddRange(RebarSets.Owned(m, st, geometry));
@@ -273,7 +322,7 @@ public sealed class RebarSchedule : IScheduleSource
                 var variant = x.Derived ? FormattableString.Invariant($"{x.Shape}|{Math.Round(x.Diameter * 1000, 1)}|{Math.Round(x.Length, 3)}") : "";
                 yield return (owner, ElementPart.Of((n - 1).ToString(CultureInfo.InvariantCulture), ("rebarMark", x.Written), ("rebarMarkNumber", (double)x.Mark), ("rebarMarkLetters", x.Letters), ("rebarDiameter", Math.Round(x.Diameter * 1000, 3)),
                     ("rebarShape", x.Shape), ("rebarCount", (double)x.Count), ("rebarLength", x.Length), ("rebarTotal", x.Count * x.Length),
-                    ("rebarMass", x.Count * x.Length * RebarShapes.MassPerMetre(x.Diameter)), ("rebarPartition", x.Partition), ("rebarVariant", variant)));
+                    ("rebarMass", x.Count * x.Length * x.MassPerMetre), ("rebarPartition", x.Partition), ("rebarVariant", variant)));
             }
         }
     }
@@ -333,9 +382,9 @@ public sealed class RebarSchedule : IScheduleSource
         {
             var first = g.First();
             var count = g.Sum(x => x.Count);
-            var conflict = g.Any(x => Math.Abs(x.Diameter - first.Diameter) > 1e-9 || Math.Abs(x.Length - first.Length) > 0.0005);
+            var conflict = g.Any(x => Math.Abs(x.Diameter - first.Diameter) > 1e-9 || Math.Abs(x.Length - first.Length) > 0.0005 || Math.Abs(x.MassPerMetre - first.MassPerMetre) > 1e-9);
             var total = g.Sum(x => x.Count * x.Length);
-            var mass = g.Sum(x => x.Count * x.Length * RebarShapes.MassPerMetre(x.Diameter));
+            var mass = g.Sum(x => x.Count * x.Length * x.MassPerMetre);
             rows.Add(Row(part, g.Key.Written, N(first.Diameter * 1000, 3), first.Shape, count.ToString(CultureInfo.InvariantCulture), N(first.Length), N(total), N(mass), conflict ? differs : first.Note));
             var d = (int)Math.Round(first.Diameter * 1000);
             byDia[d] = byDia.TryGetValue(d, out var acc) ? (acc.Length + total, acc.Mass + mass) : (total, mass);
@@ -390,7 +439,7 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         ], "#0f766e", Kind: "annotation"));
         r.Class(new(Rebars.RunClass, "Bar distribution", [
             new("mark", "Mark", "number", Min: 1), new("count", "Bars at each position", "number", Min: 1), new("diameter", "Diameter", "length", Min: 0.004, Max: 0.05),
-            new("step", "Step", "length", Min: 0.01), new("size", "Drawn length", "length", Min: 0.01), new("show", "Shown", "choice", Choices: Rebars.Shows),
+            new("step", "Step", "length", Min: 0.01), new("size", "Drawn length", "length", Min: 0.01),
             new("steel", "Steel", "choice", Choices: RebarShapes.Steels), new("excludeSchedule", "Not in the schedule", "bool"), new(Rebars.PartitionKey, "Partition", "text"),
         ], "#1d4ed8", Kind: "annotation"));
 
@@ -446,6 +495,8 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         RebarSchedule.RegisterTemplate(r);
         // Free-form bars in the model, IfcReinforcingBar with an editable 3D centreline (decision 928, GitHub #169).
         FreeBars.Register(r);
+        // A symbolic display leaves the set's other copies out of plans, sections and elevations (decision 3480).
+        r.Service<IViewPartFilter>(new RebarDisplay.PartFilter());
 
         // A bar on a view: {viewId, shape, at: [x, y], params?: {key: m}, vertices?, diameter?, mark?, count?, rotation?, mirrorX?, mirrorY?, hooks?: {start?: {angle, length, flip}, end?}, view?, steel?, layer?, array?, excludeSchedule?}.
         r.Command("add", "Bar", (ctx, a) =>
@@ -467,6 +518,7 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
                 if (attrs["across"] == null) attrs["across"] = new Rebar3D.Across(1, "cover", 0.05).ToJson();
             }
             KeepShape(attrs, a);
+            Rebars.Settle(ctx, attrs);
             var e = new Entity(ctx.NewId(), Rebars.Class, $"{def.Label} {Rebars.Mark(new Entity("", Rebars.Class, "", attrs))}", attrs);
             ctx.Add(e);
             return new JsonObject { ["id"] = e.Id };
@@ -477,6 +529,7 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
             var e = Require(ctx.Model, (string?)a["id"], Rebars.Class);
             var attrs = e.CloneAttrs();
             Write(attrs, a, ctx.Model, run: false);
+            Rebars.Settle(ctx, attrs);
             ctx.Replace(e.With(attrs: attrs));
             return null;
         });
@@ -526,7 +579,7 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
             ctx.Add(copy);
             return new JsonObject { ["id"] = copy.Id };
         });
-        // Bars distributed along a path: {viewId, start, end, rise?, shape?, params?, diameter?, step?, zones?: [{length, step}], count?, mark?, size?, side?, show?, offset?, hooks?}.
+        // Bars distributed along a path: {viewId, start, end, rise?, shape?, params?, diameter?, step?, zones?: [{length, step}], count?, mark?, size?, side?, show?, display?, offset?, hooks?}.
         r.Command("addRun", "Bar distribution", (ctx, a) =>
         {
             a = UserShape(ctx.Model, a);
@@ -555,7 +608,7 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
             return null;
         });
         // The project's rebar drawing settings: {colorByDiameter?, textHeight?, balloon?, steel?, segmentLengths?, cover?, labels?: {bars?, stirrups?, columnBars?, runs?: a style patch | null},
-        // stockLength?: m (1..24), lapLength?: m | null (null: 50Ø), marks?: {pattern?: live text with {n}, prefixes?: {straight|L|U|stirrup|tie|polyline|other: text | null}}}.
+        // stockLength?: m (1..24), lapLength?: m | null (null: by diameters), lapDiameters?: 10..200 | null (null: 50; decision 3407), marks?: {pattern?: live text with {n}, prefixes?: {straight|L|U|stirrup|tie|polyline|other: text | null}}}.
         r.Command("setSettings", "Rebar settings", (ctx, a) =>
         {
             var project = Spatial.Project(ctx.Model) ?? throw new CommandException("The model has no project.");
@@ -570,6 +623,14 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
                     if (!LabelStyle.Kinds.Contains(k)) throw new CommandException($"Labels are styled for bars, stirrups, columnBars, runs and sets, not „{k}”.");
                     if (LabelStyle.Patch(labels.GetValueOrDefault(k), v) is { } patched) labels[k] = patched; else labels.Remove(k);
                 }
+            // Which bars each kind of distribution shows by default (decision 3480): {runs?, sets?, freeSets?: a display | null}.
+            var display = new Dictionary<string, JsonObject>(now.Display);
+            if (a["display"] is JsonObject dpo)
+                foreach (var (k, v) in dpo)
+                {
+                    if (!RebarDisplay.Kinds.Contains(k)) throw new CommandException($"Displays are set for runs, sets and freeSets, not „{k}”.");
+                    if (BarDisplay.Checked(v) is { } dv) display[k] = dv; else display.Remove(k);
+                }
             var lap = now.LapLength;
             if (a.ContainsKey("lapLength"))
             {
@@ -577,10 +638,17 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
                 if (lap is { } l && l <= 0) lap = null;
                 if (lap is { } l2 && l2 > 5) throw new CommandException("The lap length is 5 m at most.");
             }
+            // The lap in diameters (decision 3407: 40Ø), used where no lap length is named.
+            var factor = now.LapFactor;
+            if (a.ContainsKey("lapDiameters"))
+            {
+                factor = Json.Number(a["lapDiameters"]);
+                if (factor is { } fv && !(fv >= 10 && fv <= 200)) throw new CommandException("A lap is 10 to 200 diameters.");
+            }
             // How marks are written (decision 729): {pattern?, prefixes?: {group: text | null}}.
             var marks = RebarMarks.Patch(now, a["marks"]);
             var next = new RebarSettings(B("colorByDiameter", now.ColorByDiameter), Nn("textHeight", now.TextHeight, 1, 10), Nn("balloon", now.Balloon, 3, 20), steel.Trim().Length > 0 ? steel.Trim() : now.Steel, B("segmentLengths", now.SegmentLengths), Nn("cover", now.Cover, 0, 0.2), labels,
-                Nn("stockLength", now.StockLength, 1, 24), lap, marks.Pattern, marks.Prefixes);
+                Nn("stockLength", now.StockLength, 1, 24), lap, marks.Pattern, marks.Prefixes) { LapFactor = factor, Display = display };
             var attrs = project.CloneAttrs();
             attrs[RebarSettings.Key] = next.ToJson();
             ctx.Replace(project.With(attrs: attrs));
@@ -589,6 +657,32 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         // A generated group's label (a type's stirrups, a column's bars, a bar seen in another view) put where the user dragged it, on the view:
         // {viewId, owner, key, at?: [x, y] | null, elbow?: [x, y] | null, offset?: mm | null} (a bar's or a distribution's own label goes through update/updateRun).
         r.Command("placeLabel", "Place label", (ctx, a) => { RebarLabels.Place(ctx, a); return null; });
+        // Which bars a distribution, a rebar set or a free bar set shows (decision 3480): {id, viewId?, display: a mode or {mode, index?, count?, indices?} | null};
+        // with a view, on that view alone (its rebarDisplay), else on the element.
+        r.Command("display", "Shown bars", (ctx, a) =>
+        {
+            var (e, _) = Displayed(ctx.Model, a);
+            var view = (string?)a["viewId"] is { Length: > 0 } vid ? Views.Find(ctx.Model, vid) ?? throw new CommandException("There is no such view.") : null;
+            RebarDisplay.Set(ctx, e, view, a["display"]);
+            return null;
+        });
+        // The bar of a distribution nearest to a point clicked in a view made the one shown (decision 3480): {id, viewId, at: [x, y], add?: the
+        // bar put in (or taken out of) the list shown, thisView?: on the view alone}. Returns {index, display}.
+        r.Command("showBar", "Shown bar", (ctx, a) =>
+        {
+            var (e, kind) = Displayed(ctx.Model, a);
+            var view = Views.Find(ctx.Model, (string?)a["viewId"] ?? "") ?? throw new CommandException("Pick the bar in a view.");
+            var at = Args.Point(a["at"], "the point picked");
+            var chains = DisplayedChains(ctx.Query, view, e);
+            if (chains.Count == 0) throw new CommandException("The view does not show this distribution.");
+            var k = RebarDisplay.Nearest(chains, at);
+            var st = RebarSettings.Of(ctx.Model);
+            var add = a["add"] is JsonValue av && av.TryGetValue<bool>(out var ab) && ab;
+            var onView = a["thisView"] is JsonValue tv && tv.TryGetValue<bool>(out var tb) && tb;
+            var next = RebarDisplay.Chosen(RebarDisplay.Of(e, kind, st, view), chains.Count, k, add).ToJson();
+            RebarDisplay.Set(ctx, e, onView ? view : null, next);
+            return new JsonObject { ["index"] = k, ["display"] = next.DeepClone() };
+        });
         // The marks numbered again from 1 in each partition and prefix, in their order ({partition?}: that one alone), decision 729;
         // the types' stirrups and column bars keep theirs. Returns {changed}.
         r.Command("renumber", "Renumber marks", (ctx, a) => new JsonObject { ["changed"] = RebarMarks.Renumber(ctx, a.ContainsKey(Rebars.PartitionKey) ? (string?)a[Rebars.PartitionKey] ?? "" : null) });
@@ -656,9 +750,22 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
             if (end != null) o["hookEnd"] = end.ToJson();
             if (e.Class == Rebars.Class)
             {
-                o["pieces"] = Rebars.Pieces(e);
-                o["mass"] = Math.Round(length * RebarShapes.MassPerMetre(s.Diameter) * Rebars.Pieces(e), 3);
-                o["label"] = Rebars.Label(e, s, RebarSettings.Of(q.Model).Notation);
+                var pieces = Rebars.PiecesIn(q.Model, q.Services, q.Geometry, e, RebarSettings.Of(q.Model));
+                o["pieces"] = pieces;
+                o["mass"] = Math.Round(length * RebarShapes.MassPerMetre(s.Diameter) * pieces, 3);
+                o["label"] = LabelStyle.Default("bars").Text(new LabelFacts(pieces.ToString(CultureInfo.InvariantCulture), s.Diameter, null, length, "", ""), RebarSettings.Of(q.Model).Notation);
+                // Across the drawing and along a spread line, as worked out now (GitHub #335, #341): how many, and the step they come to.
+                if (Rebar3D.Across.Of(e) is { } acr)
+                {
+                    var n = Rebar3D.AcrossCount(q.Model, q.Services, q.Geometry, e, RebarSettings.Of(q.Model));
+                    o["across"] = new JsonObject { ["count"] = n, ["mode"] = acr.Mode };
+                }
+                if (Rebar3D.SpreadLine.Of(e) is { } line)
+                {
+                    var offs = Rebar3D.SpreadOffsets(q.Model, e, RebarSettings.Of(q.Model));
+                    o["spread"] = new JsonObject { ["count"] = offs.Count, ["mode"] = line.Mode, ["length"] = Math.Round(line.Length, 4),
+                        ["step"] = offs.Count > 1 ? Math.Round((offs[^1] - offs[0]).Length / (offs.Count - 1), 4) : null };
+                }
                 var at = Rebars.At(e);
                 o["grips"] = new JsonArray(RebarShapes.Grips(s).Select(g => (JsonNode)new JsonObject { ["key"] = g.Key, ["at"] = Rebars.J(RebarShapes.Place(s, at, g.At)) }).ToArray());
                 // The cover its anchors stand off by, where it comes from (own, host, settings), and the anchors themselves (decision 226).
@@ -853,14 +960,36 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
                 if (a["across"] is JsonObject ao)
                 {
                     var n = (int)Math.Round(Json.Number(ao["count"]) ?? 1);
-                    if (!(n >= 1 && n <= 40)) throw new CommandException("A bar is laid 1 to 40 times across the drawing.");
+                    if (!(n >= 1 && n <= Rebar3D.Across.MaxCount)) throw new CommandException($"A bar is laid 1 to {Rebar3D.Across.MaxCount} times across the drawing.");
                     var mode = (string?)ao["mode"] ?? "cover";
-                    if (mode is not ("cover" or "step")) throw new CommandException("Bars across the drawing are laid by the cover or at a step.");
+                    if (!Rebar3D.Across.Modes.Contains(mode)) throw new CommandException("Bars across the drawing are laid by the cover, at a step, or at a step by the cover (fill).");
                     var step = Json.Number(ao["step"]) ?? 0.05;
                     if (!(step >= 0.005)) throw new CommandException("The step across is 5 mm at least.");
-                    attrs["across"] = new Rebar3D.Across(n, mode, step).ToJson();
+                    // Off the drawing's plane (decision 3407, signed, m): the bars laid at a step centred there, or the cover's spread moved by it.
+                    var offset = Json.Number(ao["offset"]) ?? 0;
+                    if (!(Math.Abs(offset) <= 5)) throw new CommandException("The offset across is at most 5 m either way.");
+                    attrs["across"] = new Rebar3D.Across(n, mode, step, offset).ToJson();
                 }
                 else attrs.Remove("across");
+            }
+            // Spread along a line in the drawing's plane (GitHub #341): {start, end, mode (cover, step, fill), count?, step?}; null takes it away.
+            if (a.ContainsKey("spread"))
+            {
+                if (a["spread"] is JsonObject so)
+                {
+                    var now = Rebar3D.SpreadLine.Of(new Entity("", Rebars.Class, "", attrs));
+                    var start = so["start"] is JsonArray ? Args.Point(so["start"], "the spread line's start") : now?.Start ?? throw new CommandException("A spread line needs its start and end.");
+                    var end = so["end"] is JsonArray ? Args.Point(so["end"], "the spread line's end") : now?.End ?? throw new CommandException("A spread line needs its start and end.");
+                    if ((end - start).Length < 0.01) throw new CommandException("A spread line is 10 mm long at least.");
+                    var mode = (string?)so["mode"] ?? now?.Mode ?? "cover";
+                    if (!Rebar3D.SpreadLine.Modes.Contains(mode)) throw new CommandException("Bars along a line are laid by the covers, at a step, or at a step by the covers (fill).");
+                    var n = (int)Math.Round(Json.Number(so["count"]) ?? now?.Count ?? 2);
+                    if (!(n >= 1 && n <= Rebar3D.SpreadLine.MaxCount)) throw new CommandException($"A bar is laid 1 to {Rebar3D.SpreadLine.MaxCount} times along a line.");
+                    var step = Json.Number(so["step"]) ?? now?.Step ?? 0.15;
+                    if (!(step >= 0.005)) throw new CommandException("The step along the line is 5 mm at least.");
+                    attrs[Rebar3D.SpreadLine.Key] = new Rebar3D.SpreadLine(start, end, n, mode, step).ToJson();
+                }
+                else attrs.Remove(Rebar3D.SpreadLine.Key);
             }
         }
         else
@@ -884,13 +1013,39 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
             }
             foreach (var k in new[] { "size", "side" })
                 if (a.ContainsKey(k)) { if (Json.Number(a[k]) is { } v && (k != "size" || v > 0)) attrs[k] = Math.Round(v, 6); else attrs.Remove(k); }
-            if (a.ContainsKey("show"))
-            {
-                var sh = (string?)a["show"] ?? "all";
-                if (!Rebars.Shows.Contains(sh)) throw new CommandException("A distribution shows all its bars, its ends, or one.");
-                if (sh == "all") attrs.Remove("show"); else attrs["show"] = sh;
-            }
+            RebarDisplay.Write(attrs, a, "all", "A distribution");
         }
+    }
+
+    /// <summary>The distribution a display command names, and its kind: a distribution, a rebar set or a set of free bars.</summary>
+    static (Entity E, string Kind) Displayed(IModelView m, JsonObject a)
+    {
+        var e = m.Get((string?)a["id"] ?? "") ?? throw new CommandException("There is no such distribution.");
+        if (e.Class == Rebars.RunClass) return (e, "runs");
+        if (e.Class == RebarSets.Class) return (e, "sets");
+        if (FreeBars.Is(e) && FreeBars.Count(e) > 1) return (e, "freeSets");
+        throw new CommandException("Only a distribution, a rebar set or a set of free bars shows some of its bars.");
+    }
+
+    /// <summary>Each bar of a distribution as <paramref name="view"/> sees it (its points in the view), in the distribution's order; empty when the view does not show it.</summary>
+    static List<IReadOnlyList<Vec2>> DisplayedChains(IQueryContext q, Entity view, Entity e)
+    {
+        var m = q.Model;
+        if (e.Class == Rebars.RunClass)
+        {
+            if (e.Str("viewId") != view.Id) return [];
+            var (path, positions, _, _) = Rebars.RunOf(e, Rebars.SpecOf(e));
+            return [.. positions.Select(p => (IReadOnlyList<Vec2>)[path.PointAt(p)])];
+        }
+        if (Views.Render(q, view, withMarks: false).Frame is not { } frame) return [];
+        if (e.Class == RebarSets.Class)
+        {
+            if (RebarSets.Lay(m, q.Geometry, e, RebarSettings.Of(m)) is not { } laid) return [];
+            return [.. laid.Pieces.GroupBy(p => p.Position).OrderBy(g => g.Key).Select(g => (IReadOnlyList<Vec2>)[.. g.SelectMany(p => new[] { frame.Map(p.A), frame.Map(p.B) })])];
+        }
+        var shape = FreeBars.ShapeOf(m, e);
+        var chain = FreeBars.Chain(shape.Centreline);
+        return [.. FreeBars.Copies(e, shape).Select(o => (IReadOnlyList<Vec2>)[.. chain.Select(p => frame.Map(o.Apply(p)))])];
     }
 
     // ─── Drawing ───────────────────────────────────────────────────────────
@@ -945,10 +1100,13 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         var lapOffset = new Vec2(0, 0);
         if (e.NumOrNull("lapOffset") is { } lo && Math.Abs(lo) > 1e-9 && nominal.Count >= 2)
             lapOffset = (nominal[1] - nominal[0]).Normalized().Perp * (lo + Math.Sign(lo) * 0.5 * c.Mm);
+        // Spread along a line in the drawing's plane (GitHub #341): every copy drawn where it stands, as an array's.
+        var spread = Rebar3D.SpreadOffsets(c.Model, e, st);
+        foreach (var shift in spread)
         for (var ix = 0; ix < nx; ix++)
             for (var iy = 0; iy < ny; iy++)
             {
-                var off = new Vec2(ix * dx, iy * dy) + lapOffset;
+                var off = new Vec2(ix * dx, iy * dy) + lapOffset + shift;
                 switch (view)
                 {
                     case "top":
@@ -984,11 +1142,13 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         // The mark's balloon with its leader, and what the bar is: drawn with the view's other labels, beside what was drawn here.
         var drawn = mk.Lines.Where(l => l.Layer == layer).Select(l => (l.A, l.B)).ToList();
         var style = LabelStyle.Resolve("bars", st, element: RebarLabels.StyleOf(e));
-        var text = style.Text(RebarLabels.FactsOf(e, s, st, Rebars.Pieces(e).ToString(CultureInfo.InvariantCulture)), st.Notation);
+        var text = style.Text(RebarLabels.FactsOf(e, s, st, Rebars.PiecesIn(c.Model, c.Services, c.Geometry, e, st).ToString(CultureInfo.InvariantCulture)), st.Notation);
         labels.Add(new LabelRequest(mk, e.Id, "label", style, text, Rebars.Mark(e), color, drawn, view == "section" ? [at] : [], view == "section" ? null : RebarLabels.AlongOf(drawn), Rebars.LabelPlaceOf(e)) { Own = true, MarkText = RebarMarks.TextOf(st, e) });
         // What the interface drags: the shape's grips where they stand now, its point and its label.
         var grips = new JsonArray(RebarShapes.Grips(s).Select(g => (JsonNode)new JsonObject { ["key"] = g.Key, ["at"] = Rebars.J(RebarShapes.Place(s, at, g.At)) }).ToArray());
         mk.Data = new JsonObject { ["grips"] = grips, ["at"] = Rebars.J(at) };
+        // The spread line's ends, dragged onto a host's edge (GitHub #341).
+        if (Rebar3D.SpreadLine.Of(e) is { } line) mk.Data["spread"] = new JsonObject { ["start"] = Rebars.J(line.Start), ["end"] = Rebars.J(line.End), ["copies"] = spread.Count };
         // Seen from the front, the anchors standing the cover outside the bar (decision 226): dragged onto the formwork's face.
         if (view == "front") mk.Data["anchors"] = AnchorsJson(s, at, RebarAnchors.CoverOf(c.Model, e, st).Cover);
         return mk;
@@ -1027,10 +1187,8 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         // Each bar seen across the path: a stirrup in a beam's section is a line as tall as it is (b), in plan as wide (a).
         var size = e.NumOrNull("size") ?? (s.Shape == "stirrup" ? s["b"] : Math.Max(ext.Max.Y - ext.Min.Y, ext.Max.X - ext.Min.X));
         var side = e.Num("side");
-        var show = e.Str("show") ?? "all";
-        List<double> drawn = positions;
-        if (show == "one") drawn = [positions[positions.Count / 2]];
-        else if (show == "ends" && positions.Count > 3) drawn = [positions[0], positions[positions.Count / 2], positions[^1]];
+        // The bars it shows (decision 3480): the view's display for it, its own, the project's, all.
+        List<double> drawn = [.. RebarDisplay.Of(e, "runs", st, c.View).Pick(positions.Count).Select(i => positions[i])];
         foreach (var st0 in drawn)
         {
             var (p, n) = (path.PointAt(st0), path.TangentAt(st0).Perp);
@@ -1089,6 +1247,11 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
                 if (e.Bool("mirrorY")) attrs.Remove("mirrorY"); else attrs["mirrorY"] = true;
             }
             else attrs["rotation"] = Math.Round(rot + t.Turn * 180 / Math.PI, 6);
+            if (Rebar3D.SpreadLine.Of(e) is { } line && attrs[Rebar3D.SpreadLine.Key] is JsonObject so)
+            {
+                so["start"] = Rebars.J(t.Point(line.Start));
+                so["end"] = Rebars.J(t.Point(line.End));
+            }
         }
         else
         {
@@ -1100,6 +1263,7 @@ public sealed class RebarModule : ILapinModule, IViewAnnotations, IElementPlacem
         {
             if (place.At is { } at) lo["at"] = Rebars.J(t.Point(at));
             if (place.Elbow is { } elbow) lo["elbow"] = Rebars.J(t.Point(elbow));
+            if (place.Text is { } text) lo["text"] = Rebars.J(t.Point(text));
         }
         return attrs;
     }

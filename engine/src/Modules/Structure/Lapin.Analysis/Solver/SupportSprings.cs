@@ -27,6 +27,7 @@ public sealed partial class StructuralProblem
     void SupportSprings(IModelView m)
     {
         var p = Problem;
+        RecordHolders();
         var settings = new Dictionary<string, SupportSettings?>();
         SupportSettings? Of(string id) => settings.TryGetValue(id, out var s) ? s : settings[id] = SupportSettings.Of(m.Get(id));
         // A support on springs: its own (analysisSupport), else the piles that carry it (decision 1027).
@@ -37,7 +38,7 @@ public sealed partial class StructuralProblem
             for (var n = 0; n < p.Nodes.Count; n++)
             {
                 if (p.Held[n] == null) continue;
-                var sup = anode.TryGetValue(n, out var a) && a.Support is { } own ? own : supports.FirstOrDefault(s => s.ForFrame == null && Under(s, p.Nodes[n]));
+                var sup = HoldingSupport(n, anode, supports);
                 if (sup == null || !supports.Contains(sup)) continue;
                 if (!nodesOf.TryGetValue(sup, out var list)) nodesOf[sup] = list = [];
                 list.Add(n);
@@ -103,7 +104,10 @@ public sealed partial class StructuralProblem
                         winkler++;
                     }
                 }
-                if (st.Springs is { } sp)
+                // A placed support owns the six degrees of freedom: the physical support's own springs give way to it;
+                // its Winkler bed and pile springs above stay.
+                var placedHere = anode.TryGetValue(n, out var an) ? an.Placed : null;
+                if (st.Springs is { } sp && placedHere == null)
                     for (var d = 0; d < 6; d++)
                     {
                         if (sp[d] is not { } v) continue;
@@ -113,7 +117,7 @@ public sealed partial class StructuralProblem
                     }
                 p.Held[n] = held;
                 if (k.Any(x => x != 0)) p.Links.Add(Link.Spring(n, k, $"support:{sup.SourceId}:{p.NodeIds[n]}"));
-                if (st.CompressionOnly) { p.Uplift.Add(n); lifting++; }
+                if (st.CompressionOnly && placedHere == null) { p.Uplift.Add(n); lifting++; }
             }
         }
 
@@ -138,14 +142,41 @@ public sealed partial class StructuralProblem
                 held[0] = held[1] = true;
                 p.Held[n] = held;
                 p.Links.Add(Link.Spring(n, [0, 0, ks * a, 0, 0, 0], $"slab:{info.SourceId}:{p.NodeIds[n]}"));
-                if (st.CompressionOnly) { p.Uplift.Add(n); lifting++; }
+                var placedHere = anode.TryGetValue(n, out var an) ? an.Placed : null;
+                if (st.CompressionOnly && placedHere == null) { p.Uplift.Add(n); lifting++; }
                 slabNodes++;
             }
+        }
+        // The placed node supports: they own the node's six degrees of freedom, last, over the derived support (its ground
+        // springs stay as links above); their own springs and compression-only own the node's lift setting.
+        var placedLifting = 0;
+        foreach (var an in Model.Nodes)
+        {
+            if (an.Placed is not { } ps || !NodeIndex.TryGetValue(an, out var n)) continue;
+            var held = p.Held[n] is { } h ? (bool[])h.Clone() : new bool[6];
+            var k = new double[36];
+            for (var d = 0; d < 6; d++)
+            {
+                switch (ps.Spec.States[d])
+                {
+                    case "held": held[d] = true; break;
+                    case "spring":
+                        held[d] = false;
+                        if (ps.Spec.Springs[d] is { } v && v > 0) k[d * 6 + d] = v;
+                        break;
+                    default: held[d] = false; break;
+                }
+            }
+            p.Held[n] = held;
+            if (k.Any(x => x != 0)) p.Links.Add(Link.Spring(n, k, $"placed:{ps.Id}:{p.NodeIds[n]}"));
+            if (ps.Spec.CompressionOnly) { p.Uplift.Add(n); placedLifting++; lifting++; }
         }
         foreach (var (_, info) in Surfaces.Where(x => x.Value.Kind == "slab"))
             if (Of(info.SourceId) is { Winkler: null }) Notes.Add($"„{info.Name}”: a slab takes Winkler's ks only; its other support values do nothing.");
         if (nodesOf.Count == 0 && slabs == 0)
         {
+            if (placedLifting > 0) Notes.Add($"{placedLifting} placed support node{(placedLifting == 1 ? "" : "s")} in compression only: each combination solved again where one would pull, lifted (free).");
+
             var unseen = Model.Shells.Where(s => s.Source.Kind == "slab" && !Surfaces.Any(x => x.Value.SourceId == s.Source.SourceId) && Of(s.Source.SourceId) is { Winkler: not null }).Select(s => s.Source.Name).Distinct().ToList();
             if (unseen.Count > 0) Notes.Add($"Winkler's bed under {string.Join(", ", unseen.Take(6))}: the slab is not analysed as a shell (the analysis options), so the bed does nothing.");
             return;
@@ -233,6 +264,45 @@ public sealed partial class StructuralProblem
         var (jxx, jyy, jxy) = (ixx / 12, iyy / 12, ixy / 24);
         return (Math.Abs(a), Math.Abs(jxx - a * yc * yc), Math.Abs(jyy - a * xc * xc), Math.Sign(a) * (jxy - a * xc * yc));
     }
+
+    /// <summary>The support that holds a node: the one its analytical node carries, else the first of <paramref name="supports"/> under it (a shell wall's foot along a strip).</summary>
+    AnalyticalSupport? HoldingSupport(int n, Dictionary<int, ANode> analyticalNode, IEnumerable<AnalyticalSupport> supports) =>
+        analyticalNode.TryGetValue(n, out var a) && a.Support is { } own ? own : supports.FirstOrDefault(s => s.ForFrame == null && Under(s, Problem.Nodes[n]));
+
+    Dictionary<AnalyticalSupport, List<int>> _held = [];
+
+    /// <summary>
+    /// Which nodes each support holds, noted before the springs go on: a slab on Winkler's bed holds its own nodes' ux and uy
+    /// (and gives them a spring) after this, and those nodes are the slab's, not the footing's under or beside it that the 2 m
+    /// above its top would reach.
+    /// </summary>
+    void RecordHolders()
+    {
+        var held = new Dictionary<AnalyticalSupport, List<int>>();
+        // The ground supports come after those the nodes carry: a strip whose both ends are steel column bases carries no node, and the
+        // wall's foot nodes between the ends (restrained like them) are found under it only through this list.
+        var supports = Model.Nodes.Select(n => n.Support).OfType<AnalyticalSupport>().Concat(Model.GroundSupports).Distinct().ToList();
+        var anode = NodeIndex.ToDictionary(x => x.Value, x => x.Key);
+        for (var n = 0; n < Problem.Nodes.Count; n++)
+        {
+            if (Problem.Held[n] == null || HoldingSupport(n, anode, supports) is not { } sup) continue;
+            if (!held.TryGetValue(sup, out var list)) held[sup] = list = [];
+            list.Add(n);
+            // A steel column's base holds the node in the footing's place, and the footing still carries what the base gives.
+            if (anode.TryGetValue(n, out var a) && a.Footing is { } footing && !ReferenceEquals(footing, sup))
+            {
+                if (!held.TryGetValue(footing, out var under)) held[footing] = under = [];
+                under.Add(n);
+            }
+        }
+        _held = held;
+    }
+
+    /// <summary>The solver's nodes a support holds (the footing checks read their reactions): its own under the columns it carries, and a shell wall's foot along it.</summary>
+    public IReadOnlyList<int> NodesHeldBy(AnalyticalSupport support) => _held.TryGetValue(support, out var nodes) ? nodes : [];
+
+    /// <summary>Whether a support holds a node of a wall that is a line support in S1: that wall's own weight is not in the reactions the support gives.</summary>
+    public bool HoldsLineWall(AnalyticalSupport support) => NodesHeldBy(support).Any(LineWallNodes.Contains);
 
     /// <summary>Whether a support's footprint or strip is under a point (as the analytical model finds the feet it holds).</summary>
     static bool Under(AnalyticalSupport s, Vec3 at)

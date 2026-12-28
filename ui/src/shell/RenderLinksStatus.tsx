@@ -2,12 +2,13 @@
  * The status bar's chips of Send to renderer (docs/plan-render-bridge.md R3): one per render link, "Twinmotion · house.render.glb ·
  * 12:03", spinning while the file is written, in the error colour when it could not be (the message as its tooltip), with a
  * warning when elements changed storey at the last write (the renderer resets what was changed on them). A click opens its
- * menu: Write now, Edit…, Rename materials in renderer…, Show in folder, Open in Twinmotion / D5, Stop.
+ * menu: Write now, Edit…, Rename materials in renderer…, Show in folder, Open in Twinmotion / D5 / Godot, Stop.
  * The links are asked of the engine when the project opens and whenever a link node changes (made, changed, removed, undone);
  * each write's state comes as a `render.linkState` event.
  */
 
 import { AlertTriangle, Clapperboard, Loader2 } from 'lucide-react';
+import { sendToBlender, stopSyncing, useBlenderSync } from '../modules/core/blenderSync';
 import { useEffect } from 'react';
 import { engine, execute, query, useSession } from '../engine/session';
 import { isDesktop } from '../engine/files';
@@ -55,8 +56,11 @@ function chipMenu(link: RenderLinkDto, x: number, y: number, available: boolean)
     { label: 'Rename materials in renderer…', disabled: !available, onSelect: () => void renameMaterials(link) },
     { label: 'Show in folder', disabled: !desktop, onSelect: () => void openPath(folderOf(link.path)) },
   ];
+  // Godot: Lapin's viewer project beside the file, opened with the program the system gives project.godot (Godot).
+  if (link.target === 'godot')
+    items.push({ label: 'Open in Godot', disabled: !desktop || !link.viewer || !useRenderLinks.getState().states[link.id]?.exists, onSelect: () => { if (link.viewer) void openPath(link.viewer); } });
   // The file opened with the program the system gives its kind: Twinmotion or D5 when they are that program.
-  if (link.target !== 'other')
+  else if (link.target !== 'other')
     items.push({ label: link.target === 'd5' ? 'Open in D5 Render' : 'Open in Twinmotion', disabled: !desktop || !useRenderLinks.getState().states[link.id]?.exists, onSelect: () => void openPath(link.path) });
   items.push({ label: 'Stop', onSelect: () => void execute('render.unlink', { id: link.id }).then((r) => { if (r) notify(phrase('Stopped: the file stays where it is.')); }) });
   openContextMenu(x, y, items);
@@ -78,6 +82,30 @@ function Chip({ link, available }: { link: RenderLinkDto; available: boolean }) 
   );
 }
 
+/** The chip of Send to Blender's "Keep syncing": its last write's time; a click writes now, opens the dialog or stops. */
+function BlenderChip() {
+  const { keeping, folder, state, at, message } = useBlenderSync();
+  if (!keeping || !folder) return null;
+  const failed = state === 'failed';
+  const time = at ? `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '';
+  return (
+    <button type="button" className={`status-link render-chip ${failed ? 'render-failed' : state === 'writing' ? 'render-busy' : 'render-idle'}`} data-testid="blender-chip" data-no-i18n
+      title={failed ? message ?? '' : folder}
+      onClick={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        openContextMenu(r.left, r.top - 4, [
+          { label: 'Write now', onSelect: () => void sendToBlender(folder) },
+          { label: 'Edit…', onSelect: () => useUi.setState({ dialog: 'sendToBlender' }) },
+          { label: 'Show in folder', disabled: !isDesktop(), onSelect: () => void openPath(folder) },
+          { label: 'Stop', onSelect: () => stopSyncing() },
+        ]);
+      }}>
+      {state === 'writing' ? <Loader2 size={11} className="spin" /> : <Clapperboard size={11} />}
+      {' '}Blender{time ? ` · ${time}` : ''}
+    </button>
+  );
+}
+
 export function RenderLinksStatus() {
   const connected = useSession((s) => s.connected);
   const signature = useSession((s) => linkSignature(nodesOfType(s.nodes, 'LapinRenderLink')));
@@ -89,6 +117,5 @@ export function RenderLinksStatus() {
   useEffect(() => keepRealisticInStep(), []);
   // The links asked again when the project opens and when a link node changes (an undo of a link command too).
   useEffect(() => { if (connected) void loadRenderLinks(); }, [connected, signature]);
-  if (!links.length) return null;
-  return <>{links.map((l) => <Chip key={l.id} link={l} available={available} />)}</>;
+  return <>{links.map((l) => <Chip key={l.id} link={l} available={available} />)}<BlenderChip /></>;
 }

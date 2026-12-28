@@ -33,7 +33,7 @@ public static class PartParams
     static double? Num(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out var b) ? (b ? 1 : 0) : Json.Number(n);
     static bool? Flag(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
 
-    internal static string? FormulaOf(JsonObject p) => ((string?)p["formula"])?.Trim() is { Length: > 0 } f ? f : null;
+    internal static string? FormulaOf(JsonObject p) => (string?)p["formula"] is { } t && Parts.Formula(t) is { Length: > 0 } f ? f : null;
     internal static bool IsDerived(JsonObject p) => FormulaOf(p) != null;
     internal static bool IsInstance(JsonObject p) => Flag(p["instance"]) ?? true;
     /// <summary>A parameter the placed part takes from its assembly's host when it stands in one (decision 1233, <see cref="Parts.Followed"/>).</summary>
@@ -125,6 +125,15 @@ public static class PartParams
         if (obj[key] is JsonValue v && v.TryGetValue<string>(out var s)) o.Add(new(where, s, t => obj[key] = t));
     }
 
+    static void StepSites(List<Site> o, string step, JsonObject f)
+    {
+        foreach (var key in PartBodies.StepNumbers) Cell(o, step, f, key);
+        foreach (var key in PartBodies.StepVectors) Cell(o, step, f[key] as JsonArray);
+        foreach (var key in PartBodies.StepPointLists)
+            foreach (var p in PartBodies.PointsOf(f[key])) Cell(o, step, p);
+        Cell(o, $"the condition of {step}", f, "when");
+    }
+
     /// <summary>Every formula of a definition: the derived parameters', the bodies' corners, holes, depths, conditions and offsets, the sketches' offsets and constraint formulas.</summary>
     internal static List<Site> Sites(JsonObject def)
     {
@@ -146,16 +155,31 @@ public static class PartParams
                 Cell(o, $"the path of {name}", path, "radius");
             }
             foreach (var p in (b["cage"]?["points"] as JsonArray ?? []).OfType<JsonArray>()) Cell(o, $"the cage of {name}", p);
+            // A sculptural body's own 3D path and carved-surface normal (PartSculptural.ReadPath3D / ReadVec3).
+            foreach (var p in (b["points3d"] as JsonArray ?? []).OfType<JsonArray>()) Cell(o, $"the path of {name}", p);
+            Cell(o, $"the surface normal of {name}", b["surfaceNormal"] as JsonArray);
             foreach (var s in (b["stretch"] as JsonArray ?? []).OfType<JsonObject>()) Cell(o, $"the size of {name}", s, "by");
             Cell(o, $"the offset of {name}", b["offset"] as JsonArray);
+            // The body's own 3D transform, its revolve axis and its inline loft profiles and steps.
+            Cell(o, $"the rotation of {name}", b["rotate"] as JsonArray);
+            if (b["scale"] is JsonArray scale) Cell(o, $"the scale of {name}", scale); else Cell(o, $"the scale of {name}", b, "scale");
+            Cell(o, $"the origin of {name}", b["origin"] as JsonArray);
+            if (b["axis"] is JsonObject axis) { Cell(o, $"the axis of {name}", axis["at"] as JsonArray); Cell(o, $"the axis of {name}", axis["dir"] as JsonArray); }
+            Cell(o, $"the axis of {name}", b["axisAt"] as JsonArray);
+            Cell(o, $"the twist's centre of {name}", b["twistAbout"] as JsonArray);
+            Cell(o, $"the axis of {name}", b["axisDir"] as JsonArray);
+            foreach (var pr in (b["profiles"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                foreach (var p in (pr["points"] as JsonArray ?? []).OfType<JsonArray>()) Cell(o, $"the profiles of {name}", p);
+                Cell(o, $"the profiles of {name}", pr["offset"] as JsonArray);
+            }
+            var bs = 0;
+            foreach (var f in (b["steps"] as JsonArray ?? []).OfType<JsonObject>()) StepSites(o, $"step {++bs} ({(string?)f["op"]}) of {name}", f);
         }
         var k = 0;
         foreach (var f in (def["features"] as JsonArray ?? []).OfType<JsonObject>())
         {
-            var step = $"step {++k} ({(string?)f["op"]})";
-            foreach (var key in PartBodies.StepNumbers) Cell(o, step, f, key);
-            foreach (var key in PartBodies.StepVectors) Cell(o, step, f[key] as JsonArray);
-            Cell(o, $"the condition of {step}", f, "when");
+            StepSites(o, $"step {++k} ({(string?)f["op"]})", f);
         }
         foreach (var sk in PartSketches.SketchesOf(def).OfType<JsonObject>())
         {
@@ -297,7 +321,7 @@ public static class PartParams
         if (formula != null)
         {
             if (kind == "text") throw new CommandException($"{key} is a text: a text takes no formula.");
-            pc["formula"] = ParamFormulas.Check(formula);
+            pc["formula"] = ParamFormulas.Check(Parts.Formula(formula));
         }
         else if (kind == "text") pc["default"] = Text(po["default"]);
         else

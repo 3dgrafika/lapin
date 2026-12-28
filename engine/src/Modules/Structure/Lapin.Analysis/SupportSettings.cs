@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Lapin.Model;
 using Lapin.Platform;
+using Lapin.Platform.Analysis;
 
 namespace Lapin.Analysis;
 
@@ -13,7 +14,7 @@ namespace Lapin.Analysis;
 public sealed record SupportSettings(double?[]? Springs, double? Winkler, bool CompressionOnly)
 {
     public const string Key = "analysisSupport";
-    public const double MaxStiffness = 1e12;
+    public const double MaxStiffness = PlacedSupportSpec.MaxStiffness;
     /// <summary>The classes a support's springs go on: footings, slabs on the ground, steel column bases (the steel module's node, by its class name), and a pile under no footing (decision 1027).</summary>
     public static readonly string[] Classes = [IfcClass.Footing, IfcClass.Slab, "LapinSteelNode", IfcClass.Pile];
 
@@ -77,7 +78,7 @@ public sealed record SupportSettings(double?[]? Springs, double? Winkler, bool C
         }
         foreach (var id in ids)
         {
-            var e = ctx.Model.Get(id) ?? throw new CommandException($"There is no {id}.");
+            var e = ctx.Model.Get(id) ?? throw Refusal.Gone(id);
             if (!Classes.Contains(e.Class)) throw new CommandException($"„{e.Name}” is no footing, pile, column base or slab: springs are a support's.");
             if (e.Class == IfcClass.Slab && a.ContainsKey("springs") && a["springs"] is not null) throw new CommandException("A slab on the ground takes Winkler's ks (winkler), not springs.");
             if (e.Class == "LapinSteelNode" && ks != null) throw new CommandException("A column base takes springs, not Winkler's ks: it has no footprint.");

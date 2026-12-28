@@ -15,8 +15,11 @@ namespace Lapin.Architecture.Stairs;
 /// </summary>
 public sealed record StairRules(
     string Set, double RiserMin, double RiserMax, double RiserTarget, double TreadMin, double TreadMax, double TreadTarget,
-    double StepMin, double StepMax, double MinWidth, int MaxRisers, double Headroom, double MaxSlope, int MinRisers = 3, bool AimTread = false)
+    double StepMin, double StepMax, double MinWidth, int MaxRisers, double Headroom, double MaxSlope, int MinRisers = 3, bool AimTread = false,
+    double InnerTreadMin = 0, double InnerTreadAt = 0)
 {
+    // InnerTreadMin (in-app report #323): a spiral's or curved stair's least tread on its inner side, measured InnerTreadAt in from
+    // the inner edge (0: on the edge itself, the narrowest), as some regulations ask; 0, not checked.
     public static readonly StairRules Residential = new("residential", 0.15, 0.18, 0.17, 0.26, 0.32, 0.28, 0.60, 0.64, 0.90, 18, 2.00, 0.08, AimTread: true);
     public static readonly StairRules Public = new("public", 0.13, 0.16, 0.16, 0.28, 0.34, 0.30, 0.60, 0.64, 1.20, 16, 2.10, 0.06, AimTread: true);
     public static readonly StairRules Entrance = new("entrance", 0.12, 0.17, 0.15, 0.30, 0.40, 0.35, 0.60, 0.70, 1.20, 10, 2.10, 0.06, MinRisers: 1, AimTread: true);
@@ -37,9 +40,11 @@ public sealed record StairRules(
 /// <para><see cref="FootingDepth"/>: the first flight's foot stands on a footing of its own (forum topic 104, "foundation can be
 /// made apart"), a strip <see cref="FootingWidth"/> wide under the first tread, its face flush with the first riser, this deep under
 /// the floor; null or 0, none.</para>
+/// <para><see cref="SmoothSoffit"/> (in-app report #323): a spiral's or curved stair's waist slab smooth underneath, a helical soffit
+/// a waist under the steps' inner corners, as a flight's slab is, instead of each tread a block stepped under the next; off by default.</para>
 /// </summary>
 public sealed record StairConstruction(string Kind, double Waist, double LandingThickness, string Concrete, double? LandingBeamWidth = null, double? LandingBeamDepth = null,
-    double? FootingDepth = null, double FootingWidth = 0.3);
+    double? FootingDepth = null, double FootingWidth = 0.3, bool SmoothSoffit = false);
 
 /// <summary>
 /// What the architect sees: the finish on the treads (the riser is measured on the finished surfaces, what people walk on) and the nosing.
@@ -92,8 +97,12 @@ public sealed record StairRailing(string Sides, double Height, double BarSize, d
 /// stair entire), <see cref="Break"/> "zigzag" or "double" (<see cref="StairPlan"/>).
 /// <para><see cref="NumbersAboveCut"/> (in-app report #219, decision 1050): false numbers only the steps under the cut, the part over
 /// it drawn but not numbered; true (the default) numbers them all. Over the cut and not drawn ("hidden"), they are never numbered.</para>
+/// <para><see cref="UpText"/> and <see cref="DownText"/> (forum topic 501, post #5): the words by the arrow, "UP" at its foot and "DN" where a
+/// plan of the storey above sees it go down; null (the default), the project's drawing language's (<c>DrawingWords</c>: SUBE and BAJA in
+/// Spanish), a word of the type's own a local notation that wins.</para>
 /// </summary>
-public sealed record StairPlanSymbols(bool Numbers = false, bool Label = false, bool Up = true, string AboveCut = "dashed", string Break = "zigzag", bool NumbersAboveCut = true);
+public sealed record StairPlanSymbols(bool Numbers = false, bool Label = false, bool Up = true, string AboveCut = "dashed", string Break = "zigzag", bool NumbersAboveCut = true,
+    string? UpText = null, string? DownText = null);
 
 /// <summary>
 /// A stair type as the configurator edits it: the shape (a straight run, a
@@ -143,9 +152,51 @@ public sealed record StairSpec(
     /// </summary>
     int Between = 0,
     double LandingWidth = 0,
-    int? LandingRiser = null)
+    int? LandingRiser = null,
+    /// <summary>A spiral round a pole (the default) or without one (in-app report #323), its treads carried otherwise.</summary>
+    bool Pole = true,
+    /// <summary>
+    /// What sizes a spiral or curved stair (in-app report #323): "inner", its <see cref="InnerRadius"/> and its width (as before);
+    /// "outer", <see cref="OuterRadius"/> and its width, the inner radius what is left; "both", the two radii, the width between them.
+    /// </summary>
+    string RadiusBy = "inner",
+    /// <summary>A spiral's or curved stair's outer radius when <see cref="RadiusBy"/> is "outer" or "both", metres.</summary>
+    double OuterRadius = 0,
+    /// <summary>
+    /// How a plan of the storey above draws the part of the stair under the cut of its own storey's plan (forum topic 501): the
+    /// flight coming up from below, before the break line: "continuous" (as the rest), "dashed" or "halftone". Null: continuous,
+    /// as every stair type was drawn before (a type saved by an older build keeps its plans); a new type is dashed (<see cref="Default"/>).
+    /// </summary>
+    string? LowerFlight = null,
+    /// <summary>
+    /// A four-flight stair turned by winders (a user's question, 24.12.2026): the winders at its second corner; null, as many as at
+    /// the first (<see cref="Winders"/>). Its third corner's are <see cref="WindersEnd"/>, as a U's second's.
+    /// </summary>
+    int? WindersMid = null)
 {
-    public static readonly string[] Shapes = ["straight", "straight-landing", "l", "u", "spiral", "curved", "split"];
+    /// <summary>What may size a round stair (<see cref="RadiusBy"/>).</summary>
+    public static readonly string[] RadiusModes = ["inner", "outer", "both"];
+    /// <summary>A spiral that stands on its pole.</summary>
+    public bool HasPole => Shape == "spiral" && Pole;
+    /// <summary>The pole's radius round which a spiral's treads start at <paramref name="inner"/>.</summary>
+    public static double PoleRadius(double inner) => Math.Max(0.03, Math.Min(0.08, inner * 0.8));
+    /// <summary>
+    /// A round stair's inner radius and width for the width asked (<paramref name="width"/>, the type's or the instance's), as
+    /// <see cref="RadiusBy"/> says: the outer radius kept when it is given, the inner one never under 30 mm.
+    /// </summary>
+    public (double Inner, double Width) RoundSize(double width)
+    {
+        var inner = Math.Max(0.03, InnerRadius);
+        if (RadiusBy == "outer" && OuterRadius > 0)
+        {
+            inner = Math.Max(0.03, OuterRadius - width);
+            return (inner, Math.Max(0.1, OuterRadius - inner));
+        }
+        if (RadiusBy == "both" && OuterRadius > 0) return (inner, Math.Max(0.1, OuterRadius - inner));
+        return (inner, width);
+    }
+
+    public static readonly string[] Shapes = ["straight", "straight-landing", "l", "u", "spiral", "curved", "split", "square"];
     /// <summary>The shapes a ramp takes: straight, straight with landings, an L, a switchback.</summary>
     public static readonly string[] RampShapes = ["straight", "straight-landing", "l", "u"];
     public static readonly string[] RiseAnchors = ["below", "level"];
@@ -153,13 +204,18 @@ public sealed record StairSpec(
     public static readonly string[] RailingStyles = ["bar", "balusters", "glass", "cable", "panel"];
     public static readonly string[] Turns = ["landing", "winders"];
     public static readonly string[] Sides = ["none", "left", "right", "both"];
+    /// <summary>How a plan of the storey above draws the flight from the lower storey (forum topic 501).</summary>
+    public static readonly string[] LowerFlights = ["continuous", "dashed", "halftone"];
+    /// <summary>The flight from the lower storey's style, an unknown or missing one continuous.</summary>
+    public string LowerFlightStyle => LowerFlight is { } lf && LowerFlights.Contains(lf) ? lf : "continuous";
 
     public static StairSpec Default(string name = "Concrete stair 100") => new(
         "stair", name, "straight", "landing", 3, 1.0, 0, 0,
         StairRules.Residential,
         new StairConstruction("rc", 0.15, 0.15, "Reinforced concrete"),
         new StairFinish(0.03, "Stone", 0.02),
-        new StairRailing("left", 0.9, 0.04, 0.03, 1.2));
+        new StairRailing("left", 0.9, 0.04, 0.03, 1.2),
+        LowerFlight: "dashed");
 
     /// <summary>
     /// Entrance steps: the few steps from the ground up to a porch or a door,
@@ -211,6 +267,12 @@ public sealed record StairSpec(
             Railing = new StairRailing("right", 0.9, 0.04, 0.03, 1.2, "glass", "round"),
         },
         ["split"] = () => Default("Split stair") with { Shape = "split", Width = 1.6, Gap = 0.1, Railing = new StairRailing("both", 0.9, 0.05, 0.04, 1.2, "balusters", "round") },
+        // A user's question (24.12.2026): four flights round a square well, turning at three corners on landings or by winders.
+        ["four-flight"] = () => Default("Four-flight stair (landings)") with { Shape = "square", Railing = new StairRailing("both", 0.9, 0.04, 0.03, 1.2) },
+        ["four-flight-winders"] = () => Default("Four-flight stair (winders)") with
+        {
+            Shape = "square", Turn = "winders", Winders = 3, Width = 0.9, Railing = new StairRailing("both", 0.9, 0.04, 0.03, 1.2),
+        },
         ["ramp"] = () => Ramp(),
         ["switchback-ramp"] = () => Ramp("Switchback ramp") with { Shape = "u", MaxRun = 6 },
         // An entrance ramp (report #53): from the ground up to the storey's level, solid, as the entrance steps are.
@@ -240,10 +302,12 @@ public sealed record StairSpec(
         "spiral" => "SPIRAL_STAIR",
         "curved" => "CURVED_RUN_STAIR",
         "split" => "DOUBLE_RETURN_STAIR",
+        // Four flights round a well (IFC4 IfcStairTypeEnum): three quarter-space landings, or the winders of a three-quarter turn.
+        "square" => Turn == "winders" ? "THREE_QUARTER_WINDING_STAIR" : "THREE_QUARTER_TURN_STAIR",
         _ => "NOTDEFINED",
     };
 
-    public bool Turns_ => Shape is "l" or "u";
+    public bool Turns_ => Shape is "l" or "u" or "square";
     /// <summary>A spiral or curved stair: its steps fan round a centre, not along flights.</summary>
     public bool Round => Shape is "spiral" or "curved";
 
@@ -280,6 +344,7 @@ public sealed record StairSpec(
                 Slope = Math.Clamp(s.Slope, 0.005, 0.5),
                 Winders = Math.Clamp(s.Winders, 1, 6),
                 WindersEnd = s.WindersEnd is { } we ? Math.Clamp(we, 1, 6) : null,
+                WindersMid = s.WindersMid is { } wm ? Math.Clamp(wm, 1, 6) : null,
                 Between = Math.Clamp(s.Between, 0, 12),
                 Width = Math.Clamp(s.Width, 0.5, 5),
                 Gap = Math.Clamp(s.Gap, 0, 2),
@@ -288,8 +353,13 @@ public sealed record StairSpec(
                 LandingRiser = s.LandingRiser is { } lr && lr > 0 ? Math.Clamp(lr, 1, 60) : null,
                 Rise = s.Rise is { } rise && rise > 0 ? Math.Clamp(rise, 0.05, 10) : null,
                 InnerRadius = Math.Clamp(s.InnerRadius, 0.03, 20),
+                RadiusBy = RadiusModes.Contains(s.RadiusBy) ? s.RadiusBy : "inner",
+                OuterRadius = Math.Clamp(s.OuterRadius, 0, 40),
+                // A least tread typed above the most (the type's dialog takes each freely): the most follows it, so the solver's bounds are in order (audit 28.12.2026).
+                Rules = s.Rules with { TreadMax = Math.Max(s.Rules.TreadMin, s.Rules.TreadMax), InnerTreadMin = Math.Clamp(s.Rules.InnerTreadMin, 0, 1), InnerTreadAt = Math.Clamp(s.Rules.InnerTreadAt, 0, 5) },
                 Sweep = s.Sweep is { } sw && sw > 0 ? Math.Clamp(sw, 10, 1440) : null,
                 SideWidth = s.SideWidth is { } sd && sd > 0 ? Math.Clamp(sd, 0.5, 5) : null,
+                LowerFlight = s.LowerFlight is { } lf && LowerFlights.Contains(lf) ? lf : null,
             };
         }
         catch (JsonException) { return null; }

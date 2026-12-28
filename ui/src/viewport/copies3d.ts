@@ -59,14 +59,15 @@ const shownCopies = new WeakMap<RenderItem, Shown>();
 
 /**
  * A copy's item as the view keeps it (the same object while its item, its mesh and the layers mode are the same, so the view
- * builds it again only when one of them changes); null when its mesh has not come.
+ * builds it again only when one of them changes); null when its mesh has not come. A reference too few share to be pooled
+ * (engine/instances.ts `drawnAsCopy`) comes as a copy too: its item is marked one (`instance.element`), so the view treats it as any copy.
  */
 export function copyShown(whole: RenderItem, meshes: ReadonlyMap<string, SharedMesh>, mode: LayerMode): RenderItem | null {
   const mesh = whole.instance ? meshes.get(whole.instance.mesh) : undefined;
   if (!mesh) return null;
   const known = shownCopies.get(whole);
   if (known && known.mesh === mesh && known.mode === mode) return known.item;
-  const item = { ...whole };
+  const item = whole.instance!.element ? { ...whole } : { ...whole, instance: { ...whole.instance!, element: true } };
   const s: Shown = { whole, mesh, mode, item };
   shownCopies.set(whole, s);
   byItem.set(item, s);
@@ -79,14 +80,26 @@ const byItem = new WeakMap<RenderItem, Shown>();
  * left it where a neighbour trims them (`RenderInstance.edges`, decision 2431; those arrays in `ownEdges`: its own, not shared, so
  * its faces stay instanced and only those lines are merged as its own); and its placement.
  */
-export function copyOf(item: RenderItem): { parts: RenderPart[]; matrix: ArrayLike<number>; mesh: SharedMesh; ownEdges: ReadonlySet<Float32Array> } | null {
+export function copyOf(item: RenderItem): { parts: RenderPart[]; matrix: ArrayLike<number>; mesh: SharedMesh; ownEdges: ReadonlySet<Float32Array>; ownUv: ReadonlySet<RenderPart> } | null {
   const s = byItem.get(item);
   if (!s || !item.instance) return null;
   const trimmed = item.instance.edges;
+  const uvs = item.instance.uvs;
   const ownEdges = new Set<Float32Array>();
-  const all = trimmed?.length ? s.mesh.parts.map((p, i) => { const e = trimmed[i]; if (!e) return p; ownEdges.add(e); return { ...p, edges: e }; }) : s.mesh.parts;
+  const ownUv = new Set<RenderPart>();
+  const all = trimmed?.length || uvs?.length
+    ? s.mesh.parts.map((p, i) => {
+      const e = trimmed?.[i], uv = uvs?.[i];
+      if (!e && !uv) return p;
+      if (e) ownEdges.add(e);
+      const q = { ...p, ...(e ? { edges: e } : {}), ...(uv ? { uv } : {}) };
+      // A part whose texture lies in the world (a reveal, GitHub #340): its faces its own geometry, laid with its own coordinates.
+      if (uv) ownUv.add(q);
+      return q;
+    })
+    : s.mesh.parts;
   const parts = s.mode === 'all' ? all : all.filter((p) => !p.hiddenBy?.includes(s.mode as 'noFinishes' | 'core' | 'coreLoadBearing'));
-  return { parts, matrix: item.instance.matrix, mesh: s.mesh, ownEdges };
+  return { parts, matrix: item.instance.matrix, mesh: s.mesh, ownEdges, ownUv };
 }
 
 /** A copy's group placed by its matrix (position, turn, scale: Move3D carries it by its position, as any element). */

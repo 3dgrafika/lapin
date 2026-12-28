@@ -115,3 +115,63 @@ others** — and **Add a layer extent** (the first free place, 2 cm past). Each 
   reproduced yet; may be a missing join rule or a bug.
 - Edit layers is reachable only from Architecture → Edit layers: the reply points to it.
 
+
+## A layer past a wall's faces (forum topic 508, Leo9idas, 14.12.2026; decision 3709; stage 1 built, decision 3868)
+
+**Stage 1, built (18.12.2026).** `edge: "exterior" | "interior"`, positive only, never cutting, on the type or the wall, the
+outermost layer with a thickness on that side only; straight, plumb walls of one thickness (`WallFaceExtents.Unsupported`).
+`Walls.AddFacePieces` builds the piece: the strip between the face and the face moved by the offset, cut at each end — free:
+square where the layer ends; joined (L, node): on the line from the corner of the two faces to where the two outer lines meet,
+each face moved by its own projection at that height (`WallFaceExtents.Of` of the neighbour), so two projections mitre and one
+stops flush with a wall that does not project — and, for the walls meeting its run on that side (a T's stem; both at a crossing),
+less the slab between their outer lines (the stem's projections included; at a crossing only the relating wall's is stopped by
+the other's projections). Built in heights where a neighbour's projection starts or stops, in the layer's pieces in height, cut
+by the roof, the bodies under it and the top planes widened past the faces, and by the openings' voids made through the widened
+frame (`Openings.Cutter`); recesses leave it whole. The IFC void (`Openings.CutterIn`) reaches past the faces by
+`WallFaceExtents.Reach`. Joined to its layer (`LayerExtents.AddJoined`), and in plan merged into the layer's cut outline when they
+share the face edge (`WallFaceExtents.Merged`; a separate outline otherwise). The faces' readers keep the bands: rooms, hosted
+elements, dimensions, snaps, finishes and sweeps do not see the projection, which is what a cap should do. Tests:
+`LayerFaceExtentTests`. Left: negative offsets (a recessed finish), a layer outermost only by its height range (the design below),
+curved and leaning walls, face grips in Edit layers, walls touching the projection without a join, and the decision on IFC parts
+(`IfcBuildingElementPart`) if a receiving tool needs the projection apart.
+
+### The design and the risks (16.12.2026, decision 3709)
+
+The ask: a wall type whose layer projects past the wall's faces (a coping over a thinner wall, a plinth, projecting
+cladding, a recessed finish), as AutoCAD Architecture's signed *edge offset* per component does, priority settling the
+overlaps. Not built: what follows is the design and what stops it today.
+
+**The design that fits.** It is a layer extent across the thickness, beside the four edges a wall's layer already has:
+`edge: "exterior"` (the face of the first layer) and `"interior"` (the last layer's face), offset signed (positive past the
+face, negative short of it, at most 1 m), on the type (every wall of it) or the wall (its own over its type's), as
+`LayerExtents.Effective` merges them now. Only the outermost layer on that side (or a layer whose height range, From/To,
+puts it outermost where it stands) can move past its face; a negative offset only short of the next layer's face. A cap is
+then the top layer range (From 2.40 m, say) of the exterior and interior finishes with +30 mm on both faces; a plinth the
+same at the bottom. An element without such an extent builds as now (nothing stored changes), so old projects open
+unchanged.
+
+**What it would build.** A piece of its own, as a piece past an end is (`Walls.ExtentPieces`): the layer's band widened by
+the offset, over its height range, along the wall as the joins leave the layer, added after the cut priorities and joined in
+one body with its layer (`LayerExtents.AddJoined`), so sections draw no seam and quantities count it in the layer's volume.
+
+**What stops it now (the risks the admin named).**
+- **Corners and T-junctions.** The joins (`WallJoins`, clean-room) mitre and butt bands that lie within the wall's thickness,
+  from the usage. A piece past the face is outside every band: at an L corner the two walls' projecting pieces would leave a
+  notch of offset × offset at the outer corner and overlap at the inner one; at a T the stem's projection would run into the
+  through wall's face. Sound corners need the join solver to take each layer's own outer line (the face plus its extent) in
+  its mitre and its priority, for the height range where the layer projects: a change to the join core, with its own tests
+  ported first, not a piece added after it.
+- **Openings.** A door or window's void is made as deep as the wall's layers; a plinth projecting past it would stay uncut
+  across the doorway. The void (and reveals, sills, lintels) would have to reach the projected faces.
+- **What reads the faces.** Rooms' boundaries, hosted elements and face snaps, temporary dimensions, finish zones and the wall
+  sweeps' profiles all take the wall's faces from its bands' outer lines. A projecting layer must not move them (a cap does
+  not shrink the room), so each would need to keep reading the core build-up: every reader has to be checked.
+- **IFC.** `IfcMaterialLayerSetUsage` describes layers through a constant thickness; a layer wider than the wall is not
+  expressible there. The export would write the body as built and the extent in `Lapin_Intent` (as the end extents are), or
+  the projecting part as an `IfcBuildingElementPart` of the wall: to be decided with the user.
+- **Plans.** A wall's cut in plan is drawn band by band from its footprint; the projected band (only within its height
+  range, so only when the cut plane falls in it) is one more case of `Walls.Geometry`'s plan items.
+
+**Until then.** A coping or a plinth is a wall sweep (Architecture → Wall types → Sweeps and reveals): measured and
+scheduled, outside the layers' priorities and joins. The longer-term ideas in the topic (Archicad-like complex profiles; two
+wall types in one wall; a kitchen run divided by a grid like a curtain wall's) are not planned.

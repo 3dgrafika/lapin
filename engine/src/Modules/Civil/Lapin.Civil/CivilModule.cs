@@ -25,11 +25,14 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
             new("interval", "Contour interval", "length", Min: 0.05),
             new("majorEvery", "Major contour every", "number", Min: 1, Max: 100),
             new("depth", "Depth below the lowest point", "length", Min: 0.1),
+            new("sectionBand", "Earth drawn in sections (0: all)", "length", Min: 0),
             new("analysis", "Analysis", "choice", Choices: Analysis.Kinds),
         ], Terrains.Color));
         r.Class(new(IfcClass.EarthworksCut, "Earthwork",
         [
             new("elevation", "Elevation (platform)", "length"),
+            // Its name and level in plans (forum topic 546): shown unless ticked; the Site levels annotations hide them per view.
+            new(HideLabelKey, "Hide its label in plans (platform)", "bool"),
             new("depth", "Depth under the ground (ditch)", "length", Min: 0.05),
             new("bottomWidth", "Bottom width (ditch)", "length", Min: 0.05),
             new("slope", "Side slope 1:n (ditch)", "number", Min: 0, Max: 10),
@@ -62,13 +65,15 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
         r.Class(new(Entourage.Class, "Entourage",
         [
             new("kind", "Kind", "text"), new("rotation", "Rotation (°)", "number"),
-            new("height", "Height", "length", Min: 0.3, Max: 6), new("offset", "Above the ground", "length"), new("color", "Colour", "color"),
+            new("height", "Height", "length", Min: 0.3, Max: 40), new("offset", "Above the ground", "length"), new("color", "Colour", "color"),
             new("mirror", "Mirrored", "bool"),
         ], "#9aa3ad"));
         r.Class(new(Entourage.KindClass, "Entourage kind",
         [
-            new("image", "Picture", "text", ReadOnly: true), new("height", "Height", "length", Min: 0.2, Max: 10),
-            new("width", "Width", "length", Min: 0.1, Max: 10), new("category", "Group", "choice", Choices: Entourage.Categories),
+            new("image", "Picture", "text", ReadOnly: true), new("height", "Height", "length", Min: 0.2, Max: 40),
+            new("width", "Width", "length", Min: 0.1, Max: 40), new("category", "Group", "choice", Choices: Entourage.Categories),
+            // A billboard (in-app idea #312, decision 3727): turned to the camera in 3D, about the upright or every way.
+            new("face", "Faces the camera", "choice", Choices: Entourage.Faces),
         ], "#9aa3ad", Kind: "type"));
         r.Geometry(IfcClass.GeographicElement, Terrains.Geometry);
         r.Quantities(IfcClass.GeographicElement, Terrains.Quantities);
@@ -116,6 +121,8 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
         // Split, Trim/Extend and Offset on paths, roads, retaining walls and ditches (audit §15).
         r.Service<IPolylinePieces>(new CorridorPieces());
         r.Service<IElementPlacement>(new CorridorPlacement());
+        // A terrain carries its breaklines, boundary, parcel and the rest it holds in plan (GitHub #208).
+        r.Service<IElementPlacement>(new TerrainPlacement());
         r.Service<IOutlinePieces>(new PlatformPieces());
         r.Service<IOutlinePieces>(new ParcelPieces());
         r.Catalog("plants", Plantings.SpeciesJson(Plantings.Catalog));
@@ -324,6 +331,7 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
             ReplaceOutline(ctx, e, key, arcsKey, c, r2);
             return null;
         });
+        // catalogue description: One edge of a civil outline bent into an arc, or straight again: {id, index (the edge), rise (m off its chord; 0 straight)}.
         r.Command("setEdgeArc", "Edge arc", (ctx, a) =>
         {
             var (e, key, arcsKey, corners, rises) = OutlineOf(ctx, a);
@@ -373,8 +381,8 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
             : throw new CommandException("Only a platform, a hardscape, a terrain's outline or its parcel has its outline's edges bent and its corners rounded here.");
         var corners = ArcOutline.CornersOf(e, key);
         if (corners.Count < 3) throw new CommandException(key == "parcel" ? "The terrain has no parcel." : key == Terrains.BoundaryKey ? "The terrain has no outline of its own: draw its boundary first." : "The platform has no outline.");
-        // One of a platform's own holes (audit S4): {hole: its index}.
-        if (key == "contour" && !Hardscapes.Is(e) && OutlineHoles.Index(a, e) is { } k) { var h = OutlineHoles.Of(e)[k]; return (e, "hole:" + k, arcsKey, [.. h.Corners], h.Rises); }
+        // One of a platform's or a hardscape's own holes (audit S4, forum topic 421): {hole: its index}.
+        if (key == "contour" && OutlineHoles.Index(a, e) is { } k) { var h = OutlineHoles.Of(e)[k]; return (e, "hole:" + k, arcsKey, [.. h.Corners], h.Rises); }
         return (e, key, arcsKey, corners, ArcOutline.RisesOf(e, key, arcsKey));
     }
 
@@ -403,7 +411,7 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
         // A terrain whose outline is its own points keeps it so, as a boundary drawn again does: the fillet's or the chamfer's new
         // corners become points at the ground's height there, the corner cut away takes its point with it (TerrainOutlines.cs).
         if (key == Terrains.BoundaryKey) TerrainOutlines.Follow(attrs, e, prune: true);
-        if (key == "contour" && !Hardscapes.Is(e)) OutlineHoles.Apply(attrs, new JsonObject());
+        if (key == "contour") OutlineHoles.Apply(attrs, new JsonObject());
         // A hardscape's corners' own heights follow the corners that stayed (a fillet adds two, a chamfer one: none of their own).
         if (Hardscapes.Is(e) && attrs["cornerZ"] is JsonArray) attrs.Remove("cornerZ");
         ctx.Replace(e.With(attrs: attrs));
@@ -466,12 +474,17 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
                     }
                 }
             }
+            // Each platform's name and level at its outline's middle: a mark of its own, owned by the platform (forum topic 546), so it
+            // goes with the platform hidden by category, class or element, and with the Site levels annotations; its Show label off, none.
+            var padLabels = new List<ViewMark>();
             foreach (var pad in Terrains.Pads(c.Model, e.Id))
             {
                 var o = ArcOutline.BuiltOf(pad);
-                if (o.Count < 3) continue;
+                if (o.Count < 3 || !ShowsLabel(pad)) continue;
                 var mid = new Vec2(o.Average(p => p.X), o.Average(p => p.Y));
-                mk.Text(new PenText(mid, $"{pad.Name} {LevelDatum.Text(c, pad.Num("elevation"))}", text.Height, 0, "middle", "middle", true, text.Font), "#000000");
+                var label = VisibilityGraphics.SiteLevel(new ViewMark(pad.Id));
+                label.Text(new PenText(mid, $"{pad.Name} {LevelDatum.Text(c, pad.Num("elevation"))}", text.Height, 0, "middle", "middle", true, text.Font), "#000000");
+                padLabels.Add(label);
             }
             // Feature lines crossing at different heights (Î7): a red cross at each, the height that holds and the other's.
             foreach (var (cl, _, _) in FeatureLines.Clashes(e))
@@ -553,8 +566,15 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
             if (e.Str("analysis") is { } kind && kind != "none" && Analysis.Of(c.Model, e, kind) is { } analysis)
                 foreach (var (loops, color) in Analysis.Fills(analysis)) mk.Fills.Add((loops, color));
             yield return mk;
+            foreach (var label in padLabels) yield return label;
         }
     }
+
+    /// <summary>The attribute a platform's plan label is switched off by (forum topic 546; absent or false: shown, as before).</summary>
+    public const string HideLabelKey = "hideLabel";
+
+    /// <summary>Whether a platform writes its name and level in plans (unless <see cref="HideLabelKey"/> is true).</summary>
+    public static bool ShowsLabel(Entity pad) => !(pad.Attrs[HideLabelKey] is JsonValue v && v.TryGetValue<bool>(out var b) && b);
 
     static (Vec2 Pos, Vec2 Dir, double Length)? MidpointTangent(IReadOnlyList<Vec2> line)
     {
@@ -601,9 +621,11 @@ public sealed class CivilModule : ILapinModule, IViewAnnotations
             if (hidden.Contains(e.Id) || graphics.Hides(e) || (!site && Spatial.StoreyOf(m, e.Id)?.Id != storey) || Hardscapes.Corners(e).Count < 3) continue;
             var top = Hardscapes.Top(e);
             var mk = new ViewMark(null) { Under = true, Top = top.Max };
-            if (Hardscapes.LayersOf(m, e).FirstOrDefault() is { } layer) PavingHatch(c, mk, [top.Points], layer.Material, patterns, standard, minSpacing);
+            // Its own holes left unhatched (even-odd, forum topic 421, item 6).
+            if (Hardscapes.LayersOf(m, e).FirstOrDefault() is { } layer) PavingHatch(c, mk, [top.Points, .. OutlineHoles.Built(e)], layer.Material, patterns, standard, minSpacing);
             if (mk.Lines.Count > 0) yield return mk;
-            var label = new ViewMark(e.Id);
+            // Its level, its fall and its corners' levels: the Site levels annotations (forum topic 546), owned by the hardscape.
+            var label = VisibilityGraphics.SiteLevel(new ViewMark(e.Id));
             var mid = Polygon2.InteriorPoint(top.Points);
             var spec = TopSurface.Read(e.Attrs, Hardscapes.Corners(e).Count);
             if (spec.Mode == TopSurface.Plane && Math.Abs(spec.Grade) > 1e-9)

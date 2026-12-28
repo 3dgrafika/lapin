@@ -86,27 +86,81 @@ const GI = /* glsl */ `
 
 let installed: boolean | null = null;
 
+/** The line that starts three's light loop (lights_fragment_begin), where Lapin's additions begin. */
+const LIGHTS_START = 'vec3 geometryPosition = - vViewPosition;';
+/** Defined by Lapin's light loop: what follows it (lights_fragment_end) reads `lapinSkyKeep` only when it is there. */
+const LIGHTS_MARK = 'LAPIN_LIGHTS';
+
+/**
+ * Lapin's additions written into a text holding three's light loop: the chunk itself, or a whole fragment shader into which a
+ * library copied the chunk (a plant provider's leaves: TreeGen copies `lights_fragment_begin` when it loads, before Lapin's
+ * additions are installed, and edits its copy). The loop's anchors must each be there once; null when they are not (the text
+ * is then left as it was: it compiles, its lamps not kept to their rooms and without the bounced light).
+ */
+export function patchLightsBegin(text: string): string | null {
+  const start = text.indexOf(LIGHTS_START);
+  if (start < 0) return null;
+  const swaps: [string, string][] = [
+    [LIGHTS_START, `${LIGHTS_START}\n#define ${LIGHTS_MARK}\nvec3 lapinWorld = ( ( vec4( geometryPosition, 1.0 ) - viewMatrix[ 3 ] ) * viewMatrix ).xyz;\nfloat lapinSkyKeep = 1.0;`],
+    ['getPointLightInfo( pointLight, geometryPosition, directLight );', 'getPointLightInfo( pointLight, geometryPosition, directLight );\n\t\tdirectLight.color *= lapinInBox( lapinWorld, lapinPointLo[ i ], lapinPointHi[ i ] );'],
+    ['getSpotLightInfo( spotLight, geometryPosition, directLight );', 'getSpotLightInfo( spotLight, geometryPosition, directLight );\n\t\tdirectLight.color *= lapinInBox( lapinWorld, lapinSpotLo[ i ], lapinSpotHi[ i ] );'],
+    ['rectAreaLight = rectAreaLights[ i ];', 'rectAreaLight = rectAreaLights[ i ];\n\t\trectAreaLight.color *= lapinInBox( lapinWorld, lapinRectLo[ i ], lapinRectHi[ i ] );'],
+  ];
+  const gridStart = text.indexOf('\t#if NUM_LIGHT_PROBE_GRIDS > 0', start);
+  const gridEnd = gridStart < 0 ? -1 : text.indexOf('\t#endif', text.indexOf('#pragma unroll_loop_end', text.indexOf('getLightProbeGridIrradiance', gridStart)));
+  if (gridStart < 0 || gridEnd < 0 || swaps.some(([a]) => text.split(a).length !== 2)) return null;
+  let b = text.slice(0, gridStart) + GI + text.slice(gridEnd + '\t#endif'.length);
+  for (const [a, z] of swaps) b = b.replace(a, z);
+  return b;
+}
+
+/**
+ * A fragment shader as Lapin's lighting needs it once a material's own hook has run: a copy of three's light loop that the
+ * hook wrote in (in place of the `#include`, which three fills with Lapin's chunk) given Lapin's additions too, when the
+ * shader still takes three's light declarations (where Lapin's are). Left as it is when it still includes the loop, has the
+ * additions already, or they are not installed.
+ */
+export function lightsInShader(fragment: string): string {
+  if (!installed || fragment.includes('#include <lights_fragment_begin>') || fragment.includes(LIGHTS_MARK) || !fragment.includes('#include <lights_pars_begin>')) return fragment;
+  return patchLightsBegin(fragment) ?? fragment;
+}
+
+type Hook = THREE.Material['onBeforeCompile'];
+
+/**
+ * A material from elsewhere (a plant provider's, SDK 1.5) compiled with Lapin's lighting: after its own onBeforeCompile (kept
+ * even when its library sets another later, as TreeGen's wind does), a light loop it copied gets Lapin's additions
+ * (lightsInShader). Its program cache key stays its own, with a mark, so two such materials never share a program.
+ */
+export function adoptLighting(m: THREE.Material): void {
+  if (m.userData.lapinLights) return;
+  m.userData.lapinLights = true;
+  const base = THREE.Material.prototype.customProgramCacheKey;
+  let hook: Hook = m.onBeforeCompile;
+  let key: () => string = m.customProgramCacheKey;
+  const wrapped: Hook = function (this: THREE.Material, shader, renderer) {
+    hook.call(this, shader, renderer);
+    shader.fragmentShader = lightsInShader(shader.fragmentShader);
+  };
+  const keyed = function (this: THREE.Material) { return `${key === base ? hook.toString() : key.call(this)}|lapin-lights`; };
+  Object.defineProperty(m, 'onBeforeCompile', { configurable: true, get: () => wrapped, set: (f: Hook) => { hook = f; } });
+  Object.defineProperty(m, 'customProgramCacheKey', { configurable: true, get: () => keyed, set: (f: () => string) => { key = f; } });
+}
+
 /** Whether three's chunks took the additions (once for the page; false if three's text changed under them: the view as before). */
 export function installRoomLight(): boolean {
   if (installed != null) return installed;
   const C = THREE.ShaderChunk as unknown as Record<string, string>;
   const begin = C.lights_fragment_begin, end = C.lights_fragment_end;
-  const swaps: [string, string][] = [
-    ['vec3 geometryPosition = - vViewPosition;', 'vec3 geometryPosition = - vViewPosition;\nvec3 lapinWorld = ( ( vec4( geometryPosition, 1.0 ) - viewMatrix[ 3 ] ) * viewMatrix ).xyz;\nfloat lapinSkyKeep = 1.0;'],
-    ['getPointLightInfo( pointLight, geometryPosition, directLight );', 'getPointLightInfo( pointLight, geometryPosition, directLight );\n\t\tdirectLight.color *= lapinInBox( lapinWorld, lapinPointLo[ i ], lapinPointHi[ i ] );'],
-    ['getSpotLightInfo( spotLight, geometryPosition, directLight );', 'getSpotLightInfo( spotLight, geometryPosition, directLight );\n\t\tdirectLight.color *= lapinInBox( lapinWorld, lapinSpotLo[ i ], lapinSpotHi[ i ] );'],
-    ['rectAreaLight = rectAreaLights[ i ];', 'rectAreaLight = rectAreaLights[ i ];\n\t\trectAreaLight.color *= lapinInBox( lapinWorld, lapinRectLo[ i ], lapinRectHi[ i ] );'],
-  ];
-  const gridStart = begin.indexOf('\t#if NUM_LIGHT_PROBE_GRIDS > 0');
-  const gridEnd = gridStart < 0 ? -1 : begin.indexOf('\t#endif', begin.indexOf('#pragma unroll_loop_end', begin.indexOf('getLightProbeGridIrradiance', gridStart)));
-  if (gridStart < 0 || gridEnd < 0 || swaps.some(([a]) => begin.split(a).length !== 2) || !C.lights_pars_begin) {
+  const b = patchLightsBegin(begin);
+  if (!b || !C.lights_pars_begin) {
     console.warn('Lapin: three\'s light chunks changed; lamps light through walls and the bounced light is off.');
     return (installed = false);
   }
-  let b = begin.slice(0, gridStart) + GI + begin.slice(gridEnd + '\t#endif'.length);
-  for (const [a, z] of swaps) b = b.replace(a, z);
   C.lights_fragment_begin = b;
-  C.lights_fragment_end = '#if defined( RE_IndirectDiffuse )\n\tiblIrradiance *= lapinSkyKeep;\n#endif\n' + end;
+  // Read only after Lapin's own loop (its mark defined): a library's copy of three's loop taken before these additions, and
+  // not adopted, still compiles (the TreeGen spike's leaf shader failed on an undeclared lapinSkyKeep).
+  C.lights_fragment_end = `#if defined( RE_IndirectDiffuse ) && defined( ${LIGHTS_MARK} )\n\tiblIrradiance *= lapinSkyKeep;\n#endif\n` + end;
   C.lights_pars_begin = C.lights_pars_begin + PARS;
   const lib = THREE.ShaderLib as unknown as Record<string, { uniforms: Record<string, THREE.IUniform> }>;
   for (const id of ['standard', 'physical', 'lambert', 'phong', 'toon'])
@@ -266,6 +320,15 @@ export class RoomLight {
   /** The light changed (a lamp, the sun in the 'all' mode, the night, the model): every room baked again, its light shown meanwhile. */
   stale(): void { this.queue.stale(); }
 
+  /**
+   * The light changed a lot (roomLight.ts nightJump: day to night or back): every room let go and baked from nothing, none
+   * shown until baked. Baked over its old light instead, the second pass would carry the old light into the new one.
+   */
+  restart(): void {
+    for (let i = 0; i < this.slots.length; i++) if (this.slots[i] != null) { this.queue.set(i, null); this.slots[i] = null; }
+    ROOM_UNIFORMS.lapinGI[0] = 0;
+  }
+
   stats(): GiStats {
     const c = this.queue.counts();
     return { rooms: this.slots.filter((k) => k != null).length, baked: c.baked, waiting: c.waiting, on: this.active };
@@ -273,9 +336,10 @@ export class RoomLight {
 
   /**
    * Before a frame: whether the bounced light is on (`wanted`: the mode and the lamps), the slots given to the rooms nearest
-   * the eye, a few probes baked, the table set. True while more is to bake.
+   * the eye, a few probes baked, the table set. True while more is to bake. `hold` (the camera moving, decision 3552): turned
+   * on or off as asked, but the rooms' slots and their light kept as they are, nothing baked until the camera stops.
    */
-  step(eye: Vec3, wanted: boolean, prepare: GiPrepare): boolean {
+  step(eye: Vec3, wanted: boolean, prepare: GiPrepare, hold = false): boolean {
     const budget = this.budget;
     const on = wanted && !!budget && this.on && !this.failed && !!this.atlas && this.mode !== 'off';
     if (on !== this.active) {
@@ -284,6 +348,7 @@ export class RoomLight {
       if (on) this.scene.add(this.volume); else this.scene.remove(this.volume);
     }
     if (!on || !budget) { ROOM_UNIFORMS.lapinGI[0] = 0; return false; }
+    if (hold) return false;
     try {
       const slots = assignSlots(this.slots, this.rooms.map((r) => ({ key: r.id, min: r.min, max: r.max })), eye, budget.rooms);
       for (let i = 0; i < slots.length; i++) {

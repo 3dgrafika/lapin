@@ -67,21 +67,32 @@ export function addPlantKind(kind: string, def: PlantKindDef): () => void {
 /** An added kind's definition; undefined for the app's own and unknown ones. */
 export const addedKind = (kind: string): PlantKindDef | undefined => ADDED.get(kind);
 
-/** A species as civil.plantInstances sends it. */
-export interface PlantSpecies { name: string; kind: PlantKind; color: string; height: number; crown: number }
+/**
+ * A species as civil.plantInstances sends it; its Latin name and its type (tree, bush, grass…, Plantings.Species.Type) when the
+ * project has them, for a plant provider (plantProviders.ts) to choose its own plant by.
+ */
+/**
+ * A species as the realistic view draws it; `provider` and `ref`: the extension catalogue it was chosen from and its name there
+ * (docs/plan-plant-providers.md S5), which that extension's plant provider draws it by.
+ */
+export interface PlantSpecies { name: string; kind: PlantKind; color: string; height: number; crown: number; latin?: string; type?: string; provider?: string; ref?: string }
 
 /** One plant: its planting (node), its species, where it stands, its height, its crown's radius and its seed. */
 export interface PlantInstance { node: string; species: PlantSpecies; x: number; y: number; z: number; h: number; r: number; seed: number }
 
 /** The reply of civil.plantInstances for one planting. */
-export interface PlantingPlants { id: string; species: { name: string; kind: string; color: string; height: number; crown: number }[]; plants: number[] }
+export interface PlantingPlants { id: string; species: { name: string; kind: string; color: string; height: number; crown: number; latin?: string | null; type?: string | null; provider?: string | null; ref?: string | null }[]; plants: number[] }
 
 /** A kind as sent, or the nearest the interface knows (an unknown one a broadleaf's, as the engine draws it). */
 export function kindOf(k: string): PlantKind { return (KINDS as readonly string[]).includes(k) || ADDED.has(k) ? k : 'broadleaf'; }
 
 /** A planting's reply as plants: seven numbers each (species, x, y, z, height, crown radius, seed). */
 export function plantsOf(reply: PlantingPlants): PlantInstance[] {
-  const species: PlantSpecies[] = reply.species.map((s) => ({ name: s.name, kind: kindOf(s.kind), color: s.color, height: Math.max(0.05, s.height), crown: Math.max(0.1, s.crown) }));
+  const species: PlantSpecies[] = reply.species.map((s) => ({
+    name: s.name, kind: kindOf(s.kind), color: s.color, height: Math.max(0.05, s.height), crown: Math.max(0.1, s.crown),
+    ...(s.latin ? { latin: s.latin } : {}), ...(s.type ? { type: s.type } : {}),
+    ...(s.provider ? { provider: s.provider } : {}), ...(s.ref ? { ref: s.ref } : {}),
+  }));
   const out: PlantInstance[] = [];
   const f = reply.plants;
   for (let i = 0; i + 6 < f.length; i += 7) {
@@ -700,16 +711,33 @@ export const screenSize = (p: Pick<PlantInstance, 'h' | 'r' | 'species'>): numbe
 export const LIVE_TRIANGLES = 2_400_000;
 
 /**
- * Each plant's level: by its size on screen, then, nearest first, stepped down where the view's budget of triangles
- * (`budget`) would be passed. `px[i]` is plant i's size on screen, `cost(i, level)` its triangles at a level.
+ * The live view's budget when a plant provider's prototypes are drawn (docs/plan-plant-providers.md S3), by profile: Mobile's
+ * for a lighter computer, Game's Lapin's own. A provider's near level is far heavier than Lapin's (thousands of triangles where
+ * Lapin's are hundreds), so the budget holds a large site to its nearest trees in detail and the rest on lighter levels.
  */
-export function chooseLevels(px: ArrayLike<number>, kinds: ArrayLike<PlantKind>, cost: (i: number, level: number) => number, budget = LIVE_TRIANGLES): Uint8Array {
+export const PROFILE_TRIANGLES: Readonly<Record<'mobile' | 'game', number>> = { mobile: 1_600_000, game: LIVE_TRIANGLES };
+
+/**
+ * A provider's plant's sizes on screen (pixels) at which it steps from its near level to its middle one, and from its middle
+ * one to the far one (Lapin's cards unless it gave its own), by profile: Game's near level is heavier, so it is kept for
+ * larger plants on screen.
+ */
+export const PROVIDER_PX: Readonly<Record<'mobile' | 'game', readonly number[]>> = { mobile: [110, 26], game: [180, 34] };
+
+/**
+ * Each plant's level: by its size on screen (`thresholds(i)`, a provider's plant's own, else its kind's), then, nearest first,
+ * stepped down where the view's budget of triangles (`budget`) would be passed. `px[i]` is plant i's size on screen,
+ * `cost(i, level)` its triangles at a level; a step that saves nothing (a provider's middle level that is its near one) is
+ * passed over to the next.
+ */
+export function chooseLevels(px: ArrayLike<number>, kinds: ArrayLike<PlantKind>, cost: (i: number, level: number) => number, budget = LIVE_TRIANGLES, thresholds?: (i: number) => readonly number[] | null): Uint8Array {
   const n = px.length;
   const out = new Uint8Array(n);
   const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => px[b] - px[a]);
   let used = 0;
   for (const i of order) {
-    let level = levelOf(kinds[i], px[i]);
+    const t = thresholds?.(i);
+    let level = t ? (px[i] >= t[0] ? 0 : px[i] >= t[1] ? 1 : 2) : levelOf(kinds[i], px[i]);
     while (level < LEVELS - 1 && used + cost(i, level) > budget) level++;
     out[i] = level;
     used += cost(i, level);

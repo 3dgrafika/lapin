@@ -70,12 +70,43 @@ public sealed record TriangleMesh(IReadOnlyList<Vec3> Vertices, IReadOnlyList<(i
 /// </summary>
 public static class SolidFromMesh
 {
+    /// <summary>The smallest face a closed mesh read back keeps (m²): far under <see cref="Tolerance.Area"/>, above rounding's zero.</summary>
+    const double SpeckArea = 1e-24;
+
+    /// <param name="weld">
+    /// False: the vertices kept as indexed, corners at one place not welded into one (a manifold result, closed by its indices,
+    /// where bodies touch along an edge: welded, the edge would be shared by four faces).
+    /// </param>
+    /// <param name="split">
+    /// True (the default): where the body read back has an edge shared by more than two faces (shells that only touch along an
+    /// edge or at a corner, welded together), it is read again with the shells kept apart there (<see cref="Apart"/>), kept when
+    /// that is closed (decision 4294). A body with no such edge is read as before, by the same steps.
+    /// </param>
     public static Solid? Build(IReadOnlyList<Vec3> vertices, IReadOnlyList<(int A, int B, int C)> triangles, string? tag = null,
-        double angleTol = 1e-6, double distTol = 1e-7)
+        double angleTol = 1e-6, double distTol = 1e-7, bool weld = true, bool split = true)
+    {
+        // A boolean may give two corners at one place as two vertices joined by an edge of no length, its two triangles with no
+        // area (a long braid's strands crossing, 16 rings a pitch, decision 4297): those triangles join no face, and the edges
+        // round them were left open. The edge is collapsed and its two triangles dropped, the surface the same and closed; kept
+        // when that reads back closed, welded or else with its corners as indexed (welding may join other corners a boolean keeps
+        // apart, as ManifoldBooleans would try next: tried here, the long mesh is read twice, not three times). A mesh with no
+        // such edge (the usual case) is read as before, by the same steps.
+        if (CollapseZeroEdges(vertices, triangles) is { } collapsed)
+        {
+            var c = Build(collapsed.V, collapsed.T, tag, angleTol, distTol, weld, split);
+            if (c != null && Measure.OpenEdges(c) == 0) return c;
+            if (weld && Build(collapsed.V, collapsed.T, tag, angleTol, distTol, weld: false, split) is { } unwelded && Measure.OpenEdges(unwelded) == 0) return unwelded;
+        }
+        var s = AsIs(vertices, triangles, tag, angleTol, distTol, weld);
+        if (!split || s == null || !SharedEdges(s) || Apart(vertices, triangles) is not { } apart) return s;
+        return AsIs(apart.V, apart.T, tag, angleTol, distTol, weld: false) is { } kept && Measure.OpenEdges(kept) == 0 ? kept : s;
+    }
+
+    static Solid? AsIs(IReadOnlyList<Vec3> vertices, IReadOnlyList<(int A, int B, int C)> triangles, string? tag, double angleTol, double distTol, bool weld)
     {
         // Plain loops and edges packed in a long, not LINQ and tuple keys: the browser's AOT build interprets those.
         if (triangles.Count < 4) return null;
-        var tris = SplitNeedles(vertices, triangles);
+        var tris = SplitNeedles(vertices, triangles, distTol);
         var normals = new Vec3[tris.Length];
         for (int i = 0; i < tris.Length; i++)
         {
@@ -93,44 +124,76 @@ public static class SolidFromMesh
                 l.Add(i);
             }
 
-        // Faces: flood fill across edges whose two triangles share a plane.
+        // Faces: flood fill across edges whose two triangles share a plane. A triangle folded back on its neighbour in that plane
+        // (the two facing opposite ways across an edge only they use) joins it too, `folded`: a flat side fanned from one corner over
+        // an outline that is not star-shaped from it, as an OBJ's concave n-gon fanned by its exporter (forum topic 602) or a mesh
+        // whose sides are fans from a bottom corner. Its triangles overlap, some facing in; read by facing alone, the side was many
+        // pieces of both ways on one plane lying over one another, and a corner moved on it was refused as crossing itself
+        // (docs/plan-studio-move-edges.md S3). Joined, their edges inside cancel and the side is the one flat face its boundary
+        // makes, its area the triangles' signed sum, as the surface is (the same closed surface, the same volume). Kept only when
+        // that face is a proper one (simple loops holding the signed area); else the group is read by facing, as before.
         var faceOf = new int[tris.Length];
         Array.Fill(faceOf, -1);
         var groups = new List<List<int>>();
-        for (int seed = 0; seed < tris.Length; seed++)
+        var foldedGroups = new HashSet<int>();
+        List<int> Flood(int seed, bool fold, int id, out bool folded)
         {
-            if (faceOf[seed] >= 0 || normals[seed].Length < 1e-20) continue;
+            folded = false;
             var n = normals[seed].Normalized();
             var d = Vec3.Dot(n, vertices[tris[seed].A]);
             var group = new List<int>();
             var stack = new Stack<int>();
             stack.Push(seed);
-            faceOf[seed] = groups.Count;
+            faceOf[seed] = id;
             while (stack.Count > 0)
             {
                 var t = stack.Pop();
                 group.Add(t);
                 for (int e = 0; e < 3; e++)
-                    foreach (var o in byEdge[Undirected(Edge(tris[t], e))])
+                {
+                    var around = byEdge[Undirected(Edge(tris[t], e))];
+                    foreach (var o in around)
                     {
                         if (faceOf[o] >= 0 || normals[o].Length < 1e-20) continue;
                         var on = normals[o].Normalized();
-                        if (Vec3.Dot(on, n) < 1 - angleTol) continue;
+                        var c = Vec3.Dot(on, n);
+                        var back = fold && c <= -1 + angleTol && around.Count == 2;
+                        if (c < 1 - angleTol && !back) continue;
                         var tri = tris[o];
                         if (Math.Abs(Vec3.Dot(n, vertices[tri.A]) - d) > distTol || Math.Abs(Vec3.Dot(n, vertices[tri.B]) - d) > distTol
                             || Math.Abs(Vec3.Dot(n, vertices[tri.C]) - d) > distTol) continue;
-                        faceOf[o] = groups.Count;
+                        folded |= back;
+                        faceOf[o] = id;
                         stack.Push(o);
                     }
+                }
             }
+            return group;
+        }
+        for (int seed = 0; seed < tris.Length; seed++)
+        {
+            if (faceOf[seed] >= 0 || normals[seed].Length < 1e-20) continue;
+            var group = Flood(seed, true, groups.Count, out var folded);
+            if (folded) foldedGroups.Add(groups.Count);
             groups.Add(group);
         }
 
         var faces = new List<FaceInput>();
-        foreach (var group in groups)
+        for (int gi = 0; gi < groups.Count; gi++)
         {
+            var group = groups[gi];
+            var folded = foldedGroups.Contains(gi);
             var sum = Vec3.Zero;
             foreach (var t in group) sum += normals[t];
+            // A folded group read as one face only when it makes one (see the flood fill); else by facing, as before.
+            if (folded)
+            {
+                if (sum.Length > 1e-20 && FoldedFace(group, sum.Normalized()) is { } one) { faces.Add(one); continue; }
+                foreach (var t in group) faceOf[t] = -1;
+                foreach (var t in group)
+                    if (faceOf[t] < 0) groups.Add(Flood(t, false, groups.Count, out _));
+                continue;
+            }
             var n = sum.Normalized();
             // The group's boundary: directed edges whose reverse is not in the group.
             var inGroup = new HashSet<long>(EdgeKeys.Comparer);
@@ -145,7 +208,29 @@ public static class SolidFromMesh
             var outers = new List<int>();
             var holes = new List<int>();
             var area = new double[loops.Count];
-            for (int i = 0; i < loops.Count; i++) { area[i] = Polygon2.SignedArea(flat[i]); (area[i] > 0 ? outers : holes).Add(i); }
+            // Each loop's area taken from its own first corner: on the plan's own coordinates (metres from the origin) the sum's
+            // rounding was larger than a speck's area, a triangle a hundred nanometres across where two strands of a long braid
+            // meet (decision 4297), and the speck, read as a hole of no outer, was dropped with its three edges left open.
+            for (int i = 0; i < loops.Count; i++) { area[i] = LocalArea(flat[i]); (area[i] > 0 ? outers : holes).Add(i); }
+            // The loops must hold what the triangles cover. Where they do not (coplanar triangles lying over one another, as a
+            // modeller's boolean leaves them, so an edge two of them run the same way is read once; a boundary that does not
+            // close and was dropped), the face read from them is not the triangles' surface: triangulated again it bridged the
+            // openings beside it (forum topic 602, a GLB from Blender). The group's triangles are then faces of their own, drawn
+            // as the file has them.
+            var covered = 0.0;
+            foreach (var t in group) covered += normals[t].Length / 2;
+            var loopsArea = 0.0;
+            for (int i = 0; i < loops.Count; i++) loopsArea += area[i];
+            // A triangle given twice on the same indices, the same way round, is one surface: its edges are read once, so its area is
+            // counted once (faces doubled on one pair of indices, decision 4389, are one face as before; a triangle over another on
+            // corners of its own, topic 602's, is still counted twice).
+            if (Math.Abs(loopsArea - covered) > 1e-12 + 1e-6 * covered) covered = CoveredOnce(group, tris, normals);
+            if (Math.Abs(loopsArea - covered) > 1e-12 + 1e-6 * covered)
+            {
+                foreach (var t in group)
+                    if (normals[t].Length > 1e-20) faces.Add(new FaceInput([tris[t].A, tris[t].B, tris[t].C], [], normals[t].Normalized()));
+                continue;
+            }
             // Each hole belongs to the innermost outer round it: the smallest that holds a point just inside it.
             // Smallest first, each outer's box tried before its polygon: a face of thousands of holes (a grating,
             // a mesh exported whole) was every outer against every hole against every outer again.
@@ -169,7 +254,257 @@ public static class SolidFromMesh
                 faces.Add(new FaceInput([.. loops[outer]], [.. mine.GetValueOrDefault(outer) ?? []], n));
         }
         if (faces.Count < 4) return null;
-        return SolidBuilder.Make(vertices, faces, tag, 1e-9);
+
+        // A folded group's face: its boundary (the directed edges whose reverse is not in it) one outer loop, maybe with holes, each
+        // simple, their signed area the triangles' signed sum in the group's plane; null when it is not that.
+        FaceInput? FoldedFace(List<int> group, Vec3 n)
+        {
+            var inGroup = new HashSet<long>(EdgeKeys.Comparer);
+            foreach (var t in group) for (int e = 0; e < 3; e++) { var k = Edge(tris[t], e); if (!inGroup.Remove(Pack(To(k), From(k)))) inGroup.Add(k); }
+            var (u, v) = VecMath.PlaneBasis(n);
+            var plane = new Plane(vertices, u, v);
+            var loops = Loops([.. inGroup], plane);
+            if (loops.Count == 0) return null;
+            var signed = 0.0;
+            foreach (var t in group) signed += Vec3.Dot(normals[t], n) / 2;
+            var outer = -1;
+            var total = 0.0;
+            var flat = new Vec2[loops.Count][];
+            for (int i = 0; i < loops.Count; i++)
+            {
+                flat[i] = plane.Of(loops[i]);
+                if (!Carve.Simple(flat[i])) return null;
+                var a = LocalArea(flat[i]);
+                total += a;
+                if (a > 0) { if (outer >= 0) return null; outer = i; }
+            }
+            if (outer < 0 || !(signed > 0) || Math.Abs(total - signed) > 1e-12 + 1e-6 * signed) return null;
+            var holes = new List<int[]>();
+            for (int i = 0; i < loops.Count; i++)
+            {
+                if (i == outer) continue;
+                if (!Polygon2.Contains(flat[outer], Inside(flat[i]))) return null;
+                holes.Add([.. loops[i]]);
+            }
+            return new FaceInput([.. loops[outer]], [.. holes], n);
+        }
+        // Every face kept, however small: a triangle a few microns across, where three surfaces meet in one point (the strands of
+        // a long braid crossing, decision 4295), is under Tolerance.Area, and dropped it left its three edges open. A face with no
+        // plane (a needle) is taken out above; what is left has an area, so its plane.
+        return SolidBuilder.Make(vertices, faces, tag, 1e-9, weld, minArea: SpeckArea);
+    }
+
+    /// <summary>
+    /// Whether a solid read back has an edge shared by more than two faces: a directed edge two faces run along the same way, where
+    /// bodies only touch along it (or welding made them so).
+    /// </summary>
+    static bool SharedEdges(Solid s)
+    {
+        var seen = new HashSet<long>(EdgeKeys.Comparer);
+        foreach (var f in s.Faces)
+        {
+            if (Twice(f.Outer)) return true;
+            foreach (var h in f.Holes) if (Twice(h)) return true;
+        }
+        return false;
+        bool Twice(int[] loop)
+        {
+            for (int i = 0; i < loop.Length; i++)
+                if (!seen.Add(Pack(loop[i], loop[(i + 1) % loop.Length]))) return true;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The mesh welded by position with its shells kept apart where they only touch (decision 4294): around an edge shared by
+    /// more than two triangles, each triangle is paired with the one next to it on its inside (sorted by their angle round the
+    /// edge), and each corner of a vertex goes with those its paired edges reach, so a vertex where two fans only meet is two.
+    /// Null when that cannot be done cleanly (an edge with an odd count or two triangles on one half-plane, faces lying on faces)
+    /// or nothing is kept apart.
+    /// </summary>
+    static (List<Vec3> V, List<(int A, int B, int C)> T)? Apart(IReadOnlyList<Vec3> vertices, IReadOnlyList<(int A, int B, int C)> triangles)
+    {
+        var (pool, remap) = SolidBuilder.Weld(vertices, 1e-9);
+        var tris = new List<(int A, int B, int C)>(triangles.Count);
+        foreach (var t in triangles)
+        {
+            int a = remap[t.A], b = remap[t.B], c = remap[t.C];
+            if (a != b && b != c && c != a) tris.Add((a, b, c));
+        }
+        // Each triangle's edge e (corner e to corner e + 1), as 3 · triangle + e, by the undirected edge.
+        var byEdge = new Dictionary<long, List<int>>(tris.Count * 2, EdgeKeys.Comparer);
+        for (int i = 0; i < tris.Count; i++)
+            for (int e = 0; e < 3; e++)
+            {
+                var k = Undirected(Edge(tris[i], e));
+                if (!byEdge.TryGetValue(k, out var l)) byEdge[k] = l = new List<int>(2);
+                l.Add(3 * i + e);
+            }
+        var root = new int[3 * tris.Count];
+        for (int i = 0; i < root.Length; i++) root[i] = i;
+        int Find(int x) { while (root[x] != x) x = root[x] = root[root[x]]; return x; }
+        void Union(int x, int y) { x = Find(x); y = Find(y); if (x != y) root[x] = y; }
+        int Corner(int te, int k) => te - te % 3 + (te % 3 + k) % 3;
+        int At(int c) { var t = tris[c / 3]; return (c % 3) switch { 0 => t.A, 1 => t.B, _ => t.C }; }
+        // A triangle's edge from lo to hi paired with one from hi to lo: their lo corners go together, and their hi corners.
+        void Pair(int fwd, int back) { Union(Corner(fwd, 0), Corner(back, 1)); Union(Corner(fwd, 1), Corner(back, 0)); }
+        var round = new List<(double Angle, int Te, bool Fwd)>();
+        foreach (var (key, list) in byEdge)
+        {
+            int lo = From(key), hi = To(key);
+            if (list.Count % 2 != 0) return null;
+            if (list.Count == 2)
+            {
+                bool f0 = At(list[0]) == lo, f1 = At(list[1]) == lo;
+                if (f0 == f1) return null;
+                if (f0) Pair(list[0], list[1]); else Pair(list[1], list[0]);
+                continue;
+            }
+            // Round the edge (lo → hi, u × v along it): a triangle running lo → hi faces toward a greater angle, its inside on the
+            // smaller side, so it pairs with the triangle just before it, which must run hi → lo.
+            var d = pool[hi] - pool[lo];
+            if (d.Length < 1e-12) return null;
+            var (u, v) = VecMath.PlaneBasis(d);
+            round.Clear();
+            foreach (var te in list)
+            {
+                var w = pool[At(Corner(te, 2))] - pool[lo];
+                round.Add((Math.Atan2(Vec3.Dot(w, v), Vec3.Dot(w, u)), te, At(te) == lo));
+            }
+            round.Sort((x, y) => x.Angle.CompareTo(y.Angle));
+            for (int j = 0; j < round.Count; j++)
+            {
+                var gap = j == 0 ? round[0].Angle + 2 * Math.PI - round[^1].Angle : round[j].Angle - round[j - 1].Angle;
+                if (gap < 1e-9) return null;
+            }
+            for (int j = 0; j < round.Count; j++)
+            {
+                if (!round[j].Fwd) continue;
+                var p = round[j == 0 ? round.Count - 1 : j - 1];
+                if (p.Fwd) return null;
+                Pair(round[j].Te, p.Te);
+            }
+        }
+        // A vertex for each group of corners: as many as the pool's when nothing was kept apart.
+        var id = new Dictionary<int, int>();
+        var outV = new List<Vec3>();
+        var outT = new List<(int A, int B, int C)>(tris.Count);
+        int Of(int c)
+        {
+            var r = Find(c);
+            if (!id.TryGetValue(r, out var n)) { id[r] = n = outV.Count; outV.Add(pool[At(c)]); }
+            return n;
+        }
+        for (int i = 0; i < tris.Count; i++) outT.Add((Of(3 * i), Of(3 * i + 1), Of(3 * i + 2)));
+        var used = new HashSet<int>();
+        foreach (var t in tris) { used.Add(t.A); used.Add(t.B); used.Add(t.C); }
+        return outV.Count > used.Count ? (outV, outT) : null;
+    }
+
+    /// <summary>
+    /// The mesh with every edge of no length collapsed (its two corners one vertex, the lower index) and the triangles left with
+    /// two corners alike dropped; null when there is no such edge. A collapse joins the two corners' neighbours, so a neighbour
+    /// the two had in common (besides the two the edge's own triangles name) ends up twice in the new vertex's link and the edge
+    /// to it on four triangles (the finer belt's union on x64, whose strands cross at a point); the vertices are then split
+    /// (<see cref="SplitSharedEdges"/>) and the mesh returned has more of them, some at one place.
+    /// </summary>
+    static (IReadOnlyList<Vec3> V, (int A, int B, int C)[] T)? CollapseZeroEdges(IReadOnlyList<Vec3> v, IReadOnlyList<(int A, int B, int C)> triangles)
+    {
+        int[]? root = null;
+        int Find(int i) { while (root![i] != i) i = root[i] = root[root[i]]; return i; }
+        void Join(int a, int b)
+        {
+            if (a == b || v[a] != v[b]) return;
+            if (root == null) { root = new int[v.Count]; for (int i = 0; i < root.Length; i++) root[i] = i; }
+            var (ra, rb) = (Find(a), Find(b));
+            if (ra != rb) { if (ra < rb) root[rb] = ra; else root[ra] = rb; }
+        }
+        for (int i = 0; i < triangles.Count; i++)
+        {
+            var t = triangles[i];
+            Join(t.A, t.B); Join(t.B, t.C); Join(t.C, t.A);
+        }
+        if (root == null) return null;
+        var o = new List<(int A, int B, int C)>(triangles.Count);
+        var source = new List<int>(triangles.Count);
+        for (int i = 0; i < triangles.Count; i++)
+        {
+            var t = triangles[i];
+            var (a, b, c) = (Find(t.A), Find(t.B), Find(t.C));
+            if (a != b && b != c && c != a) { o.Add((a, b, c)); source.Add(i); }
+        }
+        var kept = o.ToArray();
+        return SplitSharedEdges(v, kept, source, triangles) ?? (v, kept);
+    }
+
+    /// <summary>
+    /// The collapsed <paramref name="tris"/> with the vertices split where the collapse left an edge on four triangles, two
+    /// running each way. Those four are the edge of two umbrellas that were round the collapsed edge's two corners, each umbrella
+    /// holding one running each way (<paramref name="raw"/>, <paramref name="source"/> each triangle's, say which); joined across
+    /// the edge with a triangle of the other umbrella, the corners round the shared vertex fall in two groups, as they do at
+    /// a vertex whose link is a figure of eight, and each group is a vertex. Null when no edge has four, or when some edge has
+    /// another count, or four that pair either way (the same two raw vertices) or neither.
+    /// </summary>
+    static (IReadOnlyList<Vec3> V, (int A, int B, int C)[] T)? SplitSharedEdges(IReadOnlyList<Vec3> v, (int A, int B, int C)[] tris,
+        List<int> source, IReadOnlyList<(int A, int B, int C)> raw)
+    {
+        var byEdge = new Dictionary<long, List<int>>(tris.Length * 2, EdgeKeys.Comparer);
+        for (int i = 0; i < tris.Length; i++)
+            for (int e = 0; e < 3; e++)
+            {
+                var k = Undirected(Edge(tris[i], e));
+                if (!byEdge.TryGetValue(k, out var l)) byEdge[k] = l = new List<int>(2);
+                l.Add(3 * i + e);
+            }
+        var four = false;
+        foreach (var l in byEdge.Values)
+        {
+            if (l.Count == 4) four = true;
+            else if (l.Count != 2) return null;
+        }
+        if (!four) return null;
+        var root = new int[3 * tris.Length];
+        for (int i = 0; i < root.Length; i++) root[i] = i;
+        int Find(int x) { while (root[x] != x) x = root[x] = root[root[x]]; return x; }
+        void Union(int x, int y) { x = Find(x); y = Find(y); if (x != y) root[x] = y; }
+        // The corner of a triangle's edge te (3 × triangle + edge): its start (k 0) or its end (k 1).
+        int Corner(int te, int k) => te - te % 3 + (te % 3 + k) % 3;
+        int At(int c) { var t = tris[c / 3]; return (c % 3) switch { 0 => t.A, 1 => t.B, _ => t.C }; }
+        int RawAt(int c) { var t = raw[source[c / 3]]; return (c % 3) switch { 0 => t.A, 1 => t.B, _ => t.C }; }
+        // One running lo to hi joined to one running hi to lo: their lo corners are one vertex, and their hi corners.
+        void Pair(int fwd, int back) { Union(Corner(fwd, 0), Corner(back, 1)); Union(Corner(fwd, 1), Corner(back, 0)); }
+        // Two edges that were one edge of the mesh before the collapse, one each way.
+        bool Were(int fwd, int back) => RawAt(fwd) == RawAt(Corner(back, 1)) && RawAt(Corner(fwd, 1)) == RawAt(back);
+        foreach (var (key, list) in byEdge)
+        {
+            int lo = From(key);
+            var (fwd, back) = (new List<int>(2), new List<int>(2));
+            foreach (var te in list) (At(te) == lo ? fwd : back).Add(te);
+            if (fwd.Count != back.Count) return null;
+            if (list.Count == 2) { Pair(fwd[0], back[0]); continue; }
+            var (straight, crossed) = (Were(fwd[0], back[0]) && Were(fwd[1], back[1]), Were(fwd[0], back[1]) && Were(fwd[1], back[0]));
+            // Both hold when the four triangles ran between the same two raw vertices (faces doubled on one pair of indices):
+            // nothing says which pairing the boolean meant, so the mesh is read as it was before the split.
+            if (straight == crossed) return null;
+            // The two that were one edge are of the two bodies (each umbrella ran from one to the other, folding where their layers
+            // share the half-plane); each is joined to the other umbrella's instead, of its own body: two shells touching.
+            if (straight) { Pair(fwd[0], back[1]); Pair(fwd[1], back[0]); }
+            else { Pair(fwd[0], back[0]); Pair(fwd[1], back[1]); }
+        }
+        var outV = new List<Vec3>(v);
+        var vertexOf = new Dictionary<int, int>();
+        var kept = new HashSet<int>();
+        int Of(int c)
+        {
+            var r = Find(c);
+            if (vertexOf.TryGetValue(r, out var n)) return n;
+            var at = At(c);
+            if (kept.Add(at)) n = at; else { n = outV.Count; outV.Add(v[at]); }
+            return vertexOf[r] = n;
+        }
+        var outT = new (int A, int B, int C)[tris.Length];
+        for (int i = 0; i < tris.Length; i++) outT[i] = (Of(3 * i), Of(3 * i + 1), Of(3 * i + 2));
+        return (outV, outT);
     }
 
     /// <summary>
@@ -178,9 +513,10 @@ public static class SolidFromMesh
     /// and its three edges were left open. The corner between the other two is put on the long edge's other triangle instead,
     /// split in two there, and the needle dropped: the same surface, closed, every triangle with a plane.
     /// </summary>
-    static (int A, int B, int C)[] SplitNeedles(IReadOnlyList<Vec3> v, IReadOnlyList<(int A, int B, int C)> triangles)
+    static (int A, int B, int C)[] SplitNeedles(IReadOnlyList<Vec3> v, IReadOnlyList<(int A, int B, int C)> triangles, double tol)
     {
-        const double tol = 1e-9;
+        // A needle is judged at the faces' plane tolerance: a corner closer to its long edge than that gives the triangle no
+        // plane of its own to join a face by (a flat braided cord through a boolean, decision 4182).
         var tris = new List<(int A, int B, int C)>(triangles.Count);
         for (int i = 0; i < triangles.Count; i++) tris.Add(triangles[i]);
         // A needle turned to start on its long edge, (a, b, c), with c inside a–b and off it by less than the tolerance.
@@ -232,6 +568,26 @@ public static class SolidFromMesh
         return [.. o];
     }
 
+    /// <summary>The area a group's triangles cover, a triangle given more than once on the same indices the same way round counted once.</summary>
+    static double CoveredOnce(List<int> group, (int A, int B, int C)[] tris, Vec3[] normals)
+    {
+        // Each triangle by its corners turned so the least index comes first (its way round kept): the first two packed, the third listed.
+        var seen = new Dictionary<long, List<int>>(EdgeKeys.Comparer);
+        var covered = 0.0;
+        foreach (var t in group)
+        {
+            var (a, b, c) = tris[t];
+            if (b < a && b < c) (a, b, c) = (b, c, a);
+            else if (c < a && c < b) (a, b, c) = (c, a, b);
+            var k = Pack(a, b);
+            if (!seen.TryGetValue(k, out var thirds)) seen[k] = thirds = new List<int>(1);
+            if (thirds.Contains(c)) continue;
+            thirds.Add(c);
+            covered += normals[t].Length / 2;
+        }
+        return covered;
+    }
+
     /// <summary>A directed edge as one number: its start in the high half, its end in the low.</summary>
     static long Pack(int a, int b) => ((long)a << 32) | (uint)b;
     static int From(long e) => (int)(e >> 32);
@@ -250,6 +606,20 @@ public static class SolidFromMesh
             for (int i = 0; i < o.Length; i++) o[i] = At(ids[i]);
             return o;
         }
+    }
+
+    /// <summary>A loop's signed area, as <see cref="Polygon2.SignedArea(IReadOnlyList{Vec2})"/>'s, each corner taken from the first.</summary>
+    static double LocalArea(Vec2[] loop)
+    {
+        if (loop.Length < 3) return 0;
+        var o = loop[0];
+        double a = 0;
+        for (int i = 1; i < loop.Length - 1; i++)
+        {
+            var (p, q) = (loop[i] - o, loop[i + 1] - o);
+            a += p.X * q.Y - q.X * p.Y;
+        }
+        return a / 2;
     }
 
     static (Vec2 Min, Vec2 Max) BoxOf(Vec2[] loop)

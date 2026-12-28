@@ -33,6 +33,8 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
              // properties panel sent them and the engine refused them, "Annotation has no field „width”").
              new("width", "Width", "length", Min: 0, ShowIf: Texts.OnTexts), new("align", "Alignment", "choice", Choices: Texts.Alignments, ShowIf: Texts.OnTexts),
              new("leader", "Leader", Texts.LeaderKind, ShowIf: Texts.OnTexts),
+             // How its leader ends (forum topic 560, decision 3870) over its text style's; null: the style's.
+             new("leaderEnd", "Leader end", "choice", Choices: Standards.LeaderEnds, ShowIf: Texts.OnTexts),
              // Its point on its box (nine anchors), its own formatting, and its box's frame, background and margin (GitHub issue 95).
              new("anchor", "Anchor", "choice", Choices: Texts.Anchors, ShowIf: Texts.OnTexts),
              new("bold", "Bold", "bool", ShowIf: Texts.OnTexts), new("italic", "Italic", "bool", ShowIf: Texts.OnTexts),
@@ -50,18 +52,26 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
         r.Service<ICategoryTags>(new CategoryTags());
         // Tag by category's Materials (decision 1197), and tags drawn on a saved 3D view's drawing.
         r.Service<ICategoryTags>(new MaterialTags());
+        // Tag by category's Rooms in a section (forum topic 634, decision 4664).
+        r.Service<ICategoryTags>(new RoomSectionTags());
         r.Service<IView3dAnnotations>(this);
         r.Service<ISectionPaths>(new ShapeSectionPaths());
         r.Service<IArrayPaths>(new ShapeArrayPaths());
         r.Service<IDraftedGeometry>(new ShapeDraftedGeometry());
         r.Service<IDraftingImport>(new Cad.DraftingImport());
         Cad.DraftCommands.Register(r);
+        // A plan region from a drafted closed shape (docs/plan-plan-regions.md R2, decision 1661).
+        Cad.PlanRegionShapes.Register(r);
         // Texts edited in place on the drawing, their box dragged by its sides (forum topic 409).
         Texts.Register(r);
         Cad.DxfImport.Register(r);
         // Linked DXFs (forum topic 434): read-only, kept outside the model, drawn by the plan from tiles, printed on sheets.
         Cad.DxfXrefs.Register(r);
         r.Service<IViewAnnotations>(new Cad.DxfXrefs.PrintMarks());
+        // A plan's references printed when its row says so (forum topic 270).
+        r.Service<IViewAnnotations>(new Cad.DxfXrefs.ReferencePrints());
+        // A linked DXF moved, turned, copied or deleted as an object of the plan (in-app report #274).
+        r.Service<IDrivenElements>(new Cad.DxfXrefs.Driver());
         Cad.Underlays3d.Register(r);
         // Pictures and PDFs to trace over (decision 371).
         Cad.ViewImages.Register(r);
@@ -221,6 +231,24 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             return new JsonObject { ["aligned"] = n };
         });
 
+        // One axis end dragged with every end lined up with it (forum topic 421 §5a): the family's ends on the same line move
+        // together, by (metres along the axis, start to end) or to a point (its foot on the axis); tags: only those axes
+        // (a selection), the dragged one always. One undo step.
+        r.Command("moveAxisEnds", "Move grid axis ends", (ctx, a) =>
+        {
+            var grid = Spatial.Require(ctx.Model, (string?)a["gridId"], IfcClass.Grid);
+            var axes = Grids.Axes(grid);
+            var tag = (string?)a["tag"] ?? throw new CommandException("Which axis?");
+            var end = (string?)a["end"] ?? "end";
+            var x = axes.Find(y => y.Tag == tag) ?? throw new CommandException("The grid has no such axis.");
+            var by = Json.Number(a["by"]) ?? (a["to"] is JsonArray ? Vec2.Dot(Args.PointOf(a["to"]) - (end == "start" ? x.A : x.B), x.Dir)
+                : throw new CommandException("Give by (metres along the axis) or to (a point)."));
+            var only = a["tags"] is JsonArray tags ? tags.Select(t => (string?)t).OfType<string>().ToHashSet() : null;
+            var result = Grids.MoveEnds(axes, tag, end, by, only, out var moved);
+            if (moved.Count > 0) Write(ctx, grid, result);
+            return new JsonObject { ["moved"] = new JsonArray(moved.Select(t => (JsonNode)t).ToArray()) };
+        });
+
         r.Command("removeAxis", "Remove grid axis", (ctx, a) =>
         {
             var grid = Spatial.Require(ctx.Model, (string?)a["gridId"], IfcClass.Grid);
@@ -261,7 +289,8 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             pts = told.Select(x => x.P).ToList();
             if (pts.Count < 2) throw new CommandException("A dimension needs two different points.");
             var attrs = new JsonObject { ["viewId"] = viewId, ["at"] = J(P(a["at"])) };
-            if ((string?)a["dimStyle"] is { } ds) attrs["dimStyle"] = ds;
+            // Its style, else the project's for new dimensions ("★ Use for new", audit P13), else none (Standard).
+            if (((string?)a["dimStyle"] ?? ToolDefaults.Style(ctx.Model, "dimStyle")) is { } ds) attrs["dimStyle"] = ds;
             // Linear: measured along a direction (horizontal, vertical…) rather than end to end.
             if (a["dir"] is JsonArray) { var d = P(a["dir"]); if (d.Length > 1e-9) attrs["dir"] = J(d.Normalized()); }
             // Each point on an edge the view cuts, a grid axis or a wall's centre line follows it: at a corner or a T, the face
@@ -276,11 +305,21 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
 
         // Rooms' interior dimensions (decision 249): {viewId (a plan), ids? (rooms; none: every room of its storey), offset? (m),
         // settings? (the room rules for this run over the project's, forum topic 78)}.
+        // Kept to a plan region ({region}, forum topic 635, decision 4782): the rooms of the storey it shows that lie inside its
+        // outline (of the ids, when given), on its plan; the plan's other rooms' strings stay as they are.
         r.Command("dimensionRooms", "Dimension rooms", (ctx, a) =>
         {
-            var view = Views.Find(ctx.Model, (string?)a["viewId"] ?? "") is { } v && v.Str("kind") is "plan" or null ? v
-                : throw new CommandException("Rooms are dimensioned on a plan of their storey.");
+            var scope = PlanRegions.ScopeOf(ctx.Model, a["region"], (string?)a["viewId"] is { Length: > 0 } vid0 ? Views.Find(ctx.Model, vid0) : null);
+            var view = scope?.Plan ?? (Views.Find(ctx.Model, (string?)a["viewId"] ?? "") is { } v && v.Str("kind") is "plan" or null ? v
+                : throw new CommandException("Rooms are dimensioned on a plan of their storey."));
             var ids = a["ids"] is JsonArray ia && ia.Count > 0 ? ia.Select(x => (string?)x).OfType<string>().ToList() : null;
+            if (scope != null)
+            {
+                var m0 = ctx.Model;
+                ids = [.. (ids ?? m0.OfClass(IfcClass.Space).Where(s => Spatial.StoreyOf(m0, s.Id)?.Id == scope.StoreyId).Select(s => s.Id))
+                    .Where(id => ctx.Query.Geometry(id)?.Plan?.FirstOrDefault(p => p.Kind == "room") is { } o && scope.HoldsArea(o.Points))];
+                if (ids.Count == 0) return new JsonObject { ["rooms"] = 0, ["strings"] = 0 };
+            }
             var offset = Json.Number(a["offset"]) is { } o ? (o > 0 ? o : throw new CommandException("The strings lie inside the room: the offset must be positive.")) : (double?)null;
             // A site plan sees the whole model from above and cuts nothing: its rooms are dimensioned on their storeys'
             // floor plans instead (a tester's report, decision 271), and the strings it was given before go.
@@ -301,7 +340,7 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
                 var (drawing, spec, _) = Views.Generate(ctx.Query, target);
                 var tolerance = Tolerance(target);
                 Func<Vec2, Vec2, DimEndRef?> hold = drawing == null || spec == null ? (_, _) => null : (p, u) => Dimensions.Associate(ctx.Model, spec.Kind, drawing, p, tolerance, u);
-                var (rc, sc) = RoomDimensions.Add(ctx, target, only, offset, hold, drawing, DimensionRules.Rooms(ctx.Model, a["settings"]));
+                var (rc, sc) = RoomDimensions.Add(ctx, target, only, offset, hold, drawing, DimensionRules.Rooms(ctx.Model, a["settings"]), settings: a["settings"]);
                 (rooms, strings) = (rooms + rc, strings + sc);
             }
             var result = new JsonObject { ["rooms"] = rooms, ["strings"] = strings };
@@ -311,14 +350,67 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
 
         // The rules of the dimensions made at once (forum topic 78): which strings, their order, distances, style.
         DimensionRules.Register(r);
+        // Generated dimensions kept up to date (forum topic 413, D4): after the angle locks, which may turn walls.
+        r.Service<ICommandFollowUp>(new DimensionGroups.Live());
+
+        // Dimension lines moved off what they measure (forum topic 415, D3; AutoCAD's dimension stretch): {ids, distance (plan m,
+        // negative: towards it)}: each string's line, square to it; in a group, the chain and those beyond it (the whole group
+        // when its first is selected). The measured points stay; one undo step.
+        r.Command("offsetDimensions", "Offset dimensions", (ctx, a) =>
+        {
+            var dims = Args.Ids(a).Select(id => ctx.Model.Get(id)).Where(Dimensions.IsLinear).Cast<Entity>().DistinctBy(x => x.Id).ToList();
+            if (dims.Count == 0) throw new CommandException("Select linear or aligned dimensions.");
+            var distance = Json.Number(a["distance"]) is { } dd && double.IsFinite(dd) ? dd : throw new CommandException("How far? A distance, negative towards what they measure.");
+            if (Math.Abs(distance) < 1e-9) return new JsonObject { ["ids"] = new JsonArray() };
+            var moved = DimensionGroups.Offset(ctx, dims, distance, d => Current(ctx.Query, d).Select(s => s.P).ToList());
+            return new JsonObject { ["ids"] = new JsonArray(moved.Select(x => (JsonNode)x).ToArray()) };
+        });
+
+        // Strings made one group (forum topic 415, D3): {ids} parallel strings of one view, on one side of what they measure.
+        r.Command("groupDimensions", "Group dimensions", (ctx, a) =>
+        {
+            var dims = Args.Ids(a).Select(id => ctx.Model.Get(id)).Where(Dimensions.IsLinear).Cast<Entity>().DistinctBy(x => x.Id).ToList();
+            return new JsonObject { ["group"] = DimensionGroups.Group(ctx, dims) };
+        });
+
+        // Strings taken out of their group (forum topic 415, D3): {ids}. A generated one becomes the user's, and the group made
+        // again leaves it alone.
+        r.Command("ungroupDimensions", "Take out of group", (ctx, a) =>
+        {
+            var dims = Args.Ids(a).Select(id => ctx.Model.Get(id)).Where(Dimensions.IsLinear).Cast<Entity>().DistinctBy(x => x.Id).ToList();
+            if (dims.Count == 0) throw new CommandException("Select dimension strings in a group.");
+            return new JsonObject { ["ids"] = new JsonArray(DimensionGroups.Ungroup(ctx, dims).Select(x => (JsonNode)x).ToArray()) };
+        });
+
+        // A string's group as it lies now (forum topic 415, D3: the temporary dimensions of a selected chain): {id} → {group?, u, n,
+        // chains: [{id, line, ref, lo, hi, distance}]} from the reference outward, `line` and `ref` along n, `lo` and `hi` along u.
+        r.Query("drafting.dimensionGroup", (q, a) =>
+        {
+            if (q.Model.Get((string?)a["id"] ?? "") is not { } dim || !Dimensions.IsLinear(dim)) return null;
+            var chains = DimensionGroups.Chains(DimensionGroups.Members(q.Model, dim), d => Current(q, d).Select(s => s.P).ToList());
+            if (chains.Count == 0) return null;
+            var (u, n) = (chains[0].Lie.U, chains[0].Lie.N);
+            return new JsonObject
+            {
+                ["group"] = DimensionGroups.GroupOf(dim), ["u"] = J(u), ["n"] = J(n),
+                ["chains"] = new JsonArray(chains.Select((c, i) => (JsonNode)new JsonObject
+                {
+                    ["id"] = c.Dim.Id, ["line"] = c.Lie.Line, ["ref"] = c.Lie.Ref, ["lo"] = Vec2.Dot(c.Lie.U, u) < 0 ? -c.Lie.Hi : c.Lie.Lo,
+                    ["hi"] = Vec2.Dot(c.Lie.U, u) < 0 ? -c.Lie.Lo : c.Lie.Hi, ["distance"] = DimensionGroups.Distance(chains, i),
+                }).ToArray()),
+            };
+        });
 
         // A building's exterior dimensions (forum topic 78): {viewId (a plan), wallIds? (those walls' facades; none: every
         // exterior wall of the plan), settings? (the rules for this run over the project's)}. A site plan sends them to its
         // storey's floor plan, as rooms' are.
+        // Kept to a plan region ({region}, forum topic 635, decision 4783): the facades the region draws, each cut to its outline;
+        // done again, only the strings it made in that region are replaced.
         r.Command("exteriorDimensions", "Exterior dimensions", (ctx, a) =>
         {
-            var view = Views.Find(ctx.Model, (string?)a["viewId"] ?? "") is { } v && v.Str("kind") is "plan" or null ? v
-                : throw new CommandException("Exterior dimensions are made on a plan.");
+            var scope = PlanRegions.ScopeOf(ctx.Model, a["region"], (string?)a["viewId"] is { Length: > 0 } vid0 ? Views.Find(ctx.Model, vid0) : null);
+            var view = scope?.Plan ?? (Views.Find(ctx.Model, (string?)a["viewId"] ?? "") is { } v && v.Str("kind") is "plan" or null ? v
+                : throw new CommandException("Exterior dimensions are made on a plan."));
             var rules = DimensionRules.Exterior(ctx.Model, a["settings"]);
             var walls = a["wallIds"] is JsonArray wa && wa.Count > 0 ? wa.Select(x => (string?)x).OfType<string>().ToList() : null;
             if (walls != null && walls.Any(id => ctx.Model.Get(id)?.Class != IfcClass.Wall)) throw new CommandException("Only walls' facades are dimensioned this way: select walls, or none for every exterior wall of the plan.");
@@ -330,7 +422,7 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
                 target = FloorPlan(ctx.Model, st);
             }
             var (drawing, _, _) = Views.Generate(ctx.Query, target);
-            var (facades, strings) = ExteriorDimensions.Add(ctx, target, walls, rules, drawing, Tolerance(target));
+            var (facades, strings) = ExteriorDimensions.Add(ctx, target, walls, rules, drawing, Tolerance(target), settings: a["settings"], scope: scope);
             var result = new JsonObject { ["facades"] = facades, ["strings"] = strings };
             if (target != view) result["views"] = new JsonArray(JsonValue.Create(target.Name)!);
             return result;
@@ -393,6 +485,28 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             var (drawing, spec, problem) = Views.Generate(ctx.Query, view);
             if (drawing == null || spec == null) throw new CommandException(problem ?? "The view cannot be drawn.");
             Dimensions.Drive(ctx, dim, drawing, spec.Kind, value, (int)(Json.Number(a["segment"]) ?? 0));
+            return null;
+        });
+
+        // EQ (in-app report #321, Revit's equality): {id, on}. On: the string's ends stay and what its points between hold on moves
+        // along it so its segments are equal, each then written "EQ" while they stay equal (a value given to a segment stays its
+        // own); off: the values again, nothing moves. One undo step. Nothing keeps them equal afterwards: moved apart, the
+        // values come back, and EQ again spaces them anew.
+        r.Command("setDimensionEq", "Dimension EQ", (ctx, a) =>
+        {
+            var dim = Linear(ctx.Model, a);
+            var on = a["on"] is not JsonValue ov || !ov.TryGetValue<bool>(out var o) || o;
+            if (!on)
+            {
+                var attrs = dim.CloneAttrs();
+                attrs.Remove(Dimensions.EqAttr);
+                ctx.Replace(dim.With(attrs: attrs));
+                return null;
+            }
+            var view = View(ctx.Model, dim);
+            var (drawing, spec, problem) = Views.Generate(ctx.Query, view);
+            if (drawing == null || spec == null) throw new CommandException(problem ?? "The view cannot be drawn.");
+            Dimensions.Equalize(ctx, dim, drawing, spec.Kind);
             return null;
         });
 
@@ -504,6 +618,8 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
                 else { texts.RemoveAt(i - 1); texts.InsertRange(i - 1, [null, null]); offsets.RemoveAt(i - 1); offsets.InsertRange(i - 1, [null, null]); }
                 DimensionSegments.Insert(looks, i, st.Count);
                 added.Add((JsonNode)(r != null));
+                // A point the user took out of a generated string, put back (forum topic 413).
+                if (DimensionGroups.IsGenerated(dim) && dim.Attrs[DimensionGroups.OutKey] is JsonArray) { var ga = dim.CloneAttrs(); DimensionGroups.PutBack(ga, r); dim = dim.With(attrs: ga); }
             }
             if (added.Count == 0) throw new CommandException("The string measures that point already.");
             // An aligned string measures from its first point to its last: a new end off that line keeps the direction it had.
@@ -524,6 +640,8 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             var st = Current(ctx.Query, dim);
             var i = Index(a, st.Count);
             if (st.Count <= 2) throw new CommandException("A dimension keeps two points at least.");
+            // A generated string's point taken out stays out when its group is made again (forum topic 413, D4).
+            if (DimensionGroups.IsGenerated(dim)) { var ga = dim.CloneAttrs(); DimensionGroups.TookOut(ga, st[i].Ref); dim = dim.With(attrs: ga); }
             var texts = Dimensions.TextsOf(dim.Attrs, st.Count - 1);
             var offsets = Dimensions.OffsetsOf(dim.Attrs, st.Count - 1);
             var looks = DimensionSegments.Of(dim.Attrs, st.Count - 1);
@@ -652,6 +770,8 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
                 // Its points where the view draws them now (each on what it holds on), and what each holds on (null: a free point).
                 ["points"] = new JsonArray(pts.Select(p => (JsonNode)J(p)).ToArray()),
                 ["holds"] = new JsonArray(refs.Select(r => (JsonNode?)(r == null ? null : JsonValue.Create(r.Kind))).ToArray()),
+                // Its group (forum topic 415, D3): its place in it and its distance (the first's from the reference, another's from the chain before).
+                ["group"] = DimensionGroups.Info(q.Model, dim, d => d.Id == dim.Id ? pts : Dimensions.Points(q.Model, spec.Kind, d, drawing).Pts),
             };
         });
 
@@ -693,7 +813,9 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             // Its words, and their formatting when given (forum topic 409): paragraphs of runs, `text` their plain words.
             var body = RichText.Write(attrs, (string?)a["text"], a["rich"]);
             if (Json.Number(a["width"]) is { } w && w > 0) attrs["width"] = w;
-            if ((string?)a["textStyle"] is { } ts) attrs["textStyle"] = ts;
+            // Its style, else the project's for new texts ("★ Use for new", audit P13), else none (Standard).
+            var textStyle = (string?)a["textStyle"] ?? ToolDefaults.Style(ctx.Model, "textStyle");
+            if (textStyle is { } ts) attrs["textStyle"] = ts;
             // Its own height on the paper (mm, decision 271), over its style's.
             if (Json.Number(a["textHeight"]) is { } th) attrs["textHeight"] = th > 0 && th <= 500 ? th : throw new CommandException("A text's height is more than 0 and at most 500 mm on paper.");
             // Laid between its point and a second one (in-app report #249, TEXT's Align and Fit): turned along them, its height worked out.
@@ -701,7 +823,7 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             {
                 var view = Views.Find(ctx.Model, viewId)!;
                 var fit = (string?)a["between"] == "fit";
-                var (at, angle, height, align) = Texts.Between(DraftingResources.Book(ctx.Model), (string?)a["textStyle"], body, view.NumOrNull("scale") ?? 100, P(a["at"]), P(a["to"]), fit, Json.Number(a["textHeight"]));
+                var (at, angle, height, align) = Texts.Between(DraftingResources.Book(ctx.Model), textStyle, body, view.NumOrNull("scale") ?? 100, P(a["at"]), P(a["to"]), fit, Json.Number(a["textHeight"]));
                 attrs["at"] = J(at);
                 attrs["angle"] = Math.Round(angle, 6);
                 attrs["textHeight"] = height;
@@ -712,6 +834,8 @@ public sealed class DraftingModule : ILapinModule, IViewAnnotations, IView3dAnno
             if ((string?)a["align"] is { } al) attrs["align"] = Texts.Alignments.Contains(al) ? al : throw new CommandException($"An alignment is one of {string.Join(", ", Texts.Alignments)}.");
             // A leader note (decision 620): the arrow's point, then any bends, to the text.
             if (a["leader"] is JsonArray la && la.Count > 0) attrs["leader"] = new JsonArray([.. la.Select(x => (JsonNode)J(P(x)))]);
+            // Its own leader end over its text style's (forum topic 560, decision 3870).
+            if ((string?)a["leaderEnd"] is { } le) attrs["leaderEnd"] = Standards.LeaderEnds.Contains(le) ? le : throw new CommandException($"A leader ends in one of {string.Join(", ", Standards.LeaderEnds)}.");
             var t = new Entity(ctx.NewId(), IfcClass.Annotation, Texts.NameOf(body), attrs, "TEXT");
             ctx.Add(t);
             return new JsonObject { ["id"] = t.Id };

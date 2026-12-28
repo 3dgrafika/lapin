@@ -20,7 +20,7 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { Check, X } from 'lucide-react';
 import { useUi } from '../app/store';
-import { useCamera, type Vec3 } from './camera';
+import { useCameraWhile, type Vec3 } from './camera';
 import { claimValue } from '../app/valueOwner';
 import { add, alongLine, alternateOn, boxEdges3, cancelAxisDrag, commitAxisDrag, distanceTo, endAxisDrag, snapDistance, useAxisDrag } from './axisDrag';
 import { snapAt } from './scene3d';
@@ -28,6 +28,7 @@ import { activeStorey } from '../engine/session';
 import { num } from '../engine/model';
 import { formatLength, parseLength } from './liveInput';
 import { PrecisionPill } from './PrecisionPill';
+import { Docked } from '../shell/OverlayDock';
 
 type Pt = { x: number; y: number };
 const ADD = '#2f9e6a', CUT = '#d33f2f', PLANE = '#d99a1e', NEW = '#3a6fd8';
@@ -36,8 +37,10 @@ const ADD = '#2f9e6a', CUT = '#d33f2f', PLANE = '#d99a1e', NEW = '#3a6fd8';
 const POINT_SNAPS = new Set(['Endpoint', 'Midpoint', 'Intersection']);
 
 export function AxisDrag3D({ camera, canvas, scene }: { camera: React.RefObject<THREE.Camera | null>; canvas: React.RefObject<HTMLElement | null>; scene?: React.RefObject<THREE.Scene | null> }) {
-  useCamera();
   const { spec, axis, distance, text, option, snap } = useAxisDrag();
+  // Drawn again as the camera moves only while it shows something (forum topic 391, decision 4250: idle, each overlay was drawn
+  // again on every moving frame, garbage the collector paused panning for).
+  useCameraWhile(!!spec);
   const alt = useAxisDrag(alternateOn);
   const input = useRef<HTMLInputElement>(null);
   const grab = useRef(false);
@@ -134,6 +137,9 @@ export function AxisDrag3D({ camera, canvas, scene }: { camera: React.RefObject<
     window.addEventListener('pointermove', onMove, true);
     window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('pointerup', onUp, true);
+    // A pointer the system cancelled (pen, touch, an OS gesture) drops the drag like Esc.
+    const onCancel = () => { swallowUp.current = false; if (!grab.current) return; grab.current = false; cancelAxisDrag(); };
+    window.addEventListener('pointercancel', onCancel, true);
     const onKeyUp = (e: KeyboardEvent) => { if (e.key === 'Control' || e.key === 'Meta') hold(false); };
     const onBlur = () => hold(false);
     window.addEventListener('keydown', onKey, true);
@@ -146,6 +152,7 @@ export function AxisDrag3D({ camera, canvas, scene }: { camera: React.RefObject<
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
     };
   }, [spec, camera, canvas]);
 
@@ -269,24 +276,26 @@ export function AxisDrag3D({ camera, canvas, scene }: { camera: React.RefObject<
           }}
         />
       )}
-      <div className="axis-drag-chip mode-chip">
-        <span>{spec.title}</span>
-        {spec.hint && <span className="mode-hint">{alt && spec.alternate ? spec.alternate.hint : spec.hint}</span>}
-        <span className="mode-hint">{spec.axes.length === 1 ? 'Move the mouse or type a distance · click or Enter applies · Esc cancels' : 'Drag an arrow or type a distance · Tab: next axis · Enter applies · Esc cancels'}</span>
-        {spec.options && (
-          <span className="axis-drag-options" title={spec.options.label}>
-            {spec.options.values.map((v) => (
-              <button key={v.value} type="button" className="mode-toggle" aria-pressed={option === v.value} onClick={() => { useAxisDrag.setState({ option: v.value }); input.current?.focus(); }}>{v.label}</button>
-            ))}
-          </span>
-        )}
-        {spec.alternate && (
-          <button type="button" className="mode-toggle" data-axis-drag="alternate" aria-pressed={alt} title="Hold Ctrl (⌘ on a Mac) to switch while you click"
-            onClick={() => { useAxisDrag.setState((s) => ({ alternate: !s.alternate })); input.current?.focus(); }}>{spec.alternate.label}</button>
-        )}
-        <button type="button" onClick={commitTyped} title="Apply (Enter)"><Check size={12} />Apply</button>
-        <button type="button" className="mode-close" title="Cancel (Esc)" aria-label="Cancel" onClick={cancelAxisDrag}><X size={12} /></button>
-      </div>
+      <Docked at="bc" order={3}>
+        <div className="axis-drag-chip mode-chip">
+          <span>{spec.title}</span>
+          {spec.hint && <span className="mode-hint">{alt && spec.alternate ? spec.alternate.hint : spec.hint}</span>}
+          <span className="mode-hint">{spec.axes.length === 1 ? 'Move the mouse or type a distance · click or Enter applies · Esc cancels' : 'Drag an arrow or type a distance · Tab: next axis · Enter applies · Esc cancels'}</span>
+          {spec.options && (
+            <span className="axis-drag-options" title={spec.options.label}>
+              {spec.options.values.map((v) => (
+                <button key={v.value} type="button" className="mode-toggle" aria-pressed={option === v.value} onClick={() => { useAxisDrag.setState({ option: v.value }); input.current?.focus(); }}>{v.label}</button>
+              ))}
+            </span>
+          )}
+          {spec.alternate && (
+            <button type="button" className="mode-toggle" data-axis-drag="alternate" aria-pressed={alt} title="Hold Ctrl (⌘ on a Mac) to switch while you click"
+              onClick={() => { useAxisDrag.setState((s) => ({ alternate: !s.alternate })); input.current?.focus(); }}>{spec.alternate.label}</button>
+          )}
+          <button type="button" onClick={commitTyped} title="Apply (Enter)"><Check size={12} />Apply</button>
+          <button type="button" className="mode-close" title="Cancel (Esc)" aria-label="Cancel" onClick={cancelAxisDrag}><X size={12} /></button>
+        </div>
+      </Docked>
     </>
   );
 

@@ -1,15 +1,16 @@
 /**
- * A PDF or a picture into the view in front, to trace over (a tester's wish, #89, decision 371). A PDF: which page, the scale
+ * A PDF or a picture (PNG, JPEG, SVG) into the view in front, to trace over (a tester's wish, #89, decision 371). A PDF: which page, the scale
  * its drawing was made to (1:N), whether its lines come in as drafting and its pictures as images, where its corner lands;
  * the whole as one group named after the file. A picture: how wide it lies (its height by its pixels), where; it is scaled
  * true afterwards with Scale image (two points and the distance between them).
  */
 
-import { backdropClose } from '../../shell/Dialog';
+import { backdropClose, DialogFooter } from '../../shell/Dialog';
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { notify, useUi } from '../../app/store';
-import { traceFile } from '../../engine/files';
+import { svgImageArgs, traceFile } from '../../engine/files';
+import { isSvgName } from '../../engine/svgRaster';
 import { execute, query, useSession } from '../../engine/session';
 import { frontView } from '../../viewport/frontView';
 import { zoomHost } from '../../viewport/zoom';
@@ -69,7 +70,11 @@ export function ImportTraceDialog() {
         made = r.groupId;
         if (made) useUi.setState({ selected: [made], selection: made });
       } else {
-        const r = await execute('drafting.placeImage', { ...file, viewId, width: num(width, 10), at: where, opacity: num(opacity, 0.5) }) as { id?: string } | null;
+        // An SVG (decision 3875): its picture made at print resolution for its width on paper at the view's scale.
+        const w = num(width, 10);
+        const scaleN = typeof view?.props.scale === 'number' && view.props.scale > 0 ? view.props.scale : 100;
+        const args = isSvgName(file.name) ? await svgImageArgs(file, (w * 1000) / scaleN) : file;
+        const r = await execute('drafting.placeImage', { ...args, viewId, width: w, at: where, opacity: num(opacity, 0.5) }) as { id?: string } | null;
         if (!r?.id) return;
         made = r.id;
         useUi.setState({ selected: [made], selection: made });
@@ -81,13 +86,13 @@ export function ImportTraceDialog() {
         if (!zoomHost()?.fitSelection()) zoomHost()?.fitAll();
         if (made && scaleNow) startScaleImage(made);
       }, 300);
-    } finally { setBusy(false); }
+    } catch (e) { notify(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
   };
   const size = pages?.[page - 1];
   return (
     <div className="dialog-backdrop" onMouseDown={backdropClose(close)}>
       <div className="dialog" role="dialog" aria-label="Import PDF or image" data-testid="import-trace" onClick={(e) => e.stopPropagation()}>
-        <header className="dialog-head"><span className="panel-title">{isPdf ? 'Import PDF' : 'Import image'} · <span data-no-i18n>{file.name}</span></span><button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button></header>
+        <header className="dialog-head"><span className="panel-title">{isPdf ? 'Import PDF' : 'Import image'} · <span data-no-i18n>{file.name}</span></span><button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button></header>
         <div className="dialog-body">
           {problem && <p className="error-text">{problem}</p>}
           <p className="muted small">Into <b data-no-i18n>{view?.name ?? '—'}</b>, under its drawing, to trace over.</p>
@@ -112,11 +117,9 @@ export function ImportTraceDialog() {
           <label className="field-line check" title="Two points on it a known distance apart, then their true distance (Esc skips)"><input type="checkbox" data-field="trace-scale-now" checked={scaleNow} onChange={(e) => setScaleNow(e.target.checked)} /><span>Then scale it to a known distance</span></label>
           {isPdf && <p className="muted small">It comes in as one group: Move, Rotate and Scale take it whole; double-click it to work on its parts.</p>}
         </div>
-        <footer className="dialog-foot">
-          <span className="grow" />
-          <button type="button" className="btn" onClick={close}>Cancel</button>
-          <button type="button" className="btn primary" data-action="import-trace" disabled={!viewId || busy || Boolean(problem)} onClick={() => void go()}>Import</button>
-        </footer>
+        <DialogFooter mode="commit"
+          onClose={close}
+          primary={{ label: 'Import', 'data-action': 'import-trace', disabled: !viewId || busy || Boolean(problem), onClick: () => void go() }} />
       </div>
     </div>
   );

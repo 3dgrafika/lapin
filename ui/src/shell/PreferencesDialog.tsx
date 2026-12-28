@@ -9,15 +9,18 @@
  * Python the Script panel runs, picked among those found on this computer (conda environments too), and the editor.
  */
 
+import { macDesktop } from './nativeMenuState';
 import { setKeymap, useKeymap } from '../app/shortcuts';
+import { SpaceNavPrefs } from './SpaceNavPrefs';
 import { useEffect, useState } from 'react';
 import { FolderPlus, Trash2, X } from 'lucide-react';
 import { useUi } from '../app/store';
+import { resetQuadUse } from './quadStore';
 import { NAV_STYLES, NAV_STYLE_IDS, type NavStyleId } from '../app/navStyle';
 import { NUDGE_STEPS } from '../app/nudge';
 import { MaterialStandardChoice } from './MaterialStandardChoice';
 import type { ReviewMode } from '../viewport/impactReview';
-import { ORBIT_SPEEDS, AUTOSAVE_MINUTES, FLOW_EXTRAS, POLAR_STEPS, SNAP_MODES, resolveTheme, setPrefs, turnOffFlowExtras, turnOnFlowExtras, usePrefs, type CoordSystem, type FlowExtra, type ThemeChoice, type ViewportTheme } from '../app/prefs';
+import { ORBIT_SPEEDS, AUTOSAVE_MINUTES, UNDO_STEPS, UNDO_MEMORY_MAX, undoMemoryOf, FLOW_EXTRAS, POLAR_STEPS, SNAP_MODES, resolveTheme, setPrefs, turnOffFlowExtras, turnOnFlowExtras, usePrefs, type CoordSystem, type FlowExtra, type ThemeChoice, type ViewportTheme } from '../app/prefs';
 import { setDisplay, useDisplay, type Display } from '../app/display';
 import { EDIT_COLOUR, EDIT_WIDTH, EDIT_WIDTHS, themeAccent3D, setHighlight, useHighlight } from '../app/highlight';
 import { ELEVATION_SHOWS, setElevationShow, useElevationReadout, type ElevationShow } from '../viewport/elevationReadout';
@@ -45,8 +48,9 @@ import { TempDimSettings } from '../viewport/TempDimSettings';
 import { SnapMarkerSettings } from './SnapMarkerSettings';
 import { firmFoldersAvailable, prefsStart, setFirmFolders, useFirmFiles } from '../modules/core/firmFolders';
 import { chosenRow, loadPythons, shortPath, sourceLabel, usePythons } from '../app/pythons';
+import { DialogFooter } from './Dialog';
 
-const MOUSE_TOGGLES: Partial<Record<keyof Display, string>> = { zoomToCursor: 'zoom-cursor', orbitSelection: 'orbit-selection', dragMove3d: 'drag-move', drillSelect: 'drill', sketchupKeys: 'sketchup-keys' };
+const MOUSE_TOGGLES: Partial<Record<keyof Display, string>> = { zoomToCursor: 'zoom-cursor', orbitSelection: 'orbit-selection', dragMove3d: 'drag-move', gizmo3d: 'gizmo-3d', drillSelect: 'drill', sketchupKeys: 'sketchup-keys' };
 const DRAWING_TOGGLES: Partial<Record<keyof Display, string>> = { grid: 'grid-show', thinLines: 'thin-lines', drafts3d: 'drafts-3d', dxf3d: 'dxf-3d' };
 
 /** File → Share session…'s settings (decision 1115): a relay of one's own, and the port a session on the local network tries first. */
@@ -136,7 +140,7 @@ function LibrariesPage() {
           <span className="grow" data-no-i18n title={f.path}>{f.path}</span>
           <span className="muted small" data-no-i18n>{loading ? '…' : files.filter((x) => x.folder === f.path).length}</span>
           <label className="check" title="Lapin may save library files there"><input type="checkbox" checked={f.writable} onChange={(e) => setFirmFolders(folders.map((x) => (x.path === f.path ? { ...x, writable: e.target.checked } : x)))} data-field="prefs-firm-writable" />writable</label>
-          <button type="button" className="icon mini" title="Stop reading this folder (its files stay)" onClick={() => setFirmFolders(folders.filter((x) => x.path !== f.path))}><Trash2 size={11} /></button>
+          <button type="button" className="icon mini" title="Stop reading this folder (its files stay)" aria-label="Stop reading this folder (its files stay)" onClick={() => setFirmFolders(folders.filter((x) => x.path !== f.path))}><Trash2 size={11} /></button>
         </li>
       ))}
     </ul>
@@ -208,6 +212,7 @@ const DISPLAY: { key: keyof Display; label: string }[] = [
   { key: 'zoomToCursor', label: 'The wheel zooms to the cursor in 3D' },
   { key: 'orbitSelection', label: 'Orbit round the selection in 3D' },
   { key: 'dragMove3d', label: 'Hold a selected element for a moment, then drag it to move it in 3D' },
+  { key: 'gizmo3d', label: 'A gizmo on the selection in 3D (move, turn, scale)' },
   { key: 'drillSelect', label: 'Clicks drill into assemblies' },
   { key: 'sketchupKeys', label: 'SketchUp’s one-letter keys in 3D' },
 ];
@@ -260,10 +265,10 @@ export function PreferencesDialog() {
   const theme = (choice: ThemeChoice) => { setPrefs({ theme: choice }); useUi.setState({ theme: resolveTheme(choice) }); };
   return (
     <div className="dialog-backdrop" role="dialog" aria-label="Preferences" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
-      <div className="dialog prefs-dialog" data-testid="preferences">
+      <div data-enter="own" className="dialog prefs-dialog" data-testid="preferences">
         <header className="dialog-head">
           <span className="panel-title">Preferences</span>
-          <button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body prefs-body">
           <nav className="prefs-nav" aria-label="Pages">
@@ -302,6 +307,14 @@ export function PreferencesDialog() {
                 {AUTOSAVE_MINUTES.map((m) => <option key={m} value={m}>{m === 0 ? 'Off' : `every ${m} minutes`}</option>)}
               </select></label>
               <p className="muted small">Off by default. On: a project with unsaved changes is saved to its file that often, in the desktop app, once it has been saved to a file (File → Save as… the first time). Besides, Lapin keeps a recovery journal of every change: after a crash, the start screen shows Recover next to the project.</p>
+              <h4 data-pref="undo-steps">Undo</h4>
+              <label className="row small">Undo steps kept <select value={p.undoSteps} data-field="prefs-undo-steps" onChange={(e) => setPrefs({ undoSteps: Number(e.target.value) })}>
+                {UNDO_STEPS.map((n) => <option key={n} value={n}>{n === 0 ? 'All (no limit)' : `${n}`}</option>)}
+              </select></label>
+              <p className="muted small">All by default: every change since the project was opened can be undone. A limit drops the oldest steps past it and frees the memory they hold; the changes stay in the model. The arrow beside Undo and Redo lists the steps by name: a click on one takes it and every step above it in the list at once. A shared session keeps every step.</p>
+              <label className="row small">Undo memory kept <NumberField value={p.undoMemoryMb > 0 ? p.undoMemoryMb : null} min={0} max={UNDO_MEMORY_MAX} integer suffix="MB" placeholder="No limit" testId="prefs-undo-memory"
+                onCommit={(v) => setPrefs({ undoMemoryMb: undoMemoryOf(v ?? 0) })} /></label>
+              <p className="muted small">64 MB by default: past it the oldest steps are dropped as by the steps limit, the most recent always kept, so running a notebook again and again does not fill the memory. Empty or 0: no limit.</p>
               <h4 data-pref="level-review">Level changes</h4>
               <label className="row small">Review in 3D before a level moves <select value={p.reviewLevelMoves} data-field="prefs-level-review" onChange={(e) => setPrefs({ reviewLevelMoves: e.target.value as ReviewMode })}>
                 <option value="auto">When it removes, breaks or reshapes many elements</option>
@@ -352,6 +365,15 @@ export function PreferencesDialog() {
               <h4 data-pref="interface">Interface</h4>
               <p className="row small"><button type="button" className="btn" data-field="prefs-interface-style" onClick={() => useUi.setState({ dialog: 'interfaceStyle' })}>Interface style…</button>
                 <button type="button" className="btn" onClick={() => useUi.setState({ dialog: 'interface' })}>Interface…</button></p>
+              <fieldset className="seg-pref" data-pref="ribbon-density" role="radiogroup" aria-label="Ribbon density">
+                <legend className="small">Ribbon density</legend>
+                {([['essentials', 'Essentials: each group shows its large tools and one More ▾'], ['all', 'All: every tool of each group']] as const).map(([id, label]) => (
+                  <label key={id} className="row small"><input type="radio" name="Ribbon density" data-field={`prefs-ribbon-${id}`} checked={p.ribbonDensity === id} onChange={() => setPrefs({ ribbonDensity: id, ribbonDensityChosen: true })} /> {label}</label>
+                ))}
+              </fieldset>
+              <p className="muted small">The role cards on the start screen begin Architects and engineers in Essentials; the large tools stay in sight and each group's small ones are one click away under More ▾. All shows everything, as before.</p>
+              {macDesktop() && <label data-pref="native-menu" className="row small"><input type="checkbox" data-field="prefs-native-menu" checked={p.nativeMenu} onChange={(e) => setPrefs({ nativeMenu: e.target.checked })} /> Use the macOS menu bar for the menus</label>}
+              {macDesktop() && <p className="muted small">The menus (File, Edit, View…) are in the menu bar at the top of the screen, not in the window, which gives the work area more room. Turn it off to have them in the window, as on Windows and Linux.</p>}
               <label data-pref="open-props" className="row small"><input type="checkbox" data-field="prefs-open-props" checked={p.openPropsOnSelect} onChange={(e) => setPrefs({ openPropsOnSelect: e.target.checked })} /> Open Properties when something is selected or a tool starts</label>
               <p className="muted small">On by default. A folded Properties panel unfolds when you select an element or start a tool with settings, so you can change them before going on. Fold it again and it stays folded until the next selection.</p>
               <FlowExtras />
@@ -367,12 +389,19 @@ export function PreferencesDialog() {
                 ))}
               </div>
               <p className="muted small">How the mouse orbits, pans, zooms and selects in the 3D view and in plans, sections, elevations and sheets; the menu in the status bar chooses it too. Lapin's own is the default; the others assume a three-button mouse.</p>
+              <label className="row small" data-pref="click-adds"><input type="checkbox" data-field="prefs-click-adds" checked={p.clickAdds} disabled={p.navStyle !== 'autocad'} onChange={(e) => setPrefs({ clickAdds: e.target.checked })} /> Click adds to the selection</label>
+              <p className="muted small">Only in the AutoCAD-like style, as AutoCAD's PICKADD does: a click on an element adds it to the selection, Shift + click takes it out, a click on empty space clears the selection. Off by default: a click replaces the selection.</p>
+              <label className="row small" data-pref="drag-moves"><input type="checkbox" data-field="prefs-drag-moves" checked={p.dragMoves || !!NAV_STYLES[p.navStyle].dragMoves} disabled={!!NAV_STYLES[p.navStyle].dragMoves} onChange={(e) => setPrefs({ dragMoves: e.target.checked })} /> Drag moves an element without selecting it first</label>
+              <p className="muted small">In plans, sections, elevations and drafting views: press on an element (a filled area, a hatch or a text included) and drag, and it is selected and moved in one gesture, as in Vectorworks. A press on empty space still starts a selection window, Shift and Alt keep their meaning, Ctrl or Cmd while dragging copies, and the grips of a selected element work as before. Off by default; the Revit-like style does it always.</p>
+              <label className="row small" data-pref="lock-plan-views"><input type="checkbox" data-field="prefs-lock-plan-views" checked={p.lockPlanViews} onChange={(e) => setPrefs({ lockPlanViews: e.target.checked })} /> Lock view between plans</label>
+              <p className="muted small">Switching from one plan to another (another floor, or another plan of the same floor) keeps the same point of the building at the centre of the screen and the same zoom. Sections, elevations, drafting views, sheets and 3D keep their own camera. A plan's bar then shows Locked; click it to make that plan keep its own view (a detail plan). Off by default: each plan comes back as it was left.</p>
               <h4 data-pref="orbit-speed">Orbit speed</h4>
               <label className="row small">A drag across the 3D view's height turns it by <select value={p.orbitSpeed} data-field="prefs-orbit-speed" aria-label="Orbit speed" onChange={(e) => setPrefs({ orbitSpeed: Number(e.target.value) })}>
                 {ORBIT_SPEEDS.map((s) => <option key={s} value={s} data-no-i18n>{`${Math.round(s * 360)}°`}</option>)}
               </select></label>
               <label className="row small"><input type="checkbox" data-field="prefs-orbit-close" checked={p.orbitSlowerClose} onChange={(e) => setPrefs({ orbitSlowerClose: e.target.checked })} /> Slower close up</label>
               <p className="muted small">180° by default; Lapin turned 360° before. Slower close up: within 10 m of the point the view turns about, it turns more gently, down to a third of the speed, so a close view does not spin out of sight.</p>
+              <SpaceNavPrefs />
               <div className="pref-checks">
                 {DISPLAY.filter((d) => MOUSE_TOGGLES[d.key]).map((d) => (
                   <label key={d.key} className="row small" data-pref={MOUSE_TOGGLES[d.key]}><input type="checkbox" checked={display[d.key]} onChange={(e) => setDisplay({ [d.key]: e.target.checked })} /> {d.label}</label>
@@ -393,6 +422,13 @@ export function PreferencesDialog() {
               <h4 data-pref="quad">Quad</h4>
               <label data-pref="quad-right-click" className="row small"><input type="checkbox" data-field="prefs-quad-right-click" checked={p.quadOnRightClick} onChange={(e) => setPrefs({ quadOnRightClick: e.target.checked })} /> A right click on a selection opens the Quad</label>
               <p className="muted small">Off by default: the right click opens the context menu as always. The Quad shows the selection's type, name, level and key properties (editable), the commands that edit it, the ones you used lately and what to do with the selection; its own key (Shift+F12 by default, changeable in Keyboard shortcuts) opens it at the cursor either way.</p>
+              <label data-pref="quad-levels" className="row small"><input type="checkbox" data-field="prefs-quad-levels" checked={p.quadHoverLevels} onChange={(e) => setPrefs({ quadHoverLevels: e.target.checked })} /> The Quad opens small and widens as the pointer stays or hovers</label>
+              <label data-pref="quad-learn" className="row small"><input type="checkbox" data-field="prefs-quad-learn" checked={p.quadLearn} onChange={(e) => setPrefs({ quadLearn: e.target.checked })} /> The Quad puts the commands I choose most first</label>
+              <div className="row small">
+                <button type="button" className="btn small" data-field="prefs-quad-editor" onClick={() => useUi.setState({ dialog: 'quadEditor' })}>Quad editor…</button>
+                <button type="button" className="btn small" data-field="prefs-quad-forget" onClick={() => resetQuadUse()}>Forget what the Quad learned</button>
+              </div>
+              <p className="muted small">The counts stay on this computer, per class of element.</p>
               <h4 data-pref="nudge">Nudge</h4>
               <label className="row small">Arrow keys move the selection by <select value={p.nudgeStep} data-field="prefs-nudge" onChange={(e) => setPrefs({ nudgeStep: Number(e.target.value) })}>
                 {NUDGE_STEPS.map((m) => <option key={m} value={m} data-no-i18n={m ? true : undefined}>{m ? `${Math.round(m * 1000)} mm` : 'a step that follows the zoom'}</option>)}
@@ -497,7 +533,7 @@ export function PreferencesDialog() {
             </>}
           </section>
         </div>
-        <footer className="dialog-foot"><span className="muted small">Kept on this computer, for every project, except what is marked Saved in the project.</span><span className="grow" /><button type="button" className="btn primary" onClick={close}>Done</button></footer>
+        <DialogFooter mode="live" onClose={close} extra={<><span className="muted small">Kept on this computer, for every project, except what is marked Saved in the project.</span></>} />
       </div>
     </div>
   );

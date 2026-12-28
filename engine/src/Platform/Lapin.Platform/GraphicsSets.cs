@@ -55,7 +55,8 @@ public static class GraphicsSets
     public static bool Hides(JsonObject? g, Entity e)
     {
         var (cats, classes) = Hidden(g);
-        return classes.Contains(e.Class) || (ReferenceLayers.CategoryOf(e) is { } c && cats.Contains(c));
+        // A category hidden, or the one it is part of (forum topic 546: Topography hides the platforms as it always did).
+        return classes.Contains(e.Class) || (cats.Count > 0 && LineStyles.Chain(ReferenceLayers.CategoryOf(e)).Any(cats.Contains));
     }
 
     /// <summary>
@@ -433,17 +434,33 @@ public static class GraphicsSets
                 {
                     ["id"] = l.Id, ["name"] = l.Name, ["kind"] = l.Str("kind"), ["visible"] = Links.Visible(l), ["halftone"] = Links.IsHalftone(l),
                     // The IFC classes its elements have, for its own classes tab.
-                    ["classes"] = new JsonArray(Links.ElementsOf(q.Model, l.Id).Where(e => Spatial.StoreyOf(q.Model, e.Id) != null).Select(e => e.Class).Distinct().Order().Select(c => (JsonNode)c).ToArray()),
+                    // A link held apart (docs/plan-federation-chunks.md, S2b): its source's.
+                    ["classes"] = new JsonArray((LinkedModels.IsSeparate(l) ? LinkedModels.ClassesOf(l, q.ProjectPath) : (IEnumerable<string>)Links.ElementsOf(q.Model, l.Id).Where(e => Spatial.StoreyOf(q.Model, e.Id) != null).Select(e => e.Class).Distinct().Order()).Select(c => (JsonNode)c).ToArray()),
                 }).ToArray()),
                 ["sets"] = new JsonArray(Sets(Spatial.Project(q.Model)).OfType<JsonObject>().Select(s => (JsonNode)new JsonObject { ["id"] = s["id"]?.DeepClone(), ["name"] = s["name"]?.DeepClone() }).ToArray()),
                 ["categories"] = new JsonArray(LineStyles.Categories.Select(c => (JsonNode)c).ToArray()),
+                // A category part of another (forum topic 546: Platforms of Topography), hidden with it.
+                ["parents"] = new JsonObject(LineStyles.Categories.Where(c => LineStyles.ParentOf(c) != null).Select(c => KeyValuePair.Create(c, (JsonNode?)LineStyles.ParentOf(c)))),
                 // Hidden until the view's graphics show them (rooms, in 3D).
                 ["hiddenByDefault"] = new JsonArray((v.Str("kind") == "3d" ? LineStyles.Categories.Where(HiddenByDefault3d) : []).Select(c => (JsonNode)c).ToArray()),
             };
         });
 
+        // The annotation categories a view's graphics hide (its own, its set's or its style's set's): what the interface's own
+        // overlays ask (decision 4302: the analysis' support symbols). {3D}'s by "3d"; a plan with no view of its own, or a view
+        // that is gone, hides none.
+        r.Query("view.hiddenAnnotations", (q, a) =>
+        {
+            var id = (string?)a["id"];
+            var view = id == null || id == View3d ? As3dView(q.Model) : Views.Find(q.Model, id);
+            if (view == null) return new JsonArray();
+            var vg = VisibilityGraphics.Of(q.Model, view);
+            return new JsonArray(VisibilityGraphics.AnnotationCategories.Where(vg.HidesAnnotation).Select(c => (JsonNode)c).ToArray());
+        });
+
         // What the 3D view hides: the elements its categories and classes leave out.
         // What the 3D hides: {3D}'s, or a saved 3D view's (id).
+        // catalogue description: What the 3D view hides: the elements its categories and classes leave out, the {3D} view's or a saved 3D view's ({id}). Nothing changes.
         r.Query("view.hidden3d", (q, a) =>
         {
             var id = (string?)a["id"];

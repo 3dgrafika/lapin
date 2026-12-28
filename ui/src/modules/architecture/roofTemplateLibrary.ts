@@ -25,6 +25,9 @@ export const ROOF_TEMPLATE_FIELDS = [
   'shedFlip',
   'upperPitch',
   'mansardInset',
+  // A half-hip's hips (decision 4107); a template saved before takes the roof's pitch and a third of the gable.
+  'hipPitch',
+  'hipHeight',
   'covering',
   'coveringMaterial',
   'coveringThickness',
@@ -67,6 +70,9 @@ export const ROOF_TEMPLATE_FIELDS = [
   'plateExtend',
   'plateToVerge',
   'plateTop',
+  // Parts of the framing left out (forum topic 627); a template saved before keeps them all.
+  'omitPlates',
+  'omitHips',
   // A flat roof's falls, with its layers (decision 1153); a template saved before has none.
   'falls',
   'fallsGrade',
@@ -94,7 +100,7 @@ const SINCE_V2 = new Set<string>(['layers', 'layerExtents', 'plateSection', 'rid
 export const ROOF_TEMPLATE_VERSION = 2;
 
 /** A roof edge's rule as a template keeps it (as `edges[i]` on the roof). */
-type TemplateEdge = { kind?: 'eave' | 'gable'; pitch?: number; overhang?: number; gutter?: boolean } | null;
+type TemplateEdge = { kind?: 'eave' | 'gable' | 'halfhip'; pitch?: number; overhang?: number; gutter?: boolean; hipPitch?: number; hipHeight?: number } | null;
 
 /** The edges a template keeps: as many as the corners of the roof it was saved from, each one's rule and arc rise. */
 export interface RoofTemplateOutline { corners: number; edges: TemplateEdge[]; arcs: number[] }
@@ -201,7 +207,9 @@ function barrelSpan(contour?: readonly [number, number][]): number | null {
 function cleanEdge(e: unknown): TemplateEdge {
   if (!isPlainObject(e)) return null;
   const o: NonNullable<TemplateEdge> = {};
-  if (e.kind === 'eave' || e.kind === 'gable') o.kind = e.kind;
+  if (e.kind === 'eave' || e.kind === 'gable' || e.kind === 'halfhip') o.kind = e.kind;
+  if (typeof e.hipPitch === 'number' && Number.isFinite(e.hipPitch)) o.hipPitch = e.hipPitch;
+  if (typeof e.hipHeight === 'number' && Number.isFinite(e.hipHeight)) o.hipHeight = e.hipHeight;
   if (typeof e.pitch === 'number' && Number.isFinite(e.pitch)) o.pitch = e.pitch;
   if (typeof e.overhang === 'number' && Number.isFinite(e.overhang)) o.overhang = e.overhang;
   if (e.gutter === false) o.gutter = false;

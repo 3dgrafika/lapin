@@ -121,7 +121,7 @@ public static class LapinPackage
                 file.Flush(flushToDisk: true);
             }
             if (report.Refuse is { } why && File.Exists(path)) throw new InvalidDataException(why);
-            File.Move(temp, path, overwrite: true);
+            Swap(temp, path);
             return report;
         }
         catch
@@ -132,6 +132,30 @@ public static class LapinPackage
         }
     }
 
+    /// <summary>What a save keeps of the file it writes over, beside it: <c>house.lapin</c>'s previous copy is <c>house.lapin.bak</c>.</summary>
+    public const string BackupSuffix = ".bak";
+
+    /// <summary>The copy of the project's file as it was before the last save over it (<see cref="BackupSuffix"/>).</summary>
+    public static string BackupOf(string path) => path + BackupSuffix;
+
+    /// <summary>
+    /// The written file moved over the old one, the old one kept as <see cref="BackupOf"/> (audit 24.12.2026, E6): a save that writes
+    /// a wrong model never destroys the last good file. One copy, the one before the last save, replaced at each save; on Unix
+    /// a hard link, so nothing is copied. A disk where the copy cannot be kept still saves, without it.
+    /// </summary>
+    static void Swap(string temp, string path)
+    {
+        if (File.Exists(path))
+        {
+            try { File.Replace(temp, path, BackupOf(path), ignoreMetadataErrors: true); return; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                if (!File.Exists(temp)) throw;
+            }
+        }
+        File.Move(temp, path, overwrite: true);
+    }
+
     /// <summary>The package into a stream (a browser hands the bytes to the user to keep).</summary>
     public static PackageWriteReport Write(Stream output, IModelView model, Func<string, string> moduleOf, Func<string, string?> storeyOf,
         string app, string product, IReadOnlyList<PackageModule> modules, JsonObject? document = null, PackageVersions? versions = null) =>
@@ -139,10 +163,10 @@ public static class LapinPackage
 
     /// <summary>
     /// The top-level folders a module writes text into (<see cref="ModuleText"/>): copies of what its entities hold, for
-    /// whoever opens the zip without Lapin (a project's scripts as <c>scripts/&lt;name&gt;.py</c>, decision 489; its graphs as <c>graphs/&lt;name&gt;.json</c>, decision 527). The model's
+    /// whoever opens the zip without Lapin (a project's scripts as <c>scripts/&lt;name&gt;.py</c>, decision 489; its graphs as <c>graphs/&lt;name&gt;.json</c>, decision 527; its notebooks' results as <c>results/&lt;script&gt;#&lt;id&gt;.json</c>, decision 3503). The model's
     /// Arrow tables stay what Lapin reads; another tool's entries in the same folder are kept beside them (<see cref="PackageForeign"/>).
     /// </summary>
-    public static readonly IReadOnlyList<string> TextFolders = ["scripts", "graphs"];
+    public static readonly IReadOnlyList<string> TextFolders = ["scripts", "graphs", "results"];
 
     /// <summary>Whether a module may write a text part at <paramref name="path"/>: one plain file name in one of <see cref="TextFolders"/>.</summary>
     public static bool IsTextPath(string path)
@@ -166,11 +190,13 @@ public static class LapinPackage
         // Each row's place as its rank among the entities (and, apart, among the relationships) in creation order, not the model's
         // running counter: the same project written again after it is opened gives the same bytes (the counter starts again at a load),
         // so a commit's tree (docs/spec-lapin-remote.md) and a version's parts stay the same until the project changes.
-        var entityRank = Ranks(model.Entities.Select(e => e.Id), model.Order);
+        // What a session keeps for itself only (a loose notebook's cell outputs, docs/plan-python-notebook-2.md §1.3) is not written.
+        var kept = model.Entities.Where(e => !SessionOnly(e)).ToList();
+        var entityRank = Ranks(kept.Select(e => e.Id), model.Order);
         var relationRank = Ranks(model.Relations.Select(r => r.Id), model.Order);
         // The fonts the project keeps (decision 1860): their files as parts of their own, their rows without the bytes.
         var fonts = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        var chunks = model.Entities.Select(e => PackageFonts.Strip(e, fonts))
+        var chunks = kept.Select(e => PackageFonts.Strip(e, fonts))
             .GroupBy(e => (Module: moduleOf(e.Class), e.Class, Storey: storeyOf(e.Id) ?? "_"))
             .OrderBy(g => g.Key.Module, StringComparer.Ordinal).ThenBy(g => g.Key.Class, StringComparer.Ordinal).ThenBy(g => g.Key.Storey, StringComparer.Ordinal);
         foreach (var chunk in chunks)
@@ -192,6 +218,11 @@ public static class LapinPackage
         var manifest = new PackageManifest(Format, Version, app, product, modules, parts.Select(p => p.Part).ToList(), classes);
         return new PackageBuild(manifest, parts);
     }
+
+    /// <summary>The attribute that keeps an entity out of the package: the session's own (Lapin.Platform's <c>ScriptOutputs.SessionOnlyKey</c>).</summary>
+    public const string SessionOnlyKey = "sessionOnly";
+
+    static bool SessionOnly(Entity e) => e.Attrs[SessionOnlyKey] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<bool>(out var b) && b;
 
     static Dictionary<string, int> Ranks(IEnumerable<string> ids, Func<string, int> order)
     {

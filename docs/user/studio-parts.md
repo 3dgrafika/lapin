@@ -71,7 +71,7 @@ A spline's points take constraints and dimensions; the curve between them does n
 A square column that turns by 90 degrees over its height and gets slightly slimmer towards the top.
 
 1. Draw the square in a sketch and press **Extrude**.
-2. Type the depth, open **More** and fill **Taper (°)** and **Twist (°)**. Taper leans the sides in by that angle (a negative angle leans them out). Twist turns the section by that angle by the far end, about its middle. Both take a value or a formula such as `=A`.
+2. Type the depth, open **More** and fill **Taper (°)** and **Twist (°)**. Taper leans the sides in by that angle (a negative angle leans them out). Twist turns the section by that angle by the far end, about its middle. Both take a value or a formula such as `=A`. **Size at the end** grows or shrinks the section by the far end (`0.5`: half as big). **Turns about u** and **Turns about v** give the point it turns and grows about, on the sketch: `0` and `0` turns a wedge drawn off the origin round it, a helicoid ramp winding round a newel. Leave both empty to turn about the middle of the outline. A twist is made as finely as every curve in Lapin, by how far its corners go round; **Twist steps** sets the number of steps yourself (fewer for a lighter model).
 
    ![Extrude with Taper and Twist under More](shots/parts-shapes-twist-form.webp)
 
@@ -90,6 +90,14 @@ A circle that climbs, with a round rail along it.
    ![Sweep with Rise and Turns under More](shots/parts-shapes-spiral-form.webp)
 
    ![The part placed in the model: a spiral rail](shots/parts-shapes-spiral.webp)
+
+### Lofts: ruled surfaces, corner to corner
+
+A straight **Loft** runs each point of a profile straight to its own on the next. A side whose corners do not lie on one plane is a warped, ruled face (a hyperbolic paraboloid between two lines leaning across each other), and Lapin lays it in pieces as fine as every curve is made, so it follows the surface; flat sides stay as they are.
+
+- **Profiles matched**, under the loft's sketches, says how the profiles are lined up. **Corner to corner** joins corner 1 of each profile to corner 1 of the next, and so on, as they are drawn: every profile needs as many corners, drawn the same way round. Two equal polygons, the top one turned, make a ruled hyperboloid this way, and thin bands leaning across each other (a hyperbolic paraboloid, a roof of many bands) come out as drawn. **By length** makes the profiles' points meet at the same share of each outline's length, counted from where a line east of its middle crosses it, for profiles of different corners. **Auto**, the default, is corner to corner when every profile has as many corners drawn the same way round, and by length otherwise (and for a smooth loft through three profiles or more, so it stays its exact surface). A project saved by an older Lapin keeps its lofts as they were: they open set to **By length**.
+- A profile written in the part's definition (`profiles: [{points, plane, offset}]`) stands at the body's own offset plus its `offset`: its offset is from the body's, not from the part's origin. So is a profile sketch's.
+- The profiles go one after another along the loft. A loft whose profiles cross each other or fold back over one another is refused, and Lapin says at which profile, rather than building it open.
 
 ### A free-form body
 
@@ -110,6 +118,10 @@ A cushion that stays as wide and deep as the part says, raised in the middle.
 
 The **Make a part** button on a SubD solid's card (Studio page) does the same from a body you already shaped in the model.
 
+### Round bodies: Sphere and Torus
+
+A bulb, a bauble, a wreath: **Sphere** and **Torus** in the editor's tools add a round body with no sketch. A sphere has its **Radius**; a torus its **Ring radius** (to the middle of its tube), its **Tube radius** and its **Axis** (upright: lying flat, or along x or y: standing). **Centre x**, **y** and **z** place it from the part's origin. Each number takes a length or a formula of the parameters (`=R`), and the body joins, cuts or intersects the others as any body does. Both are as fine as every other curve of the model, and closed.
+
 ## The Parts editor
 
 Select a Studio solid or a placed part in 3D and do one of these: press **Tab**, **double-click** it, or use **Parts editor** in **Studio → Parts** or in its Properties. **New part** and **Open in Parts editor** in the Library open it too, with no object chosen.
@@ -129,18 +141,25 @@ The rest of the model fades and cannot be selected, but you can snap to it; **Sh
 | Tool | What it does |
 |---|---|
 | **Sketch** | A sketch on a plane of the part's origin, with an optional offset (a length or `=formula`). |
-| **Extrude**, **Revolve**, **Sweep**, **Loft** | A body from a sketch: along a depth (or both ways), around an axis by an angle, along a path sketch, or through several sketches. Each has **Operation**: **New**, **Join** (unite it with the body before it, or the one you choose) or **Cut** (take it away from them). **Holes from inner outlines** turns every closed outline inside the body's own into a hole, also one drawn later. A body may have its own **Material**. |
+| **Extrude**, **Revolve**, **Sweep**, **Loft** | A body from a sketch: along a depth (or both ways), around an axis by an angle, along a path sketch, or through several sketches. Each has **Operation**: **New**, **Join** (unite it with the body before it, or the one you choose), **Cut** (take it away from them) or **Intersect** (keep only what it shares with it). **Holes from inner outlines** turns every closed outline inside the body's own into a hole, also one drawn later. A body may have its own **Material**. |
 | **Fillet**, **Chamfer**, **Push/Pull**, **Shell**, **Mirror**, **Array** | Studio's 3D tools. In the Parts editor what they make is a **step of the part**, so every object of the part has it and it follows the parameters. |
+| **Sphere**, **Torus** | A round body with no sketch: its radius (a torus' ring and tube radii and axis) and its centre, each a length or `=formula`. See [Round bodies](#round-bodies-sphere-and-torus). |
 | **Panel from face**, **Vertical panel**, **Horizontal panel**, **Frontal panel** | Panels made from the faces of the driving body: see [Panels from a driving body](#panels-from-a-driving-body). |
 
-Depth, angle and offsets accept a value in the project's unit or a formula of the parameters.
+Depth, angle and offsets accept a value in the project's unit or a formula of the parameters, with or without the leading `=` (`=W / 2` and `W / 2` are the same); so do the corners of a part written by hand or by a script.
+
+**The same commands as in the model.** EXTRUDE, REVOLVE, SWEEP and LOFT, typed or from the Studio tab, ask in the Parts editor what they ask in the model, and make a body of the part. Open a sketch of the part, draw the closed profile, and run the command: pick the profile, then type the depth (or pick the axis, the path, the other sketches). The sketch is finished for you and the body added, in one undo step. With no sketch open, the command asks for one of the part's sketches by its name (**S1**, **S2**…). Type **NEW**, **J** (**Join**), **CUT** or **INT** (**Intersect**) at any prompt to choose the operation; it starts as New. A revolution may turn about the sketch's own **U** or **V** axis, a sweep run along another sketch of the part, and a loft go through the part's other sketches in order. The Booleans do the same to the part's bodies: click a body in the 3D view, then **SUBTRACT**, **UNION** or **INTERSECT** (or **BooleanDifference**, **BooleanUnion**, **BooleanIntersection**) makes it cut, join or intersect the body before it, as a solid does in the model. A body is the same size whichever way it was made.
+
+**One body from several.** A body that a later body intersects (a column's section turned one way and the other, the two kept only where they overlap) cannot simply be joined to the one before it: the intersection would then cut that one too. **UNION** on such a body adds a **Union** step of the part instead, after all the bodies are made, and the bodies come out as one closed body; more bodies united with the same one go into the same step. A union step names the bodies it unites, or all the part's bodies when it names none; the first one named keeps its material.
+
+![The Parts editor: a profile drawn on the part's sketch, EXTRUDE on the command line with its New/Join/Cut/Intersect keywords](shots/parts-editor-commands.webp)
 
 ### The browser
 
 ![The browser: origin, bodies with their sketches, steps](shots/studio-part-tree.webp)
 
 - **Origin**: the part's three planes, top (xy), front (xz) and right (yz). Point at one to see it in 3D, or click it to keep it shown.
-- **Bodies**, in order, each with its sketch under it. The buttons of a body change it (operation, depth, material, name), move it earlier or later or remove it. A body made only when a condition holds shows it (*made when HasShelf*) and is greyed while it is off. Click a sketch to draw in it again; beside it are its offset, rename and remove.
+- **Bodies**, in order, each with its sketch under it. The buttons of a body change it (operation, depth, material, name), move it earlier or later or remove it. A body made only when a condition holds shows it (*made when HasShelf*) and is greyed while it is off. Click a sketch to draw in it again; beside it are its offset, rename and remove. Click a body's name, or the body itself in the 3D view, to select it alone: it lights up in the view and its row is marked; click it again to go back to the whole part. (In a plan or a section the part is one drawing: bodies are picked in 3D or in the browser.)
 - **Steps**: what the 3D tools did. Switch one off or on, move or remove it; its numbers are edited in its row.
 - **Elements**: what the part holds (below).
 
@@ -154,7 +173,7 @@ Each row has a **Name** (the label and, beside it, the key used in formulas), a 
 - **Formula** makes the parameter **derived**: type a formula of the other parameters (`W / 2`) and the value is worked out on every ask, never stored. Empty the formula to take it away.
 - `Slot = 400` typed in a sketch's dimension makes the parameter and binds the dimension to it, as in the steps above.
 - The **⋯** menu of a row opens the rest: **Instance** (each object may have its own value) or type (the part's value for all), **Published** (shown in the object's Properties in the model), **Measure as** (below), the key, label, description, group, minimum and maximum, kind and unit, **Move up**, **Move down** and **Delete**. The engine refuses a **Delete** while a formula or a dimension still uses the parameter, and says where.
-- **+ Parameter** adds one of the kind beside it: length, number, angle, yes/no, text or whole number. The **IFC class** above the rows is what the part is in IFC; changing it reaches the objects already placed.
+- **+ Parameter** adds one of the kind beside it: length, number, angle, yes/no, text or whole number. The **IFC class** above the rows is what the part is in IFC; changing it reaches the objects already placed. A part placed with a class (a window, say) is that class everywhere: in schedules and filters, the standard property sets it offers (Pset_WindowCommon), the assistant's and the MCP connection's lists, and the IFC export. A placed part is drawn as copies of one body, so the cut order leaves it whole: a wall, a column, a floor or a part classed as a roof that stands in it does not cut it, and every copy stays the same body (only a cutter or an opening of its own takes something from it). To have the elements ranked over it cut it, tick **Cut by elements ranked over it** in a copy's properties, **Copies cut by elements ranked over them** on its part type, or **Cut placed parts** in **Manage → Project settings… → Cut order** for every part; a copy's own setting comes first, then its type's, then the project's. A project made before keeps its parts cut, as it drew them, with **Cut placed parts** on. A copy so cut is a body of its own, says in its properties which elements cut it, and stays closed: a cut that would leave it open is not made, and it says so. A placed part standing in a wall's opening is not cut by the wall even then: an opening is empty, so only the wall around it cuts what it reaches. One that the cut order cuts away whole says so in its properties.
 
 **The values of one object** are not edited here: select the object in the model and set them in Properties (next section). When the object being edited has a value of its own, its row says *here* and the value, with an × to let it follow the part again.
 
@@ -227,7 +246,7 @@ To send the boards to a CNC program, export them as STEP by property: see [STEP 
 
 ## Panels from a driving body
 
-Furniture is quicker to build around a volume than board by board. A **driving body** is that volume: a reference the part is built round, never a body of the part itself. It has no material, volume, quantities, IFC or place in the part list; it is drawn as a blue outline, with a **triangle on its front face pointing up** so you always see which side is the front (the part's −Y) and which way is up. A new part's box is its driving body; to make any body one, or to make the box a solid again, change its **Operation** to **Driving body (reference)** or back to **New**.
+Furniture is quicker to build around a volume than board by board. A **driving body** is that volume: a reference the part is built round, never a body of the part itself. It has no material, volume, quantities, IFC or place in the part list; it is drawn as a blue outline (blue also while its part is selected), with a **triangle on its front face pointing up** so you always see which side is the front (the part's −Y) and which way is up. A new part's box is its driving body; to make any body one, or to make the box a solid again, change its **Operation** to **Driving body (reference)** or back to **New**.
 
 ![A new carcass part in the Parts editor: its driving box in blue, the triangle on its front](shots/studio-panels-driving.webp)
 
@@ -254,10 +273,10 @@ Change a panel with the pencil on its row in the browser:
 - **Mitre with**: the panels it meets in a mitre: both are cut on the plane halfway between them, at any angle and with different thicknesses. Ticking it sets the mitre on both panels at once (one undo step) and drops their butt joint.
 - **Edges set in**: left, right, front, back, bottom, top, each a length or `=formula` (a shelf `20 mm` back from the front).
 - **Active**: off, the panel is left out of the part, its lists and IFC; **Made when** takes a formula of the parameters (`HasShelf`), so one part can be a cabinet or a drawer box.
-- **Grain along**: the edge of the panel its grain runs along (its left, right, front, back, bottom or top edge). It stays on that edge when the part's sizes change, the wood texture follows it, and the part list measures the panel's length along it. Empty: the grain as set on any board (Rotate grain, the **Board** section).
+- **Grain along**: the edge of the panel its grain runs along (its left, right, front, back, bottom or top edge). It stays on that edge when the part's sizes change, the wood texture follows it, and the part list measures the panel's length along it. In the part list's **Grain** column the panel reads *Along its bottom edge* (or whichever edge you chose). Empty: the grain as set on any board (Rotate grain, the **Board** section).
 - **Material** and the name. The part type is set as on any board.
 
-**Panel grain** (with the panel tools) picks the grain's edge in 3D: move over a panel of a placed part, an arrow runs along the edge nearest the cursor; click to make the grain run along it. Each click is one undo step; **Esc** leaves the tool.
+**Panel grain** (with the panel tools) picks the grain's edge in 3D: move over a panel of a placed part, a thick amber arrow on a dark rim runs along the edge nearest the cursor, drawn over everything so it shows on any panel colour; click to make the grain run along it. Each click is one undo step; **Esc** leaves the tool.
 
 ![A panel's form: its thickness, shift, the panels it stops at and its edges set in](shots/studio-panels-form.webp)
 
@@ -313,6 +332,66 @@ A part can hold **native elements**: walls, slabs, furniture, MEP equipment and 
 **In IFC.** The elements are written as their own classes (an IfcWall stays an IfcWall). Each is a part of the placed part through an aggregation relation (`IfcRelAggregates`), and a part of elements only is written as an `IfcElementAssembly`. Quantities are counted once, on the elements, not again on the part.
 
 **Limits.** Joins to walls outside the part are not kept when the part is rebuilt. An element that came from a file, a Studio solid, an opening of a wall (choose its wall, which brings it) or a placed part cannot be added.
+
+## Save as part and Explode part
+
+You do not have to start in the Parts editor. Model in place, with solids, sketches and elements, then **save what you made as a part**: a bracket drawn as a plate, an upright and a hole becomes one placed part that you can place again, change by its parameters and schedule.
+
+1. Select what makes the part: Studio solids (with the live booleans that cut them), closed drafts, and native elements.
+2. Press **Studio → Parts → Save as part**, choose **Save as part…** in the right-click menu, or type **SAVEPART** (Rhino's **Block**).
+3. Lapin asks for the part's **origin**: click a point, or press <kbd>Enter</kbd> for the lowest corner of the selection, at its storey's level. The part's axes are the model's.
+4. The **Save as part** dialog asks the **name** and the **IFC class** (the first solid's), and lists everything selected with what it becomes. **Keep the originals** leaves them where they are and places the part over them. Press **Save as part**.
+
+![The Save as part dialog: the name Bracket, its class, and a plate, an upright, a cut and a hole listed with what each becomes](shots/save-as-part-dialog.webp)
+
+One placed part stands where the selection was, and it is selected. The whole step is **one undo step**.
+
+![The bracket as a placed part: one object in the model, selected](shots/save-as-part-3d.webp)
+
+**What becomes what.**
+
+- A **Studio solid** becomes a **body** of the part. An extrusion or a revolution keeps its recipe: its sketch is copied into the part with its constraints, with its depth or angle and its steps (fillets, shells); a box and a cylinder become the extruded sketch they are. Lapin keeps a recipe only when the part comes out with the solid's volume, within 1 mm³. A **live boolean** becomes the part's **Join**, **Cut** or **Intersect** of the body it acted on.
+- A **closed draft** with the role **Hole** becomes a body that cuts. Any other closed draft becomes a body pushed 0.5 m.
+- A **native element** (a wall, a slab, furniture) becomes a **member** of the part, as with Add to part; a door or window comes with its wall. Dimensions and texts are left out.
+- Any other solid (a mesh, a SubD, a sweep, a loft, a sphere, a solid sketched on a sloping plane) is kept as a **fixed body** of its triangles: it keeps its shape, but no parameter drives it. Lapin names these when it is done.
+
+**GlobalIds.** The placed part takes **the first solid's GlobalId** (the solid the others cut or join), so it stays the same object for schedules and IFC. Members keep theirs. The other solids are gone, as shapes merged by Add are. With **Keep the originals** the part gets a new one.
+
+**Refused, naming the element.** A placed part (open it in the Parts editor instead), an element on another storey than the rest, a boolean with something not selected, an open draft, a door without its wall: Lapin says which and changes nothing.
+
+**Part from sketch** and **Add to part** stay, for habit and scripts: on the ribbon they sit under the arrow of **Save as part**, and **Part from sketch** is still on the Draft tab.
+
+### Explode part
+
+**Studio → Parts → Explode part** (or **EXPLODEPART**, Rhino's **ExplodeBlock**, or <kbd>EXPLODE</kbd> with only placed parts selected) gives the part back as plain things: its bodies become **Studio solids** with their sketches on reference planes where the part had them, and its members become ordinary elements. The part itself stays in the project (**Studio → Parts…**), ready to place again. It is **one undo step**.
+
+![The part exploded: the plate, the upright, the cut and the hole are solids again, each selected](shots/save-as-part-exploded.webp)
+
+## Sculptural modelling & CNC output
+
+The **Parts editor** includes a **Sculptural & CNC** tool group for ornamental and CNC-ready parts:
+
+- **Braid**: generates multi-strand twisted ropes, flat braids, or tubular basket weaves along any 3D curve or sketch, with formula-driven pitch, amplitude, profile and hand (S/Z). **Tube sides** sets how many sides a round strand has: left empty, Lapin's one rule for curves decides (24 for a thin cord), as before; a smaller count (8, say) makes a long rope round a whole building three times lighter, a larger one makes a short cord rounder. Every braid comes out as one closed solid, however long its path, and keeps its waves smooth with 16 rings a pitch; only a very long one (beyond some 500 pitches with the rule's sides) is held to a limit, which fewer tube sides raise.
+- **Carve**: sweeps a V-bit, ball-nose, flat endmill or gouge profile with variable depth (smooth ramp-in / ramp-out) to carve flutes and ornaments, plus optional 2.5D CNC dogbone/T-bone corner reliefs on extruded sketches.
+- **Relief**: turns any PNG heightmap (8-bit or 16-bit) into a watertight planar or cylindrical bas-relief with border fade and smoothing. When a depth-map extension is installed (`@lapin/sdk` `addDepthProvider`), a **Generate depth map** button turns a photograph into a heightmap locally.
+- **Deform** (`Bend`, `Twist`, `Taper`) and **Flow** (`Flow along curve`): deform or wrap any sculptural body along a curve while preserving watertightness.
+- **Trace**: traces closed contours from a reference PNG directly into an editable part sketch.
+- **CNC**: checks 3-axis vertical (`-Z`) undercuts, tight internal corners, thin walls and stock waste; exports binary **STL**, **3MF** (millimetres, Z-up, G54 origin) and **16-bit PNG heightmaps**; splits oversized parts into bed-sized **tiles with alignment pin holes**; or **slices** a solid into 2.5D sheet layers as a nested **DXF**.
+
+## Light strings
+
+A string of bulbs along an eave, scallops along a fence, a garland round a tree: select a placed part (a bulb made with **Sphere**), then **Studio → Modify → Arrays ▾ → Light string**.
+
+![A garland spiralling up a tree and a string scalloped along a fence, with its cable](shots/light-strings-3d.webp)
+
+![The Light string dialog](shots/light-strings-dialog.webp)
+
+- **Line**: **Points clicked in a plan** (at the **Height of the points** above the part's level; Enter ends them), **Along a line clicked in a plan** (a line, polyline, arc, wall or 3D path: a 3D path's heights are kept, so a string climbs a gable), or **A spiral round an upright axis** (its centre, **Bottom height**, **Spiral height**, **Turns**, and a **Radius at the bottom** and **at the top**: a cone for a tree).
+- **Copies given by** their **Spacing** (measured along the string) or their **Count** (shared out from end to end).
+- **Sag between the points**: how far the string hangs at the middle of each span, as a real cable does (**A catenary**) or as **A parabola**. **Hooks every** hangs it from more points along each straight run: a fence's scallops between its posts.
+- **Cable radius**: a thin closed cable along the string, made again with it (0: none).
+
+The string is one undo step and stays one arrangement: the selected bulb is its first copy, and every copy is the same part, drawn as instances of its one body however many there are. Change it in **Properties → Array**, or move the path it follows: the copies go to their new places and keep their identities (and their GlobalIds in IFC). Several parts alternating along one string (red, gold, green, blue) are made by a script with `typeIds`.
 
 ## Where to go next
 

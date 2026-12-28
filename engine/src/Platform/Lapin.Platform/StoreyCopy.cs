@@ -62,7 +62,7 @@ public static class StoreyCopy
             var driven = Driven.Before(ctx, new DrivenEdit("element.copyToStoreys", Args.Ids(a), a) { Storeys = [.. targets.Select(x => x.Id)] });
             var (ids, groups) = Groups.Expand(m, Driven.Rest(Args.Ids(a), driven));
             ids = Driven.Rest(ids, driven);
-            var picked = ids.Distinct().Select(id => m.Get(id) ?? throw new CommandException($"There is no {id}.")).ToList();
+            var picked = ids.Distinct().Select(id => m.Get(id) ?? throw Refusal.Gone(id)).ToList();
             var chosen = picked.Select(e => e.Id).ToHashSet();
             var top = new List<Entity>();
             var notes = new List<Entity>();
@@ -73,11 +73,12 @@ public static class StoreyCopy
                 // A door or window goes with its wall, an opening with what it voids, a part with its assembly.
                 if ((StoreyMove.Host(m, e) ?? (e.Class == IfcClass.OpeningElement ? m.RelatingOf(e.Id, IfcClass.RelVoidsElement) : null)) is { } host)
                 {
-                    if (!chosen.Contains(host.Id)) throw new CommandException($"„{e.Name}” is copied with „{host.Name}”: select that.");
+                    if (!chosen.Contains(host.Id)) throw Refusal.HostedBy(e, host);
                     continue;
                 }
                 if (AssemblyOf(m, e) is { } whole && chosen.Contains(whole.Id)) continue;
-                if (StoredBodies.Has(e)) throw new CommandException($"„{e.Name}” is a reference from an IFC file: it stays where the file put it.");
+                // An IFC file's reference stays where the file put it; a mesh's body (an OBJ's, a GLB's) is copied as any element (decision 4284).
+                if (StoredBodies.FromBimFile(e)) throw new CommandException($"„{e.Name}” is a reference from an IFC file: it stays where the file put it.");
                 if (Spatial.StoreyOf(m, e.Id) is null) throw new CommandException($"„{e.Name}” is on no storey.");
                 top.Add(e);
             }
@@ -297,7 +298,7 @@ public static class StoreyCopy
     }
 
     /// <summary>Whether an annotation follows the elements copied: it names one of them, and every placed element it names is copied.</summary>
-    static bool Follows(IModelView m, Entity n, IReadOnlySet<string> copied)
+    internal static bool Follows(IModelView m, Entity n, IReadOnlySet<string> copied)
     {
         if (n.Str("viewId") == null) return false;
         var named = new List<string>();

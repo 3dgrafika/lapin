@@ -35,7 +35,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             new("code", "Code", "text"),
             new("actionType", "Action", "choice", Choices: LoadCases.ActionTypes),
             new("actionSource", "Source", "choice", Choices: LoadCases.ActionSources),
-            new("category", "Category", "choice", Choices: [.. Categories.All.Select(c => c.Key), Categories.Snow, Categories.Wind]),
+            new("category", "Category", "choice", Choices: [.. Categories.All.Select(c => c.Key), Categories.Snow, Categories.Wind, .. Categories.PermanentKinds]),
             new("selfWeight", "Self weight", "bool"),
             new("windDirection", "Wind towards", "choice", Choices: Climate.Directions),
             new("roofCpe", "Roof coefficients", "choice", Choices: Climate.RoofSets),
@@ -45,6 +45,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             new("kind", "Kind", "choice", Choices: UserCombinations.Kinds),
         ], "#c2410c", Kind: "resource"));
         UserLoads.Register(r);
+        NodeSupports.Register(r);
         r.Service<INewProject>(new CombinationSettings.NewProject());
         // The loads of a rule pack (docs/plan-national-packs.md N1): the factor sets and the imposed loads as data.
         r.Service<IRuleSection>(LoadRuleSection.Instance);
@@ -303,10 +304,12 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
         // mesh with the quantity smoothed at its nodes (S2, §10.6), world coordinates.
         r.Query("contours", (q, a) => AnalysisRun.Contours(q, a));
         r.Query("options", (q, _) => AnalysisSettings.Of(q.Model).ToJson());
-        // {shells?: both | slabs | walls | none, meshSize?: metres, secondOrder?: bool, imperfections?: bool}: how the analysis takes
-        // slabs and walls, whether its static combinations are solved to second order (P-Δ, §14.3) and whether the ultimate ones take
-        // the global sway imperfections ±X, ±Y (EN 1993-1-1 5.3.2, §14.14; second order switched on brings them unless the project
-        // said otherwise); null back to the default. One undo step.
+        // {shells?: both | slabs | walls | none, meshSize?: metres, secondOrder?: bool, imperfections?: bool, planeMode?: bool,
+        // neglectShear?: bool}: how the analysis takes slabs and walls, whether its static combinations are solved to second order
+        // (P-Δ, §14.3) and whether the ultimate ones take the global sway imperfections ±X, ±Y (EN 1993-1-1 5.3.2, §14.14; second
+        // order switched on brings them unless the project said otherwise); planeMode holds the out-of-plane freedoms at every node
+        // (plane, 2D: a lone beam on a pin and a roller solves); neglectShear takes the shear areas as nought (Euler–Bernoulli); null
+        // back to the default. One undo step.
         r.Command("setOptions", "Analysis options", (ctx, a) => { AnalysisSettings.Write(ctx, a); return null; });
 
         // ── Second order, springs, one way (S5, §14) ──
@@ -325,7 +328,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             var only = a["only"] is null ? null : (string?)a["only"] is { } o && OneWay.Choices.Contains(o) ? o : throw new CommandException("Only is tension, compression or null.");
             foreach (var id in ids)
             {
-                var e = ctx.Model.Get(id) ?? throw new CommandException($"There is no {id}.");
+                var e = ctx.Model.Get(id) ?? throw Refusal.Gone(id);
                 if (UserLoads.Classes.Contains(e.Class) || e.Class == LoadCases.Class || e.Class == UserCombinations.Class) throw new CommandException("Only a bar works one way.");
                 var attrs = e.CloneAttrs();
                 if (only != null) attrs[OneWay.Key] = only; else attrs.Remove(OneWay.Key);
@@ -348,7 +351,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             if (ids.Count == 0) throw new CommandException(a.ContainsKey("purlins") ? "No framed roof names its purlins." : "Select the bars.");
             foreach (var id in ids)
             {
-                var e = ctx.Model.Get(id) ?? throw new CommandException($"There is no {id}.");
+                var e = ctx.Model.Get(id) ?? throw Refusal.Gone(id);
                 if (UserLoads.Classes.Contains(e.Class) || e.Class == LoadCases.Class || e.Class == UserCombinations.Class) throw new CommandException("Only a bar is braced by sheeting.");
                 if (SheetingSettings.Of(e) == on) continue;
                 var attrs = e.CloneAttrs();
@@ -391,8 +394,12 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
         // {id?}: the reinforcement the concrete bars and surfaces need, with what their types provide.
         r.Query("reinforcement", (q, a) => Design.DesignRun.Of(q).ReinforcementJson((string?)a["id"]));
         r.Query("designOptions", (q, _) => Design.DesignSettings.ToJson(q.Model));
+        // {fck | material, thickness, nodes, struts, ties}: a plane strut-and-tie model the caller gives, checked (6.5).
+        // catalogue description: A plane strut-and-tie model you give, checked to EN 1992-1-1 6.5: each member's force by equilibrium, and every strut, tie, node, anchorage and bearing.
+        r.Query("strutAndTie", (q, a) => Design.StrutAndTie.Check(q.Model, a));
         // {ids?, ky?, kz?, lcrY?, lcrZ?, llt?, serviceClass?, system?} on elements, {serviceClass?, cover?, bar?, stirrup?, fyk?, fvk0?, gammaM?}
-        // or {steelInteraction?: A | B, snowDuration?: short | medium} on the project; null back to the default. One undo step.
+        // or {steelInteraction?: A | B, snowDuration?: short | medium, coverFrom?: setting | design, coverControl?, concreteQuality?, workingLife?, aggregate?, coverDurability?}
+        // on the project; null back to the default. One undo step.
         r.Command("setDesign", "Design values", (ctx, a) => { Design.DesignSettings.Write(ctx, a); return null; });
 
         // {ids, axial: true | false | null}: whether the bars work axially only (a rod, a tie: pinned at their ends, their weight
@@ -405,7 +412,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             bool? axial = a["axial"] is null ? null : a["axial"] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : throw new CommandException("Axial is true, false or null.");
             foreach (var id in ids)
             {
-                var e = ctx.Model.Get(id) ?? throw new CommandException($"There is no {id}.");
+                var e = ctx.Model.Get(id) ?? throw Refusal.Gone(id);
                 if (UserLoads.Classes.Contains(e.Class) || e.Class == LoadCases.Class) throw new CommandException("Only a bar works axially.");
                 var attrs = e.CloneAttrs();
                 if (axial is { } x) attrs[FrameReleases.AxialKey] = x; else attrs.Remove(FrameReleases.AxialKey);
@@ -426,7 +433,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             var (ri, rj) = (End(a["i"], "i"), End(a["j"], "j"));
             foreach (var id in ids)
             {
-                var e = ctx.Model.Get(id) ?? throw new CommandException($"There is no {id}.");
+                var e = ctx.Model.Get(id) ?? throw Refusal.Gone(id);
                 if (UserLoads.Classes.Contains(e.Class) || e.Class == LoadCases.Class) throw new CommandException("Releases are a bar's.");
                 var attrs = e.CloneAttrs();
                 var own = attrs[FrameReleases.Key] as JsonObject is { } had ? (JsonObject)had.DeepClone() : new JsonObject();
@@ -492,6 +499,7 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
             {
                 ["id"] = c.Id, ["code"] = c.Code, ["name"] = c.Name, ["actionType"] = c.ActionType, ["actionSource"] = c.ActionSource, ["category"] = c.Category,
                 ["selfWeight"] = c.SelfWeight, ["derives"] = new JsonArray(c.Derives.Select(d => (JsonNode)d).ToArray()),
+                ["zoneGroup"] = new JsonArray(c.ZoneGroup.Select(z => (JsonNode)z).ToArray()), ["zonePatterns"] = c.ZonePatterns,
                 ["psi"] = c.Variable ? c.Psi.ToJson() : null, ["windDirection"] = c.WindDirection, ["roofCpe"] = c.RoofCpe,
                 ["userLoads"] = rep.UserLoads.Count(l => l.CaseId == c.Id), ["total"] = R(rep.Total(c)), ["empty"] = rep.Empty(c),
             });
@@ -541,7 +549,11 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
         foreach (var l in rep.UserLoads.Where(l => l.CaseId != null && known.Contains(l.CaseId)))
         {
             var z = UserLoads.Level(m, l.Entity) + l.Z;
-            o.Add(new StructuralActionData(l.Entity.Id, l.Entity.Name, l.CaseId!, l.ActionKind, l.Points.Select(p => p.At(z)).ToList(), l.Dir, l.Value, null, false));
+            o.Add(new StructuralActionData(l.Entity.Id, l.Entity.Name, l.CaseId!, l.ActionKind, l.Points.Select(p => p.At(z)).ToList(), l.Dir, l.Value, null, false)
+            {
+                Moving = l.Moving,
+                Positions = l.Moving ? l.Positions.Select(p => p.At(z)).ToList() : [],
+            });
         }
         foreach (var d in rep.Derived.Where(d => d.CaseId != null && d.Shape != "none"))
         {
@@ -564,9 +576,38 @@ public sealed class AnalysisModule : ILapinModule, IElementUpdate, IDeletion, IV
         var rep = LoadsReport.Compute(query, options);
         var (combinations, _) = Combinations.Of(rep, query.Model);
         // The active ones; a seismic one is not written (AEd is no load case).
-        return new StructuralLoadsData(
-            rep.Cases.Select(c => new StructuralLoadCaseData(c.Id, c.Code, c.Name, c.ActionType, c.ActionSource, c.SelfWeight)).ToList(),
-            Actions(query.Model, rep), Combinations.Static(combinations).Select(Combinations.ToData).ToList());
+        // A zoned case (variable: its arrangements; permanent: its per-span factors, EN 1990 part 2) is written as the case (its
+        // whole-case loads) and one load case per zone (caseId:zone, its code naming the zone) holding that zone's loads, so each
+        // combination names the zones it loads. A moving load's positions are the variable cases' only.
+        var cases = new List<StructuralLoadCaseData>();
+        var zoneOf = new Dictionary<string, string>();
+        foreach (var c in rep.Cases)
+        {
+            cases.Add(new StructuralLoadCaseData(c.Id, c.Code, c.Name, c.ActionType, c.ActionSource, c.SelfWeight));
+            foreach (var z in rep.Zones(c))
+                cases.Add(new StructuralLoadCaseData(SubCases.Of(c.Id, z), SubCases.Of(c.Code, z), $"{c.Name} ({z})", c.ActionType, c.ActionSource, false));
+            if (!c.Variable) continue;
+            for (var i = 0; i < rep.MovingPositions(c).Count; i++)
+                cases.Add(new StructuralLoadCaseData(SubCases.OfPosition(c.Id, i), SubCases.Of(c.Code, SubCases.Position(i)), $"{c.Name} ({SubCases.Position(i)})", c.ActionType, c.ActionSource, false));
+        }
+        var zoned = rep.Cases.Where(c => rep.Zones(c).Count > 0).Select(c => c.Id).ToHashSet();
+        foreach (var l in rep.UserLoads.Where(l => l.Zone != null && l.CaseId != null && zoned.Contains(l.CaseId)))
+            zoneOf[l.Entity.Id] = SubCases.Of(l.CaseId!, l.Zone!);
+        var actions = new List<StructuralActionData>();
+        foreach (var a in Actions(query.Model, rep))
+        {
+            if (!a.Derived && zoneOf.TryGetValue(a.Id, out var sub)) { actions.Add(a with { CaseId = sub }); continue; }
+            // A moving point load (in a variable case): one action per listed position, each in its position's load case (the
+            // case itself keeps its other loads; a position's combination takes both), its id naming the position.
+            if (a.Moving && a.Positions.Count > 0 && rep.Cases.FirstOrDefault(c => c.Id == a.CaseId) is { Variable: true })
+            {
+                for (var i = 0; i < a.Positions.Count; i++)
+                    actions.Add(a with { Id = SubCases.Of(a.Id, SubCases.Position(i)), CaseId = SubCases.OfPosition(a.CaseId, i), Points = [a.Positions[i]] });
+                continue;
+            }
+            actions.Add(a);
+        }
+        return new StructuralLoadsData(cases, actions, Combinations.Static(combinations).Select(Combinations.ToData).ToList());
     }
 
     // ── element.update and element.delete ──

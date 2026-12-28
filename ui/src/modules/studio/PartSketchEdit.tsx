@@ -21,7 +21,7 @@ import { execute, query, useSession } from '../../engine/session';
 import { t as tr } from '../../i18n';
 import { useScope } from '../../platform/scope';
 import { modelBounds } from '../../viewport/sectionBox';
-import { poseKey, useCamera } from '../../viewport/camera';
+import { useCameraWhile, poseKey, useCamera } from '../../viewport/camera';
 import { cancel, useCad } from '../../viewport/cad/session';
 import { polylines } from '../../viewport/cad/shapes';
 import { clearWorkPlane, setWorkPlane, useWorkPlane } from '../../viewport/sketch/sketch3d';
@@ -30,6 +30,7 @@ import { usePartTree } from './PartTree';
 import { editedSketch, localShapes, poseClearOf, poseForSketch, sketchExtent, sketchToWorld, type SketchFrame, type V3 } from './partSketchModel';
 import { sketchHooks, usePartSketch } from './partSketchStore';
 import type { PartTree, TreeSketch } from './partTreeModel';
+import { Docked } from '../../shell/OverlayDock';
 
 // ─── Entering and leaving ─────────────────────────────────────────────────────────
 
@@ -130,12 +131,14 @@ export const sketchToOpen = (tree: PartTree | null | undefined): TreeSketch | nu
 // ─── The overlay ───────────────────────────────────────────────────────────────────────
 
 export function PartSketch3D({ camera, canvas }: Overlay3DProps) {
-  useCamera();
   const { partId, sketchId, viewId } = usePartSketch();
   const scope = useScope((s) => s.scope);
   const tree = usePartTree(partId);
   const boardThere = useSession((s) => (viewId ? s.nodes.has(viewId) : false));
   const sketch: TreeSketch | undefined = tree?.sketches.find((s) => s.local && s.id === sketchId);
+  // Drawn again as the camera moves only while it shows something (forum topic 391, decision 4250: idle, each overlay was drawn
+  // again on every moving frame, garbage the collector paused panning for).
+  useCameraWhile(!!partId && !!sketch);
   const edited = useMemo(() => (sketch ? editedSketch(sketch) : null), [sketch]);
   const instanceShapes = useMemo(() => (edited?.differs ? localShapes(sketch?.shapes) : []), [edited, sketch?.shapes]);
 
@@ -167,7 +170,7 @@ export function PartSketch3D({ camera, canvas }: Overlay3DProps) {
         </svg>
       )}
       {instanceShapes.length === 0 && <span hidden data-testid="part-sketch" data-part-sketch-id={sketchId} />}
-      {edited?.differs && <div className="part-sketch-note floating" data-testid="part-sketch-defaults">{tr('Editing the part: values shown are its defaults')}</div>}
+      {edited?.differs && <Docked at="tc" order={8}><div className="part-sketch-note floating" data-overlay="part-sketch-note" data-testid="part-sketch-defaults">{tr('Editing the part: values shown are its defaults')}</div></Docked>}
     </>
   );
 }

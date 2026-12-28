@@ -27,6 +27,15 @@ describe('the Cutter section', () => {
     expect(onlyArgs('c', one, 'a', false)).toEqual({ ids: ['c'], cutOnly: null });
   });
 
+  it('leaves a native element (a wall) unticked until the cutter names it (decision 4190)', () => {
+    const candidates = [{ id: 'a', name: 'Panel' }, { id: 'w', name: 'Wall', named: true }];
+    const none = info({ cutOnly: null, candidates });
+    expect(isTicked(none, 'a')).toBe(true);
+    expect(isTicked(none, 'w')).toBe(false);
+    expect(onlyArgs('c', none, 'w', true)).toEqual({ ids: ['c'], cutOnly: ['w'] });
+    expect(isTicked(info({ cutOnly: ['w'], candidates }), 'w')).toBe(true);
+  });
+
   it('sends the whole flag and the filter word, an empty word clearing it', () => {
     expect(wholeArgs('c', true)).toEqual({ ids: ['c'], cutter: true });
     expect(filterArgs('c', '  side ')).toEqual({ ids: ['c'], cutFilter: 'side' });
@@ -53,7 +62,8 @@ describe('inserts and cutter bodies', () => {
   });
 
   it('offers Cutter among a body\'s operations, naming no body to work on', () => {
-    expect(BODY_MODES.map((m) => m.mode)).toEqual(['new', 'join', 'cut', 'cutter', 'driving']);
+    expect(BODY_MODES.map((m) => m.mode)).toEqual(['new', 'join', 'cut', 'intersect', 'cutter', 'driving']);
+    expect(modeTakesBody('intersect')).toBe(true);
     expect(modeTakesBody('cutter')).toBe(false);
     expect(modeTakesBody('cut')).toBe(true);
     expect(modeTakesBody('new')).toBe(false);

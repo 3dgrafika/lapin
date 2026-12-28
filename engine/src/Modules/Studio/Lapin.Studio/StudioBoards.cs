@@ -58,11 +58,11 @@ public sealed class StudioBoards : IBoardFacts, IIfcElementSets
         return (grain ?? Grain.Default, grain != null, type);
     }
 
-    /// <summary>A panel's grain from the edge that leads it (decision 3188): that edge's direction in the part's frame, found again on its outline.</summary>
+    /// <summary>A panel's grain from the edge that leads it (decision 3188): that edge's direction in the part's frame, found again on its outline, naming the edge.</summary>
     static Grain? PanelGrain(IModelView m, Entity e, JsonObject? body, string? name)
     {
         if (body == null || name == null || !PartPanels.Is(body) || body[PartPanels.GrainEdgeKey] == null || Parts.DefOf(Parts.TypeOf(m, e)) is not { } def) return null;
-        return PartPanels.GrainDir(def, body, Parts.ValuesIn(m, def, e), name) is { } d ? new Grain(Grain.Drawn, d) : null;
+        return PartPanels.GrainDir(def, body, Parts.ValuesIn(m, def, e), name) is { } d ? new Grain(Grain.Drawn, d, ((string?)body[PartPanels.GrainEdgeKey])?.ToLowerInvariant()) : null;
     }
 
     /// <summary>A placed part's own X in the world (turned with it); a solid's is the world's.</summary>
@@ -224,7 +224,8 @@ public sealed class StudioBoards : IBoardFacts, IIfcElementSets
                 ["along"] = new JsonArray(Math.Round(b.Size.Along.X, 6), Math.Round(b.Size.Along.Y, 6), Math.Round(b.Size.Along.Z, 6)),
             })]);
         });
-        r.Query("studio.partTypes", (_, _) => new JsonArray([.. Suggested.Select(s => (JsonNode)s)]));
+        // The part types the interface suggests, as a catalogue (session info's catalogs["studio.partTypes"]): the one list.
+        r.Catalog("partTypes", new JsonArray([.. Suggested.Select(s => (JsonNode)s)]));
     }
 
     /// <summary>

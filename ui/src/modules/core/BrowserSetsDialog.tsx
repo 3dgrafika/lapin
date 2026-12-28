@@ -13,7 +13,7 @@ import { execute, useSession } from '../../engine/session';
 import { storeys } from '../../engine/model';
 import { DISCIPLINES, KINDS, setsOf, type BrowserSet, type SetFilter } from '../../shell/browserSets';
 
-const KIND_LABEL: Record<string, string> = { plan: 'Floor plans', section: 'Sections', elevation: 'Elevations', '3d': '3D views', sheet: 'Sheets', schedule: 'Schedules' };
+const KIND_LABEL: Record<string, string> = { plan: 'Floor plans', section: 'Sections', elevation: 'Elevations', drafting: 'Drafting views', '3d': '3D views', sheet: 'Sheets', schedule: 'Schedules' };
 
 /** The filter's parameters as lines "name = value". */
 const paramsText = (p: Record<string, unknown> | undefined) => Object.entries(p ?? {}).map(([k, v]) => `${k} = ${String(v)}`).join('\n');
@@ -79,7 +79,7 @@ export function BrowserSetsDialog() {
       <div className="dialog wide" role="dialog" aria-label="Organize the browser" onClick={(e) => e.stopPropagation()}>
         <header className="dialog-head">
           <span className="panel-title">Organize the browser</span>
-          <button type="button" className="icon" onClick={close} title="Close"><X size={15} /></button>
+          <button type="button" className="icon" onClick={close} title="Close" aria-label="Close"><X size={15} /></button>
         </header>
         <div className="dialog-body sets">
           <div className="sets-list">
@@ -87,9 +87,9 @@ export function BrowserSetsDialog() {
             {sets.map((s, i) => (
               <span key={s.id} className={`tree-row${s.id === current ? ' on' : ''}`}>
                 <button type="button" className={`tree-item${s.id === current ? ' on' : ''}`} onClick={() => setCurrent(s.id)}>{s.name}</button>
-                <button type="button" className="icon mini" title="Move up" disabled={i === 0} onClick={() => move(s, -1)}><ArrowUp size={11} /></button>
-                <button type="button" className="icon mini" title="Move down" disabled={i === sets.length - 1} onClick={() => move(s, 1)}><ArrowDown size={11} /></button>
-                <button type="button" className="icon mini" title="Remove the set" onClick={() => remove(s)}><Trash2 size={11} /></button>
+                <button type="button" className="icon mini" title="Move up" aria-label="Move up" disabled={i === 0} onClick={() => move(s, -1)}><ArrowUp size={11} /></button>
+                <button type="button" className="icon mini" title="Move down" aria-label="Move down" disabled={i === sets.length - 1} onClick={() => move(s, 1)}><ArrowDown size={11} /></button>
+                <button type="button" className="icon mini" title="Remove the set" aria-label="Remove the set" onClick={() => remove(s)}><Trash2 size={11} /></button>
               </span>
             ))}
             <button type="button" className="btn" onClick={add}><Plus size={13} /> New set</button>

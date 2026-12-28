@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { groupInputs, isChanged, paginate, pensToSvg, pixelsAt, runsText, runText, toComplete, type DocInput } from './docModel';
+import { groupInputs, isChanged, paginate, parseResultSource, pensToSvg, pixelsAt, resultLabel, resultSource, runsText, runText, templatesByLanguage, toComplete, type DocInput } from './docModel';
+import { resultChoices } from './editor/resultChoices';
 
 describe('a document\'s runs', () => {
   it('show their text, the page fields as numbers, a missing field as its key', () => {
@@ -111,5 +112,57 @@ describe('pens with an opacity (#rrggbbaa, material graphics)', () => {
     expect(svg).toContain('fill="#00ff00" fill-opacity="0.251"');
     expect(svg).toContain('stroke="#ff0000" stroke-opacity="0.502"');
     expect(svg).not.toContain('#ff000080');
+  });
+});
+
+describe('a notebook\'s results in a document (decision 3505)', () => {
+  it('names a result by its notebook and id, both ways', () => {
+    expect(resultSource('project:calc.py', 'loads')).toBe('script:calc.py#loads');
+    expect(resultSource('mine:x.py', 'a')).toBe('script:mine:x.py#a');
+    expect(parseResultSource('script:calc.py#loads')).toEqual({ notebook: 'project:calc.py', id: 'loads' });
+    expect(parseResultSource('script:my#notes.py#r')).toEqual({ notebook: 'project:my#notes.py', id: 'r' });
+    expect(parseResultSource('script:mine:x.py#a')).toEqual({ notebook: 'mine:x.py', id: 'a' });
+    expect(parseResultSource('script:calc.py#bad id')).toBeNull();
+    expect(parseResultSource('schedule:x')).toBeNull();
+    expect(resultLabel('script:calc.py#loads')).toBe('calc.py · loads');
+  });
+
+  it('lists a stale or missing result as to complete', () => {
+    expect(toComplete(['stale:script:calc.py#loads', 'result:script:calc.py#gone'], [], [])).toEqual([
+      { key: 'stale:script:calc.py#loads', label: 'calc.py · loads', where: 'model', kind: 'stale' },
+      { key: 'result:script:calc.py#gone', label: 'calc.py · gone', where: 'model', kind: 'result' },
+    ]);
+  });
+
+  it('offers the project\'s results, the session\'s own as unavailable', () => {
+    const r = resultChoices([
+      { id: 'b', source: 'mine:loose.py', script: 'loose.py', cell: 'c1', stale: false, sessionOnly: true },
+      { id: 'z', source: 'project:calc.py', script: 'calc.py', cell: 'c2', stale: true },
+      { id: 'a', source: 'project:calc.py', script: 'calc.py', cell: 'c1', at: '2026-12-15T10:00:00Z', stale: false },
+    ]);
+    expect(r.map((c) => [c.source, c.available, c.stale])).toEqual([
+      ['script:calc.py#a', true, false], ['script:calc.py#z', true, true], ['script:mine:loose.py#b', false, false],
+    ]);
+  });
+});
+
+describe('templates by the interface\'s language (forum topic 586)', () => {
+  const tps = [
+    { id: 'borderou', lang: 'ro' }, { id: 'cover-page-en', lang: 'en' }, { id: 'mine', lang: 'ro', origin: 'project' as const },
+    { id: 'lib', lang: 'de', origin: 'library' as const }, { id: 'foaie', lang: 'ro', origin: 'builtin' as const },
+  ];
+  const ids = (l: { id: string }[]) => l.map((x) => x.id);
+  it('English first in English, Romanian apart; the user\'s own always first', () => {
+    const r = templatesByLanguage(tps, 'en');
+    expect(ids(r.mine)).toEqual(['cover-page-en', 'mine', 'lib']);
+    expect(ids(r.others)).toEqual(['borderou', 'foaie']);
+  });
+  it('Romanian first in Romanian', () => {
+    const r = templatesByLanguage(tps, 'ro');
+    expect(ids(r.mine)).toEqual(['borderou', 'mine', 'lib', 'foaie']);
+    expect(ids(r.others)).toEqual(['cover-page-en']);
+  });
+  it('a language with no template of its own shows the English ones first', () => {
+    expect(ids(templatesByLanguage(tps, 'sv').mine)).toEqual(['cover-page-en', 'mine', 'lib']);
   });
 });
